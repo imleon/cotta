@@ -36,6 +36,63 @@
   display: none;
 }
 
+/* Narrow screens: the open tools area becomes an icon bar at the right edge and shows as an overlay. */
+.apps-view[data-tools-mode="rail"] {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.tools-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 44px;
+  padding: 8px 0;
+}
+
+.tools-rail-button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: var(--radius-md, 6px);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.tools-rail-button:hover {
+  background: var(--surface-subtle);
+  color: var(--text-primary);
+}
+
+.tools-rail-button[aria-pressed="true"] {
+  background: var(--surface-selected);
+  color: var(--text-primary);
+}
+
+.tools-rail-button svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.tools-overlay {
+  position: absolute;
+  z-index: 30;
+  top: 0;
+  right: 50px;
+  bottom: 0;
+  width: min(440px, calc(100% - 64px));
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-overlay, 0 12px 32px rgb(0 0 0 / 18%));
+}
+
 .layout-separator {
   position: relative;
   flex: 0 0 9px;
@@ -176,6 +233,62 @@
   min-width: 0;
   min-height: 0;
   grid-template-rows: minmax(0, 1fr);
+}
+
+/* Narrow screens: one pane shows at a time; tabs switch between them (the others stay mounted). */
+.workspace-group[data-main-tabs="true"] {
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 6px;
+}
+
+.main-pane-tabs {
+  display: flex;
+  min-width: 0;
+  gap: 2px;
+  overflow-x: auto;
+}
+
+.main-pane-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 200px;
+  border: 0;
+  border-radius: var(--radius-md, 6px);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+
+.main-pane-tab:hover {
+  background: var(--surface-subtle);
+}
+
+.main-pane-tab[aria-selected="true"] {
+  background: var(--surface-selected);
+  color: var(--text-primary);
+}
+
+.main-pane-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.main-pane-tab-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--interactive-default);
+}
+
+.main-pane-tab[data-status="waiting"] .main-pane-tab-dot {
+  background: var(--status-waiting);
 }
 
 .workspace-group > .workspace-panel {
@@ -2768,6 +2881,19 @@ iframe.project-file-image {
 
 .host-slot[hidden] {
   display: none;
+}
+
+/* Tabs mode (narrow screens): only the branch holding the focused pane shows, full size; the rest stay mounted. */
+/* The panel library sets display inline, hence !important. */
+.layout-split[data-area-mode="tabs"] .layout-separator,
+.layout-split[data-area-mode="tabs"] [data-panel]:not(:has(.layout-pane-slot[data-focused="true"])) {
+  display: none !important;
+}
+
+.layout-split[data-area-mode="tabs"] [data-panel]:has(.layout-pane-slot[data-focused="true"]) {
+  flex: 1 1 100% !important;
+  max-width: 100% !important;
+  max-height: 100% !important;
 }
 
 .pane-drop-target {

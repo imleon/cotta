@@ -101,4 +101,28 @@ describe('AreaView', () => {
     expect(screen.getByLabelText('s2').getAttribute('data-focused')).toBe('true')
     expect(screen.getAllByRole('separator')).toHaveLength(1)
   })
+
+  it('in tabs mode marks the focused slot and keeps every pane mounted when switching modes', () => {
+    const newId = ids()
+    const mounts: string[] = []
+    function Probe({ id }: { id: string }) {
+      useEffect(() => {
+        mounts.push(id)
+      }, [id])
+      return <section aria-label={id}>pane</section>
+    }
+    const single = createArea('main', session('s1'), newId)
+    const split = splitPane(single, single.focusedPaneId, 'right', session('s2'), newId)
+    if (!split) throw new Error('split failed')
+    const view_ = (mode: 'split' | 'tabs') => <AreaView area={split} mode={mode} onSplitSizesChange={vi.fn()} renderPane={(pane) => <Probe id={pane.id} />} />
+
+    const view = render(view_('split'))
+    view.rerender(view_('tabs'))
+    view.rerender(view_('split'))
+
+    expect(mounts).toEqual([single.focusedPaneId, split.focusedPaneId])
+    view.rerender(view_('tabs'))
+    expect(view.container.querySelector('[data-area-mode="tabs"]')).not.toBeNull()
+    expect([...view.container.querySelectorAll('.layout-pane-slot')].map((slot) => slot.getAttribute('data-focused'))).toEqual(['false', 'true'])
+  })
 })

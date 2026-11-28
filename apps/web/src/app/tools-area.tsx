@@ -8,7 +8,34 @@ import { TerminalPanel } from './terminal-panel'
 /** The focused session's project; view tools (Files, Changes) follow it. */
 export type ToolsProjectContext = { projectId: string | null; projectName?: string; currentCwd: string | null }
 
-const TAB_LABEL: Record<LayoutTab['kind'], string> = { session: 'Session', files: 'Files', changes: 'Changes', terminal: 'Terminal' }
+export const TOOLS_TAB_LABEL: Record<LayoutTab['kind'], string> = { session: 'Session', files: 'Files', changes: 'Changes', terminal: 'Terminal' }
+
+/** Icons for the tools bar the area shrinks to on narrow screens. */
+export function ToolsTabIcon({ kind }: { kind: LayoutTab['kind'] }) {
+  switch (kind) {
+    case 'files':
+      return (
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z" />
+        </svg>
+      )
+    case 'changes':
+      return (
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path d="M5 2.5v6M2 5.5h6M2.5 12.5h6M10 3.5l3.5 3.5L10 10.5" />
+        </svg>
+      )
+    case 'terminal':
+      return (
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <rect x="1.5" y="2.5" width="13" height="11" rx="2" />
+          <path d="M4.5 6.5 6.5 8l-2 1.5M8 10h3" />
+        </svg>
+      )
+    default:
+      return null
+  }
+}
 
 /**
  * A tools pane. Tab bodies render through stable hosts (so a tab moved to another pane keeps its state and terminal
@@ -103,7 +130,7 @@ export function ToolsArea({
                     aria-controls={`tools-tab-${tab.id}`}
                     onClick={() => onAreaChange(activateTab(area, pane.id, tab.id))}
                   >
-                    {TAB_LABEL[tab.kind]}
+                    {TOOLS_TAB_LABEL[tab.kind]}
                   </button>
                 ))}
               </div>

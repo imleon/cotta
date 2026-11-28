@@ -12,6 +12,11 @@ export type AreaViewProps = {
   onSplitSizesChange: (splitId: string, sizes: number[]) => void
   /** Minimum pane size along a split, in pixels. */
   minPaneSize?: number
+  /**
+   * `tabs` shows only the focused pane, full size; the others stay mounted and in place (hidden), so switching keeps
+   * their state and scroll. The caller draws the tabs. Default `split`.
+   */
+  mode?: 'split' | 'tabs'
   className?: string
 }
 
@@ -19,7 +24,7 @@ export type AreaViewProps = {
  * Renders an area's pane tree. Splits become resizable panel groups; panes are delegated to `renderPane`. Shared by
  * Desktop and Web, so it touches nothing outside the tree it is given (no URL, no document title).
  */
-export function AreaView({ area, renderPane, onSplitSizesChange, minPaneSize = 280, className }: AreaViewProps) {
+export function AreaView({ area, renderPane, onSplitSizesChange, minPaneSize = 280, className, mode = 'split' }: AreaViewProps) {
   const hosts = useStableHosts()
   function panel(child: LayoutNode, size: number) {
     return (
@@ -48,6 +53,7 @@ export function AreaView({ area, renderPane, onSplitSizesChange, minPaneSize = 2
         onLayoutChanged={onLayoutChanged}
         className={className ? `layout-split ${className}` : 'layout-split'}
         data-direction={current.type === 'split' ? current.direction : 'row'}
+        data-area-mode={key === 'root' ? mode : undefined}
       >
         {children.flatMap((child, index) => [...(index > 0 ? [<Separator key={`${child.id}:separator`} className="layout-separator" />] : []), panel(child, sizes[index] ?? 100 / children.length)])}
       </Group>
@@ -55,7 +61,7 @@ export function AreaView({ area, renderPane, onSplitSizesChange, minPaneSize = 2
   }
 
   function node(current: LayoutNode): ReactNode {
-    return current.type === 'pane' ? <HostSlot hosts={hosts} id={current.id} className="layout-pane-slot" /> : group(current, current.id)
+    return current.type === 'pane' ? <HostSlot hosts={hosts} id={current.id} className="layout-pane-slot" focused={current.id === area.focusedPaneId} /> : group(current, current.id)
   }
 
   // Panes render once each into their own node, which the slot in the tree adopts: reshaping the tree (a nested split,

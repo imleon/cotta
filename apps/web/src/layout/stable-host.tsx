@@ -57,7 +57,7 @@ export function StablePortals({ hosts, items }: { hosts: StableHosts; items: Rea
 }
 
 /** The place in the layout where an item currently shows. */
-export function HostSlot({ hosts, id, className, hidden }: { hosts: StableHosts; id: string; className?: string; hidden?: boolean }) {
+export function HostSlot({ hosts, id, className, hidden, focused }: { hosts: StableHosts; id: string; className?: string; hidden?: boolean; focused?: boolean }) {
   const ref = useRef<HTMLDivElement | null>(null)
   useLayoutEffect(() => {
     const slot = ref.current
@@ -68,5 +68,5 @@ export function HostSlot({ hosts, id, className, hidden }: { hosts: StableHosts;
       if (node.parentNode === slot) slot.removeChild(node)
     }
   }, [hosts, id])
-  return <div ref={ref} className={className ? `host-slot ${className}` : 'host-slot'} hidden={hidden} />
+  return <div ref={ref} className={className ? `host-slot ${className}` : 'host-slot'} hidden={hidden} data-focused={focused === undefined ? undefined : String(focused)} />
 }

@@ -28,7 +28,7 @@ import {
   sessionLocationFromPath,
   terminalOpenFromLocation,
 } from './app/app-layout'
-import { appsLayout, MAIN_AREA_MIN_WIDTH, TOOLS_AREA_MIN_WIDTH } from './app/apps-layout'
+import { appsLayout, MAIN_AREA_MIN_WIDTH, mainAreaMinWidth, TOOLS_AREA_MIN_WIDTH } from './app/apps-layout'
 import { paneSessionQueryKeys, usePaneSessionInfo } from './app/pane-sessions'
 import { ProjectListSkeleton, ProjectSessionRail, useProjectSessionSelection, WorktreeBadge } from './app/session-history'
 import { SessionPane } from './app/session-pane'
@@ -52,7 +52,7 @@ import { SessionSearchDialog } from './app/session-search-dialog'
 import { SettingsPanel } from './app/settings-panel'
 import { ShareManagementPanel } from './app/share-management-panel'
 import { faviconHref, mostUrgentTabStatus } from './app/tab-status'
-import { ToolsArea } from './app/tools-area'
+import { TOOLS_TAB_LABEL, ToolsArea, ToolsTabIcon } from './app/tools-area'
 import type { ToastState } from './app/turn-composer'
 import { WorkspacePaneToggleIcon } from './app/workspace-panel'
 import { SAME_ORIGIN_MACHINE_ID, useMachineApi } from './client/machine-scope'
@@ -79,6 +79,7 @@ import {
 } from './layout/layout-model'
 import { readWorkbenchLayout, writeWorkbenchLayout } from './layout/layout-storage'
 import { type DraggedSession, type DropZone, PaneDropTarget, type RailPanes, RailPanesProvider } from './layout/session-drag'
+import { HostSlot, StablePortals, useStableHosts } from './layout/stable-host'
 import type { TimelineControlSignal, TranscriptSignal } from './timeline'
 import 'react-medium-image-zoom/dist/styles.css'
 import './styles.css'
@@ -157,6 +158,11 @@ function WorkspaceShell() {
   const [toolsOpen, setToolsOpen] = useState(() => terminalOpenFromLocation() || (storedLayout.toolsOpen ?? false))
   const [toolsArea, setToolsArea] = useState<Area>(() => initialToolsArea(storedLayout.tools, terminalOpenFromLocation()))
   const toolsPanelRef = usePanelRef()
+  // On a narrow screen the open tools area is an icon bar; the area itself shows as an overlay while this is set.
+  const [toolsOverlayOpen, setToolsOverlayOpen] = useState(false)
+  // The tools area renders once and moves between its docked panel and the overlay without remounting.
+  const toolsHosts = useStableHosts()
+  const toolsOverlayRef = useRef<HTMLDivElement | null>(null)
   const [projectChoiceOpen, setProjectChoiceOpen] = useState(false)
   const [refreshingLists, setRefreshingLists] = useState(false)
   const [listUpdatesReconnecting, setListUpdatesReconnecting] = useState(false)
@@ -325,11 +331,25 @@ function WorkspaceShell() {
       return addTab(current, current.focusedPaneId, { kind: 'terminal', id: 'machine-terminal', machineId: SAME_ORIGIN_MACHINE_ID, cwd: null }) ?? current
     })
     setToolsOpen(true)
+    setToolsOverlayOpen(true)
   }
 
   function toggleTerminal() {
-    if (terminalShown) setToolsOpen(false)
-    else openTerminal()
+    if (!terminalShown) openTerminal()
+    else if (toolsMode === 'rail') setToolsOverlayOpen(false)
+    else setToolsOpen(false)
+  }
+
+  /** The main-area header control: docked, it opens or closes the tools area; as an icon bar, it opens or closes the overlay. */
+  function toggleTools() {
+    if (toolsMode === 'rail') setToolsOverlayOpen((open) => !open)
+    else setToolsOpen((open) => !open)
+  }
+
+  /** An icon in the tools bar: shows that tab in the overlay. */
+  function showToolsTab(paneId: string, tabId: string) {
+    setToolsArea((current) => activateTab(focusPane(current, paneId), paneId, tabId))
+    setToolsOverlayOpen(true)
   }
 
   function closeSearch(cancelSelection = true) {
@@ -537,14 +557,21 @@ function WorkspaceShell() {
     } catch {}
   }
 
-  const toolsActiveTab = focusedPane(toolsArea).tabs.find((tab) => tab.id === focusedPane(toolsArea).activeTabId)
-  const terminalShown = workspaceActive && toolsOpen && toolsActiveTab?.kind === 'terminal'
-  const { sidebarWidth: effectiveSidebarWidth } = appsLayout({
+  const {
+    sidebarWidth: effectiveSidebarWidth,
+    toolsMode,
+    mainMode,
+  } = appsLayout({
     shellWidth: shellSize.width,
     requestedSidebarWidth: sidebarWidth,
     toolsOpen: workspaceActive && toolsOpen,
+    mainMinWidth: mainAreaMinWidth(mainArea.root),
     minimumAppsWidth: workspaceActive ? undefined : 0,
   })
+  // Whether the tools area itself is on screen: docked and open, or as the open overlay.
+  const toolsShown = workspaceActive && toolsOpen && (toolsMode === 'docked' || toolsOverlayOpen)
+  const toolsActiveTab = focusedPane(toolsArea).tabs.find((tab) => tab.id === focusedPane(toolsArea).activeTabId)
+  const terminalShown = toolsShown && toolsActiveTab?.kind === 'terminal'
   const sidebarCollapsed = effectiveSidebarWidth <= APP_SIDEBAR_COLLAPSE_WIDTH
   const detail = selection.selectedProjectSessionsQuery.data
   // Derive loaded projects live so renames / worktree changes reach the header immediately; detail
@@ -591,12 +618,45 @@ function WorkspaceShell() {
     if (!selectedProjectId || !selectedSessionId || !selectedSessionAvailable) return
     beginSelectionIntent()
   }, [selectedProjectId, selectedSessionAvailable, selectedSessionId, beginSelectionIntent])
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the panel remounts when the tools dock again (toolsMode) and needs syncing
   useEffect(() => {
-    const panel = toolsPanelRef.current
-    if (!panel) return
-    if (toolsOpen && panel.isCollapsed()) panel.expand()
-    if (!toolsOpen && !panel.isCollapsed()) panel.collapse()
-  }, [toolsOpen, toolsPanelRef])
+    let frame = 0
+    let attempts = 0
+    function sync() {
+      const panel = toolsPanelRef.current
+      if (!panel) return
+      try {
+        if (toolsOpen && panel.isCollapsed()) panel.expand()
+        if (!toolsOpen && !panel.isCollapsed()) panel.collapse()
+      } catch {
+        // A panel that just mounted (docking again after the icon bar) is registered with its group a frame later.
+        if (++attempts < 10) frame = requestAnimationFrame(sync)
+      }
+    }
+    sync()
+    return () => cancelAnimationFrame(frame)
+  }, [toolsOpen, toolsPanelRef, toolsMode])
+  // The overlay belongs to the icon bar; docking again (or closing the tools) dismisses it.
+  useEffect(() => {
+    if (toolsMode === 'docked' || !toolsOpen) setToolsOverlayOpen(false)
+  }, [toolsMode, toolsOpen])
+  // The overlay closes on Escape inside it and on a press in the main area.
+  useEffect(() => {
+    if (!toolsOverlayOpen) return
+    function onPointerDown(event: PointerEvent) {
+      const target = event.target as Element | null
+      if (target?.closest('.apps-main-panel')) setToolsOverlayOpen(false)
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape' && toolsOverlayRef.current?.contains(event.target as Node)) setToolsOverlayOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [toolsOverlayOpen])
   const reconcileSelection = useCallback(
     (selectionSnapshot: { intentId: number; projectId: string | null; sessionId: string | null }, outcomes: Map<string, ProjectRefreshResult>) => {
       if (pendingSessionRequestRef.current !== selectionSnapshot.intentId || selectedProjectId !== selectionSnapshot.projectId || selectedSessionId !== selectionSnapshot.sessionId) return
@@ -1028,26 +1088,33 @@ function WorkspaceShell() {
   }
 
   /** One main-area pane. The focused pane shows the shell's selection; the others show the session their tab holds. */
-  function renderMainPane(pane: PaneNode, focused: boolean) {
+  /** What a main pane shows: the shell's selection when focused, otherwise its own tab's session. */
+  function mainPaneIdentity(pane: PaneNode, focused: boolean) {
     const tab = activeTab(pane) as SessionTab
-    const paneIndex = mainPanes.findIndex((candidate) => candidate.id === pane.id)
-    const isFirst = paneIndex <= 0
-    const isLast = paneIndex === mainPanes.length - 1
-    const canClose = mainPanes.length > 1
-    const paneProjectId = focused ? selectedProjectId : tab.projectId
-    const paneSessionId = focused ? selectedSessionId : tab.sessionId
-    const paneProject = focused
+    const projectId = focused ? selectedProjectId : tab.projectId
+    const sessionId = focused ? selectedSessionId : tab.sessionId
+    const project = focused
       ? selectedProject
-      : paneProjectId
-        ? (selection.projectList.find((project) => project.id === paneProjectId) ??
-          (paneSessionId ? backgroundPaneInfo.get(paneSessionId)?.project : undefined) ??
-          knownProjectsRef.current.get(paneProjectId) ??
+      : projectId
+        ? (selection.projectList.find((candidate) => candidate.id === projectId) ??
+          (sessionId ? backgroundPaneInfo.get(sessionId)?.project : undefined) ??
+          knownProjectsRef.current.get(projectId) ??
           undefined)
         : undefined
-    const paneSession = focused ? selectedSession : paneSessionId ? backgroundPaneSession(paneProjectId, paneSessionId) : undefined
-    const paneTitle = focused ? workspaceTitle : (paneProject?.name ?? (paneProjectId ? 'Project' : ''))
+    const session = focused ? selectedSession : sessionId ? backgroundPaneSession(projectId, sessionId) : undefined
+    const title = focused ? workspaceTitle : (project?.name ?? (projectId ? 'Project' : ''))
+    return { projectId, sessionId, project, session, title }
+  }
+
+  function renderMainPane(pane: PaneNode, focused: boolean) {
+    const paneIndex = mainPanes.findIndex((candidate) => candidate.id === pane.id)
+    // With tabs (narrow screens) only the focused pane shows, so it carries both edge controls.
+    const isFirst = mainMode === 'tabs' ? focused : paneIndex <= 0
+    const isLast = mainMode === 'tabs' ? focused : paneIndex === mainPanes.length - 1
+    const canClose = mainPanes.length > 1
+    const { projectId: paneProjectId, sessionId: paneSessionId, project: paneProject, session: paneSession, title: paneTitle } = mainPaneIdentity(pane, focused)
     return (
-      <PaneDropTarget allowSides={mainPanes.length < AREA_MAX_PANES.main} onDropSession={(zone, dragged) => dropSessionOnPane(pane.id, zone, dragged)}>
+      <PaneDropTarget allowSides={mainMode === 'split' && mainPanes.length < AREA_MAX_PANES.main} onDropSession={(zone, dragged) => dropSessionOnPane(pane.id, zone, dragged)}>
         <section
           className="workspace-panel"
           data-focused={focused ? 'true' : 'false'}
@@ -1119,13 +1186,13 @@ function WorkspaceShell() {
                           <button
                             className="workspace-pane-toggle workspace-explorer-toggle"
                             type="button"
-                            onClick={() => setToolsOpen((open) => !open)}
-                            aria-label={toolsOpen ? 'Collapse tools' : 'Expand tools'}
-                            aria-expanded={toolsOpen}
+                            onClick={toggleTools}
+                            aria-label={toolsShown ? 'Collapse tools' : 'Expand tools'}
+                            aria-expanded={toolsShown}
                             aria-controls="workbench-tools"
-                            title={toolsOpen ? 'Collapse tools' : 'Expand tools'}
+                            title={toolsShown ? 'Collapse tools' : 'Expand tools'}
                           >
-                            <WorkspacePaneToggleIcon expanded={toolsOpen} />
+                            <WorkspacePaneToggleIcon expanded={toolsShown} />
                           </button>
                         ) : null}
                       </div>
@@ -1256,47 +1323,112 @@ function WorkspaceShell() {
       onSidebarResizeStart={beginSidebarResize}
     >
       <div className="app-main">
-        <section className="apps-view" hidden={!workspaceActive}>
+        <section className="apps-view" hidden={!workspaceActive} data-tools-mode={toolsMode}>
           <Group orientation="horizontal" className="apps-split">
             <Panel id="workbench-main" minSize={MAIN_AREA_MIN_WIDTH} className="apps-main-panel">
-              <section className="workspace-group">
+              <section className="workspace-group" data-main-tabs={mainMode === 'tabs' && mainPanes.length > 1 ? 'true' : undefined}>
+                {mainMode === 'tabs' && mainPanes.length > 1 ? (
+                  <div className="main-pane-tabs" role="tablist" aria-label="Open sessions">
+                    {mainPanes.map((pane) => {
+                      const focused = pane.id === mainArea.focusedPaneId
+                      const { session, title } = mainPaneIdentity(pane, focused)
+                      const status = mostUrgentTabStatus([session?.occupiedStatus])
+                      return (
+                        <button
+                          key={pane.id}
+                          type="button"
+                          role="tab"
+                          className="main-pane-tab"
+                          aria-selected={focused}
+                          data-status={status ?? undefined}
+                          onClick={() => focusMainPane(pane)}
+                          title={session?.title ?? title}
+                        >
+                          {status ? <span className="main-pane-tab-dot" aria-hidden="true" /> : null}
+                          <span className="main-pane-tab-label">{session?.title ?? (title || 'New session')}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                ) : null}
                 <AreaView
                   area={mainArea}
+                  mode={mainMode}
                   minPaneSize={MAIN_AREA_MIN_WIDTH}
                   onSplitSizesChange={(splitId, sizes) => setMainArea((current) => setSplitSizes(current, splitId, sizes))}
                   renderPane={(pane, { focused }) => renderMainPane(pane, focused)}
                 />
               </section>
             </Panel>
-            <Separator className="layout-separator apps-tools-separator" disabled={!toolsOpen} />
-            <Panel
-              id="workbench-tools"
-              panelRef={toolsPanelRef}
-              collapsible
-              collapsedSize={0}
-              minSize={TOOLS_AREA_MIN_WIDTH}
-              defaultSize="38"
-              className="apps-tools-panel"
-              onResize={(size, _id, previous) => {
-                // Dragging the separator past the minimum collapses the area; keep the toggle in step with it. The first
-                // report (before the group is measured) is not a collapse.
-                if (size.inPixels === 0 && (previous?.inPixels ?? 0) > 0 && toolsOpen) setToolsOpen(false)
-              }}
-            >
-              <div className="apps-tools-content" hidden={!toolsOpen}>
-                <ToolsArea
-                  area={toolsArea}
-                  onAreaChange={(next) => {
-                    if (next) setToolsArea(next)
-                    else setToolsOpen(false)
-                  }}
-                  visible={workspaceActive && toolsOpen}
-                  project={{ projectId: selectedProjectId, projectName: selectedProject?.name, currentCwd: selectedSession?.currentCwd ?? selectedProject?.path ?? null }}
-                  onTerminalConnectedChange={setTerminalConnected}
-                />
-              </div>
-            </Panel>
+            {toolsMode === 'docked' ? <Separator className="layout-separator apps-tools-separator" disabled={!toolsOpen} /> : null}
+            {toolsMode === 'docked' ? (
+              <Panel
+                id="workbench-tools-panel"
+                panelRef={toolsPanelRef}
+                collapsible
+                collapsedSize={0}
+                minSize={TOOLS_AREA_MIN_WIDTH}
+                defaultSize="38"
+                className="apps-tools-panel"
+                onResize={(size, _id, previous) => {
+                  // Dragging the separator past the minimum collapses the area; keep the toggle in step with it. The first
+                  // report (before the group is measured) is not a collapse.
+                  if (size.inPixels === 0 && (previous?.inPixels ?? 0) > 0 && toolsOpen) setToolsOpen(false)
+                }}
+              >
+                <div className="apps-tools-content" id="workbench-tools" hidden={!toolsOpen}>
+                  <HostSlot hosts={toolsHosts} id="tools" />
+                </div>
+              </Panel>
+            ) : null}
           </Group>
+          {toolsMode === 'rail' && toolsOpen ? (
+            <>
+              <nav className="tools-rail" aria-label="Tools">
+                {panes(toolsArea.root).flatMap((pane) =>
+                  pane.tabs.map((tab) => {
+                    const pressed = toolsOverlayOpen && toolsArea.focusedPaneId === pane.id && pane.activeTabId === tab.id
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        className="tools-rail-button"
+                        aria-label={TOOLS_TAB_LABEL[tab.kind]}
+                        title={TOOLS_TAB_LABEL[tab.kind]}
+                        aria-pressed={pressed}
+                        onClick={() => (pressed ? setToolsOverlayOpen(false) : showToolsTab(pane.id, tab.id))}
+                      >
+                        <ToolsTabIcon kind={tab.kind} />
+                      </button>
+                    )
+                  }),
+                )}
+              </nav>
+              <div className="apps-tools-content tools-overlay" id="workbench-tools" hidden={!toolsOverlayOpen} ref={toolsOverlayRef}>
+                <HostSlot hosts={toolsHosts} id="tools" />
+              </div>
+            </>
+          ) : null}
+          <StablePortals
+            hosts={toolsHosts}
+            items={[
+              {
+                id: 'tools',
+                content: (
+                  <ToolsArea
+                    area={toolsArea}
+                    onAreaChange={(next) => {
+                      if (next) setToolsArea(next)
+                      else setToolsOpen(false)
+                    }}
+                    visible={toolsShown}
+                    project={{ projectId: selectedProjectId, projectName: selectedProject?.name, currentCwd: selectedSession?.currentCwd ?? selectedProject?.path ?? null }}
+                    onTerminalConnectedChange={setTerminalConnected}
+                  />
+                ),
+              },
+            ]}
+          />
         </section>
         <section className="app-route-view" hidden={workspaceActive}>
           {activeAppNav === 'agents' ? (

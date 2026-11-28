@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { useEffect } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { type Area, addTab, createArea, focusedPane } from '../layout/layout-model'
+import { type Area, addTab, createArea, focusedPane, paneCount, panes } from '../layout/layout-model'
 import { ToolsArea } from './tools-area'
 
 vi.mock('./project-files', () => ({
@@ -10,12 +11,21 @@ vi.mock('./project-files', () => ({
     <output aria-label={`explorer ${props.section}`} data-active={String(props.active)} data-project={props.projectId ?? ''} />
   ),
 }))
+const terminalLife = vi.hoisted(() => ({ mounts: 0, unmounts: 0 }))
 vi.mock('./terminal-panel', () => ({
-  TerminalPanel: (props: { open: boolean; onClose: () => void }) => (
-    <button type="button" aria-label="terminal" data-open={String(props.open)} onClick={props.onClose}>
-      terminal
-    </button>
-  ),
+  TerminalPanel: (props: { open: boolean; onClose: () => void }) => {
+    useEffect(() => {
+      terminalLife.mounts += 1
+      return () => {
+        terminalLife.unmounts += 1
+      }
+    }, [])
+    return (
+      <button type="button" aria-label="terminal" data-open={String(props.open)} onClick={props.onClose}>
+        terminal
+      </button>
+    )
+  },
 }))
 
 afterEach(cleanup)
@@ -64,5 +74,27 @@ describe('ToolsArea', () => {
     fireEvent.click(screen.getByRole('button', { name: 'terminal', hidden: true }))
     const closed = onAreaChange.mock.calls.at(-1)?.[0] as Area
     expect(focusedPane(closed).tabs.map((tab) => tab.kind)).toEqual(['files', 'changes'])
+  })
+
+  it('moves the terminal into its own pane and back without reconnecting it', () => {
+    terminalLife.mounts = 0
+    terminalLife.unmounts = 0
+    let area = toolsArea()
+    const onAreaChange = vi.fn((next: Area | null) => {
+      if (next) area = next
+    })
+    const tools = () => <ToolsArea area={area} onAreaChange={onAreaChange} visible project={{ projectId: 'p1', currentCwd: null }} onTerminalConnectedChange={vi.fn()} />
+    const view = render(tools())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Move tab to a pane below' }))
+    view.rerender(tools())
+    expect(panes(area.root).map((pane) => pane.tabs.map((tab) => tab.kind))).toEqual([['files', 'changes'], ['terminal']])
+    // Files is active again in the first pane, and the terminal shows in the second.
+    expect(screen.getByRole('button', { name: 'terminal' }).getAttribute('data-open')).toBe('true')
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'Merge pane' })[1] as HTMLElement)
+    view.rerender(tools())
+    expect(paneCount(area)).toBe(1)
+    expect(terminalLife).toEqual({ mounts: 1, unmounts: 0 })
   })
 })

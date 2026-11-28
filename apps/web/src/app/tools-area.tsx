@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { AreaView } from '../layout/area-view'
-import { type Area, activateTab, closeTab, focusPane, type LayoutTab, type PaneNode, setSplitSizes } from '../layout/layout-model'
+import { AREA_MAX_PANES, type Area, activateTab, closeTab, focusPane, type LayoutTab, mergePane, moveTabToSplit, type PaneNode, paneCount, panes, setSplitSizes } from '../layout/layout-model'
+import { HostSlot, StablePortals, useStableHosts } from '../layout/stable-host'
 import { ExplorerPanel, type ProjectFileTabs } from './project-files'
 import { TerminalPanel } from './terminal-panel'
 
@@ -8,6 +9,28 @@ import { TerminalPanel } from './terminal-panel'
 export type ToolsProjectContext = { projectId: string | null; projectName?: string; currentCwd: string | null }
 
 const TAB_LABEL: Record<LayoutTab['kind'], string> = { session: 'Session', files: 'Files', changes: 'Changes', terminal: 'Terminal' }
+
+/**
+ * A tools pane. Tab bodies render through stable hosts (so a tab moved to another pane keeps its state and terminal
+ * connection), which means their React events do not pass through this element; focus follows a native listener.
+ */
+function ToolsPaneFrame({ focused, onFocus, children }: { focused: boolean; onFocus: () => void; children: ReactNode }) {
+  const ref = useRef<HTMLElement | null>(null)
+  const onFocusRef = useRef(onFocus)
+  onFocusRef.current = onFocus
+  useEffect(() => {
+    const element = ref.current
+    if (!element) return
+    const listener = () => onFocusRef.current()
+    element.addEventListener('pointerdown', listener, true)
+    return () => element.removeEventListener('pointerdown', listener, true)
+  }, [])
+  return (
+    <section ref={ref} className="tools-pane" data-focused={focused ? 'true' : 'false'}>
+      {children}
+    </section>
+  )
+}
 
 /**
  * The tools area: tool tabs in panes of the shared layout engine. View tools follow the main area's focused project;
@@ -30,6 +53,9 @@ export function ToolsArea({
 }) {
   // Open-file tabs per project, shared by the Files and Changes views.
   const [openFiles, setOpenFiles] = useState<ProjectFileTabs>({})
+  const hosts = useStableHosts()
+  const split = paneCount(area) > 1
+  const canSplit = paneCount(area) < AREA_MAX_PANES.tools
 
   function renderTab(pane: PaneNode, tab: LayoutTab, active: boolean) {
     const shown = visible && active
@@ -58,34 +84,68 @@ export function ToolsArea({
   }
 
   return (
-    <AreaView
-      area={area}
-      minPaneSize={160}
-      onSplitSizesChange={(splitId, sizes) => onAreaChange(setSplitSizes(area, splitId, sizes))}
-      renderPane={(pane, { focused }) => (
-        <section className="tools-pane" data-focused={focused ? 'true' : 'false'} onPointerDownCapture={() => onAreaChange(focusPane(area, pane.id))}>
-          <div className="tools-tabbar" role="tablist" aria-label="Tools">
-            {pane.tabs.map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                className="tools-tab"
-                aria-selected={tab.id === pane.activeTabId}
-                aria-controls={`tools-tab-${tab.id}`}
-                onClick={() => onAreaChange(activateTab(area, pane.id, tab.id))}
-              >
-                {TAB_LABEL[tab.kind]}
-              </button>
-            ))}
-          </div>
-          {pane.tabs.map((tab) => (
-            <div key={tab.id} id={`tools-tab-${tab.id}`} role="tabpanel" className="tools-tab-body" hidden={tab.id !== pane.activeTabId}>
-              {renderTab(pane, tab, tab.id === pane.activeTabId)}
+    <>
+      <AreaView
+        area={area}
+        minPaneSize={160}
+        onSplitSizesChange={(splitId, sizes) => onAreaChange(setSplitSizes(area, splitId, sizes))}
+        renderPane={(pane, { focused }) => (
+          <ToolsPaneFrame focused={focused} onFocus={() => onAreaChange(focusPane(area, pane.id))}>
+            <div className="tools-tabbar">
+              <div className="tools-tabs" role="tablist" aria-label="Tools">
+                {pane.tabs.map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    className="tools-tab"
+                    aria-selected={tab.id === pane.activeTabId}
+                    aria-controls={`tools-tab-${tab.id}`}
+                    onClick={() => onAreaChange(activateTab(area, pane.id, tab.id))}
+                  >
+                    {TAB_LABEL[tab.kind]}
+                  </button>
+                ))}
+              </div>
+              {canSplit && pane.tabs.length > 1 ? (
+                <button
+                  type="button"
+                  className="tools-pane-action"
+                  aria-label="Move tab to a pane below"
+                  title="Move tab to a pane below"
+                  onClick={() => onAreaChange(moveTabToSplit(area, pane.id, pane.activeTabId, 'bottom') ?? area)}
+                >
+                  <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+                    <rect x="2.5" y="2.5" width="11" height="11" rx="2" />
+                    <path d="M2.5 8h11" />
+                  </svg>
+                </button>
+              ) : null}
+              {split ? (
+                <button type="button" className="tools-pane-action" aria-label="Merge pane" title="Merge pane into its neighbour" onClick={() => onAreaChange(mergePane(area, pane.id) ?? area)}>
+                  ×
+                </button>
+              ) : null}
             </div>
-          ))}
-        </section>
-      )}
-    />
+            {pane.tabs.map((tab) => (
+              <HostSlot key={tab.id} hosts={hosts} id={tab.id} className="tools-tab-body" hidden={tab.id !== pane.activeTabId} />
+            ))}
+          </ToolsPaneFrame>
+        )}
+      />
+      <StablePortals
+        hosts={hosts}
+        items={panes(area.root).flatMap((pane) =>
+          pane.tabs.map((tab) => ({
+            id: tab.id,
+            content: (
+              <div id={`tools-tab-${tab.id}`} role="tabpanel" className="tools-tab-content">
+                {renderTab(pane, tab, tab.id === pane.activeTabId)}
+              </div>
+            ),
+          })),
+        )}
+      />
+    </>
   )
 }

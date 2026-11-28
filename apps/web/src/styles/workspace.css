@@ -80,11 +80,48 @@
 
 .tools-tabbar {
   display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 2px;
+  border-bottom: 1px solid var(--border-default);
+  padding: 4px 6px;
+}
+
+.tools-tabs {
+  display: flex;
+  flex: 1 1 auto;
   min-width: 0;
   gap: 2px;
   overflow-x: auto;
-  border-bottom: 1px solid var(--border-default);
-  padding: 4px 6px;
+}
+
+.tools-pane-action {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius-md, 6px);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.tools-pane-action:hover {
+  background: var(--surface-subtle);
+  color: var(--text-primary);
+}
+
+.tools-pane-action svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.3;
 }
 
 .tools-tab {
@@ -120,7 +157,15 @@
   display: none;
 }
 
-.tools-tab-body > .terminal-panel {
+.tools-tab-content {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.tools-tab-content > .terminal-panel {
   border: 0;
   border-radius: 0;
   box-shadow: none;
@@ -2710,6 +2755,19 @@ iframe.project-file-image {
   display: grid;
   min-width: 0;
   min-height: 0;
+}
+
+/* A pane's slot and the node it adopts (see layout/stable-host.tsx) fill the panel like the pane itself did. */
+.host-slot,
+.stable-host {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+}
+
+.host-slot[hidden] {
+  display: none;
 }
 
 .pane-drop-target {

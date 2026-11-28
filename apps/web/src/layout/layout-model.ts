@@ -199,6 +199,34 @@ export function closeTab(area: Area, paneId: string, tabId: string): Area | null
   return root ? { ...area, root } : null
 }
 
+/**
+ * Moves one tab of a pane into a new pane beside it (the tab keeps its id, so its content can follow it). The source
+ * pane keeps its other tabs; null when it has no other tab, the area is full, or the tab is not there.
+ */
+export function moveTabToSplit(area: Area, paneId: string, tabId: string, side: SplitSide, newId: IdFactory = defaultIdFactory): Area | null {
+  const source = findPane(area, paneId)
+  const tab = source?.tabs.find((candidate) => candidate.id === tabId)
+  if (!source || !tab || source.tabs.length < 2 || paneCount(area) >= AREA_MAX_PANES[area.kind]) return null
+  const without = closeTab(area, paneId, tabId)
+  return without ? splitPane(without, paneId, side, tab, newId) : null
+}
+
+/**
+ * Closes a pane by moving its tabs into another pane (the one before it in reading order, or else the next) — for
+ * areas whose tabs are tools that should not close with the pane. The receiving pane keeps its active tab and gets focus.
+ */
+export function mergePane(area: Area, paneId: string): Area | null {
+  const all = panes(area.root)
+  const index = all.findIndex((candidate) => candidate.id === paneId)
+  const source = all[index]
+  const target = all[index - 1] ?? all[index + 1]
+  if (!source || !target) return null
+  const closed = closePane(area, paneId)
+  if (!closed) return null
+  const root = mapNode(closed.root, (node) => (node.type === 'pane' && node.id === target.id ? { ...node, tabs: [...node.tabs, ...source.tabs] } : node))
+  return root ? { ...closed, root, focusedPaneId: target.id } : null
+}
+
 // ---- Persistence (P4: layouts are saved locally and restored on reload) ----
 
 const tabSchema: z.ZodType<LayoutTab> = z.discriminatedUnion('kind', [

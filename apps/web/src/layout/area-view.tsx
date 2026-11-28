@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 import { Group, type Layout, Panel, Separator } from 'react-resizable-panels'
-import type { Area, LayoutNode, PaneNode, SplitNode } from './layout-model'
+import { type Area, type LayoutNode, type PaneNode, panes, type SplitNode } from './layout-model'
+import { HostSlot, StablePortals, useStableHosts } from './stable-host'
 
 export type AreaViewProps = {
   area: Area
@@ -19,6 +20,7 @@ export type AreaViewProps = {
  * Desktop and Web, so it touches nothing outside the tree it is given (no URL, no document title).
  */
 export function AreaView({ area, renderPane, onSplitSizesChange, minPaneSize = 280, className }: AreaViewProps) {
+  const hosts = useStableHosts()
   function panel(child: LayoutNode, size: number) {
     return (
       <Panel key={child.id} id={child.id} defaultSize={String(size)} minSize={minPaneSize} className="layout-panel">
@@ -53,10 +55,16 @@ export function AreaView({ area, renderPane, onSplitSizesChange, minPaneSize = 2
   }
 
   function node(current: LayoutNode): ReactNode {
-    return current.type === 'pane' ? renderPane(current, { focused: current.id === area.focusedPaneId }) : group(current, current.id)
+    return current.type === 'pane' ? <HostSlot hosts={hosts} id={current.id} className="layout-pane-slot" /> : group(current, current.id)
   }
 
-  // The root is always one group with a stable key, so a pane keeps its React identity (Timeline, drafts, scroll,
-  // terminal connection) when the area goes from one pane to several side by side.
-  return group(area.root, 'root')
+  // Panes render once each into their own node, which the slot in the tree adopts: reshaping the tree (a nested split,
+  // a closed neighbour) moves DOM but never remounts a pane. The root group keeps a stable key so the common case —
+  // one pane becoming several side by side — does not even move DOM.
+  return (
+    <>
+      {group(area.root, 'root')}
+      <StablePortals hosts={hosts} items={panes(area.root).map((pane) => ({ id: pane.id, content: renderPane(pane, { focused: pane.id === area.focusedPaneId }) }))} />
+    </>
+  )
 }

@@ -1277,9 +1277,10 @@ function WorkspaceShell() {
               minSize={TOOLS_AREA_MIN_WIDTH}
               defaultSize="38"
               className="apps-tools-panel"
-              onResize={(size) => {
-                // Dragging the separator past the minimum collapses the area; keep the toggle in step with it.
-                if (size.inPixels === 0 && toolsOpen) setToolsOpen(false)
+              onResize={(size, _id, previous) => {
+                // Dragging the separator past the minimum collapses the area; keep the toggle in step with it. The first
+                // report (before the group is measured) is not a collapse.
+                if (size.inPixels === 0 && (previous?.inPixels ?? 0) > 0 && toolsOpen) setToolsOpen(false)
               }}
             >
               <div className="apps-tools-content" hidden={!toolsOpen}>

@@ -7,6 +7,8 @@ import {
   createArea,
   focusedPane,
   type LayoutTab,
+  mergePane,
+  moveTabToSplit,
   openSession,
   paneCount,
   panes,
@@ -147,5 +149,42 @@ describe('parseArea', () => {
     expect(parseArea({ kind: 'main', root: { type: 'pane', id: 'p', tabs: [terminal('t')], activeTabId: 't' }, focusedPaneId: 'p' }, 'main')).toBeNull()
     expect(parseArea({ kind: 'main', root: { type: 'pane', id: 'p', tabs: [session('s1', 'p')], activeTabId: 'p' }, focusedPaneId: 'p' }, 'main')).toBeNull()
     expect(parseArea('not a layout', 'main')).toBeNull()
+  })
+
+  describe('moving tool tabs between panes', () => {
+    function tools() {
+      const newId = ids()
+      const files = createArea('tools', { kind: 'files', id: 'files' }, newId)
+      const withChanges = addTab(files, files.focusedPaneId, { kind: 'changes', id: 'changes' }) ?? files
+      return { newId, area: addTab(withChanges, withChanges.focusedPaneId, terminal('term')) ?? withChanges }
+    }
+
+    it('moves a tab into a new pane below and focuses it, keeping the tab id', () => {
+      const { newId, area } = tools()
+      const moved = moveTabToSplit(area, area.focusedPaneId, 'term', 'bottom', newId)
+      if (!moved) throw new Error('move failed')
+      expect(panes(moved.root).map((pane) => pane.tabs.map((tab) => tab.id))).toEqual([['files', 'changes'], ['term']])
+      expect(focusedPane(moved).activeTabId).toBe('term')
+      expect(moved.root.type === 'split' && moved.root.direction).toBe('column')
+    })
+
+    it("does not move a pane's only tab", () => {
+      const { newId, area } = tools()
+      const moved = moveTabToSplit(area, area.focusedPaneId, 'term', 'bottom', newId)
+      if (!moved) throw new Error('move failed')
+      expect(moveTabToSplit(moved, moved.focusedPaneId, 'term', 'bottom', newId)).toBeNull()
+    })
+
+    it("merges a pane's tabs into its neighbour and focuses it", () => {
+      const { newId, area } = tools()
+      const moved = moveTabToSplit(area, area.focusedPaneId, 'term', 'bottom', newId)
+      if (!moved) throw new Error('move failed')
+      const merged = mergePane(moved, moved.focusedPaneId)
+      if (!merged) throw new Error('merge failed')
+      expect(paneCount(merged)).toBe(1)
+      expect(focusedPane(merged).tabs.map((tab) => tab.id)).toEqual(['files', 'changes', 'term'])
+      expect(focusedPane(merged).activeTabId).toBe('changes')
+      expect(mergePane(merged, merged.focusedPaneId)).toBeNull()
+    })
   })
 })

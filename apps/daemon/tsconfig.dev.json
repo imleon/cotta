@@ -3,7 +3,8 @@
   "compilerOptions": {
     "baseUrl": ".",
     "paths": {
-      "@cotta/shared": ["../../packages/shared/src/index.ts"]
+      "@cotta/shared": ["../../packages/shared/src/index.ts"],
+      "@cotta/shared/cloud-protocol": ["../../packages/shared/src/cloud-protocol.ts"]
     }
   }
 }

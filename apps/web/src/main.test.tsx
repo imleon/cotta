@@ -14,7 +14,9 @@ const mocks = vi.hoisted(() => ({
   pins: vi.fn(),
   resolved: vi.fn(),
   rejected: vi.fn(),
-  connectListVersions: vi.fn<(onEvent: (event: ListVersionsEvent) => void) => { close: () => void }>(() => ({ close: vi.fn() })),
+  connectListVersions: vi.fn<(onEvent: (event: ListVersionsEvent) => void, onError?: () => void, openSessions?: Array<{ projectId: string; sessionId: string }>) => { close: () => void }>(() => ({
+    close: vi.fn(),
+  })),
   selectSession: vi.fn(),
   selection: vi.fn(),
 }))
@@ -58,7 +60,29 @@ vi.mock('./app/session-history', async (importOriginal) => ({
     </>
   ),
 }))
-vi.mock('./app/workspace-panel', () => ({ WorkspacePanel: ({ chatHeader }: { chatHeader: ReactElement }) => chatHeader, WorkspacePaneToggleIcon: () => null }))
+vi.mock('./app/workspace-panel', () => ({
+  // Each pane exposes what it was given and the callbacks it would call, labelled by the session it shows.
+  WorkspacePanel: ({
+    chatHeader,
+    selectedSessionId,
+    transcriptSignal,
+    onSessionCreated,
+  }: {
+    chatHeader: ReactElement
+    selectedSessionId: string | null
+    transcriptSignal: unknown
+    onSessionCreated: (projectId: string, sessionId: string) => void
+  }) => (
+    <>
+      {chatHeader}
+      <span data-testid={`signal ${selectedSessionId ?? 'draft'}`}>{transcriptSignal ? JSON.stringify(transcriptSignal) : ''}</span>
+      <button type="button" onClick={() => onSessionCreated('project', 'created')}>
+        Create from {selectedSessionId ?? 'draft'}
+      </button>
+    </>
+  ),
+  WorkspacePaneToggleIcon: () => null,
+}))
 vi.mock('./app/terminal-panel', () => ({
   TerminalPanel: ({ open, onClose, onConnectedChange }: { open: boolean; onClose: () => void; onConnectedChange: (connected: boolean) => void }) => (
     <div hidden={!open}>
@@ -268,6 +292,96 @@ describe('workbench layout', () => {
     expect(mocks.sessions).toHaveBeenCalledWith([{ projectId: 'project', limit: 1, selectedSessionId: 'other' }])
     expect([...document.querySelectorAll('.workspace-panel')].map((pane) => pane.getAttribute('data-waiting'))).toEqual([null, 'true'])
     expect(JSON.parse(window.sessionStorage.getItem('cotta.workbench-layout') ?? '{}').main.focusedPaneId).toBe('pane-a')
+  })
+})
+
+describe('pane isolation', () => {
+  const tab = (id: string, sessionId: string | null) => ({ kind: 'session', id, machineId: 'same-origin', projectId: 'project', sessionId })
+  function storeTwoPanes(left: string | null, right: string | null, focusedPaneId: 'pane-a' | 'pane-b') {
+    const main = {
+      kind: 'main',
+      focusedPaneId,
+      root: {
+        type: 'split',
+        id: 'split',
+        direction: 'row',
+        sizes: [50, 50],
+        children: [
+          { type: 'pane', id: 'pane-a', tabs: [tab('tab-a', left)], activeTabId: 'tab-a' },
+          { type: 'pane', id: 'pane-b', tabs: [tab('tab-b', right)], activeTabId: 'tab-b' },
+        ],
+      },
+    }
+    window.sessionStorage.setItem('cotta.workbench-layout', JSON.stringify({ main, tools: null, toolsOpen: false }))
+  }
+  function selectionOf(sessionId: string | null) {
+    mocks.selection.mockReturnValue({
+      selectedProjectId: 'project',
+      selectedSessionId: sessionId,
+      projectList: [{ id: 'project', name: 'coconut' }],
+      projectsQuery: {},
+      selectedProjectSessionsQuery: { data: { sessions: sessionId ? [{ id: sessionId, title: sessionId, lastActivityAt: 0 }] : [], hasMore: false, nextCursor: null } },
+      selectSession: mocks.selectSession,
+      selectProject: vi.fn(),
+      clearSelection: vi.fn(),
+    })
+  }
+  const storedPanes = () => {
+    const main = JSON.parse(window.sessionStorage.getItem('cotta.workbench-layout') ?? '{}').main
+    return { focused: main.focusedPaneId as string, sessions: main.root.children.map((pane: { tabs: Array<{ sessionId: string | null }> }) => pane.tabs[0]?.sessionId ?? null) }
+  }
+
+  it('puts a session created by a pane that lost focus into that pane, leaving the focus where it is', async () => {
+    storeTwoPanes(null, 'other', 'pane-b')
+    selectionOf('other')
+    window.history.replaceState(null, '', '/s/other')
+    render(app)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Create from draft' }))
+
+    await waitFor(() => expect(storedPanes()).toEqual({ focused: 'pane-b', sessions: ['created', 'other'] }))
+    expect(mocks.selectSession).not.toHaveBeenCalled()
+  })
+
+  it('selects a session created by the focused pane, so the URL and rail follow it', async () => {
+    storeTwoPanes('other', null, 'pane-b')
+    selectionOf(null)
+    window.history.replaceState(null, '', '/')
+    render(app)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Create from draft' }))
+
+    expect(mocks.selectSession).toHaveBeenCalledWith('project', 'created')
+  })
+
+  it('delivers a session change only to the pane showing that session, focused or not', async () => {
+    storeTwoPanes('session', 'other', 'pane-a')
+    selectionOf('session')
+    window.history.replaceState(null, '', '/s/session')
+    render(app)
+    await screen.findByTestId('signal other')
+    // The stream watches every open session, the focused one first.
+    const openSessions = mocks.connectListVersions.mock.calls.at(-1)?.[2]
+    expect(openSessions).toEqual([
+      { projectId: 'project', sessionId: 'session' },
+      { projectId: 'project', sessionId: 'other' },
+    ])
+    const onEvent = mocks.connectListVersions.mock.calls.at(-1)?.[0]
+    if (!onEvent) throw new Error('List version callback was not registered')
+
+    await act(async () =>
+      onEvent({
+        epoch: '00000000-0000-4000-8000-000000000001',
+        projectsVersion: 0,
+        projectVersions: [],
+        sessionVersions: [],
+        subagentVersions: [],
+        sessionChanges: [{ projectId: 'project', sessionId: 'other', kind: 'changed', version: 'v2', reset: false, invalidateFromTurnId: null }],
+      }),
+    )
+
+    expect(screen.getByTestId('signal other').textContent).toContain('"version":"v2"')
+    expect(screen.getByTestId('signal session').textContent).toBe('')
   })
 })
 

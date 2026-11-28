@@ -97,4 +97,17 @@ describe('ToolsArea', () => {
     expect(paneCount(area)).toBe(1)
     expect(terminalLife).toEqual({ mounts: 1, unmounts: 0 })
   })
+
+  it('retargets Files and Changes when the focused project changes, but leaves the terminal alone', () => {
+    terminalLife.mounts = 0
+    terminalLife.unmounts = 0
+    const area = toolsArea()
+    const tools = (projectId: string) => <ToolsArea area={area} onAreaChange={vi.fn()} visible project={{ projectId, currentCwd: null }} onTerminalConnectedChange={vi.fn()} />
+    const view = render(tools('p1'))
+    view.rerender(tools('p2'))
+
+    expect(screen.getByLabelText('explorer files', { selector: 'output' }).getAttribute('data-project')).toBe('p2')
+    expect(screen.getByLabelText('explorer changes', { selector: 'output' }).getAttribute('data-project')).toBe('p2')
+    expect(terminalLife).toEqual({ mounts: 1, unmounts: 0 })
+  })
 })

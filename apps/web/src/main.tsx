@@ -220,6 +220,9 @@ function WorkspaceShell() {
   // The main area's panes. The focused pane always shows the shell's selection; other panes keep their own session.
   const [mainArea, setMainArea] = useState<Area>(() => storedLayout.main ?? createArea('main', sessionTab(null, null)))
   const mainPanes = panes(mainArea.root)
+  // The latest layout, for callbacks that complete after the render that created them (a session created by a pane).
+  const mainAreaRef = useRef(mainArea)
+  mainAreaRef.current = mainArea
   // A restored layout waits for the URL's session to resolve before the selection drives the focused pane, so the
   // empty selection of the first render does not wipe the restored pane. Ends with the first resolution or selection.
   const restoringFocusedPaneRef = useRef(storedLayout.main !== null && sessionLocationFromPath() !== null)
@@ -379,6 +382,22 @@ function WorkspaceShell() {
     setSelectedRailContext(null)
     setProjectChoiceOpen(false)
     selection.selectProject(projectId)
+  }
+
+  /**
+   * A pane's first turn created its session. The pane that created it shows it: through the selection (URL, rail)
+   * when it still has focus, otherwise in place without taking focus from the pane the user moved to.
+   */
+  function handlePaneSessionCreated(paneId: string, projectId: string, sessionId: string) {
+    if (mainAreaRef.current.focusedPaneId === paneId) {
+      handleSessionCreated(projectId, sessionId)
+      return
+    }
+    setMainArea((area) => {
+      const next = replaceActiveTab(area, paneId, sessionTab(projectId, sessionId))
+      return next ? { ...next, focusedPaneId: area.focusedPaneId } : area
+    })
+    void refreshVisibleWindows([projectId])
   }
 
   function handleSessionCreated(projectId: string, sessionId: string) {
@@ -1212,13 +1231,14 @@ function WorkspaceShell() {
                   searchTarget={focused && searchNavigation?.sessionId === paneSessionId ? searchNavigation.target : null}
                   onSearchTargetHandled={() => setSearchNavigation((current) => (current ? { ...current, target: null } : current))}
                   onJumpToLatest={() => {
-                    if (!selection.selectedSessionId) return
+                    // This pane's session: the press that triggered it may have just moved focus here.
+                    if (!paneSessionId) return
                     const queryNonce = searchQueryNonceRef.current + 1
                     searchQueryNonceRef.current = queryNonce
-                    setSearchNavigation({ sessionId: selection.selectedSessionId, anchorTurnId: null, target: { kind: 'jump-latest', queryNonce } })
+                    setSearchNavigation({ sessionId: paneSessionId, anchorTurnId: null, target: { kind: 'jump-latest', queryNonce } })
                   }}
                   refreshSessionLists={refreshVisibleWindows}
-                  onSessionCreated={handleSessionCreated}
+                  onSessionCreated={(createdProjectId, createdSessionId) => handlePaneSessionCreated(pane.id, createdProjectId, createdSessionId)}
                   settings={settings}
                   onForkSession={handleForkSession}
                   onNotify={setToast}

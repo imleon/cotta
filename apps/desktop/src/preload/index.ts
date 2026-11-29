@@ -1,15 +1,17 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { CottaDesktopBridge, LocalMachineState } from '../shared/local-machine.js'
+import type { CottaDesktopBridge, MachineSummary } from '../shared/machines.js'
 
 // The page's only way to the host: a few named calls, no Node, no raw IPC.
 const bridge: CottaDesktopBridge = {
-  localMachineState: () => ipcRenderer.invoke('local-machine:state'),
-  onLocalMachineState(listener) {
-    const handler = (_event: unknown, state: LocalMachineState) => listener(state)
-    ipcRenderer.on('local-machine:state', handler)
-    return () => ipcRenderer.removeListener('local-machine:state', handler)
+  machines: () => ipcRenderer.invoke('machines:list'),
+  onMachines(listener) {
+    const handler = (_event: unknown, machines: MachineSummary[]) => listener(machines)
+    ipcRenderer.on('machines:changed', handler)
+    return () => ipcRenderer.removeListener('machines:changed', handler)
   },
-  localMachineAction: (action) => ipcRenderer.invoke('local-machine:action', action),
+  machineAction: (machineId, action) => ipcRenderer.invoke('machines:action', machineId, action),
+  addSshMachine: (destination) => ipcRenderer.invoke('machines:add-ssh', destination),
+  removeMachine: (machineId) => ipcRenderer.invoke('machines:remove', machineId),
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
 }
 

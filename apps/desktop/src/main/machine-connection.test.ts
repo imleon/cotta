@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { clientAuthMessageText } from '@cotta/shared'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { clientIdForKey, developmentSecretBox, loadOrCreateClientIdentity, type SecretBox } from './client-identity.js'
-import { type CliResult, type DaemonCli, LocalMachine } from './local-machine.js'
+import { type CliResult, type DaemonCli, MachineConnection, type MachineConnectionOptions } from './machine-connection.js'
 import { createMachineProxy } from './machine-proxy.js'
 
 const roots: string[] = []
@@ -108,12 +108,14 @@ function fakeDaemon(options: { machineId?: string | null; running?: boolean; pub
   return { daemon, cli, calls, fetch: fetchImpl as unknown as typeof fetch }
 }
 
-async function machineFor(fake: ReturnType<typeof fakeDaemon>, dir?: string) {
+async function machineFor(fake: ReturnType<typeof fakeDaemon>, dir?: string, extra: Partial<MachineConnectionOptions> = {}) {
   const root = dir ?? (await tempDir())
   const identity = loadOrCreateClientIdentity(join(root, 'client-key.pem'), developmentSecretBox)
   const opened: string[] = []
-  const machine = new LocalMachine({
+  const machine = new MachineConnection({
     cli: fake.cli,
+    label: 'This Mac',
+    registerName: 'test-mac',
     identity: () => identity,
     knownMachineFile: join(root, 'machines', 'local.json'),
     startArgs: ['service', 'install'],
@@ -121,6 +123,7 @@ async function machineFor(fake: ReturnType<typeof fakeDaemon>, dir?: string) {
     fetch: fake.fetch,
     clientName: 'test-mac',
     pollIntervalMs: 1,
+    ...extra,
   })
   return { machine, opened, root }
 }
@@ -167,6 +170,18 @@ describe('local machine', () => {
     expect(fake.calls.filter((args) => args[0] === 'service')).toHaveLength(1)
   })
 
+  it('explains a daemon that did not start in time with what the machine says', async () => {
+    const fake = fakeDaemon({ running: false, listensAfterPolls: 1_000_000 })
+    const { machine } = await machineFor(fake, undefined, { startTimeoutMs: 20, diagnose: async () => 'cotta.service: failed\n--- log\nError: listen EADDRINUSE' })
+    await machine.refresh()
+    await machine.act('start')
+    expect(machine.current()).toEqual({
+      phase: 'error',
+      message: 'The Cotta daemon on This Mac did not start within 0 seconds.',
+      details: 'cotta.service: failed\n--- log\nError: listen EADDRINUSE',
+    })
+  })
+
   it('refuses a daemon whose key differs from the one first seen locally', async () => {
     const fake = fakeDaemon()
     const { machine, root } = await machineFor(fake)
@@ -186,12 +201,94 @@ describe('local machine', () => {
   })
 })
 
+describe('remote machine', () => {
+  it('stops at an unknown host until it is trusted, then reaches the daemon through the tunnel', async () => {
+    const fake = fakeDaemon()
+    let trusted = false
+    const tunnels: number[] = []
+    const { machine } = await machineFor(fake, undefined, {
+      label: 'devbox',
+      preflight: async () => (trusted ? null : { phase: 'host_unknown', fingerprints: ['ED25519 SHA256:abc'] }),
+      trustHost: () => {
+        trusted = true
+      },
+      connect: async (status) => {
+        tunnels.push(Number(new URL(status.url as string).port))
+        return 'http://127.0.0.1:52001'
+      },
+    })
+    await machine.refresh()
+    expect(machine.current()).toEqual({ phase: 'host_unknown', fingerprints: ['ED25519 SHA256:abc'] })
+    expect(fake.calls).toEqual([])
+    await machine.act('trust_host')
+    expect(machine.current()).toMatchObject({ phase: 'ready', machine: { daemonUrl: 'http://127.0.0.1:52001' } })
+    expect(tunnels).toEqual([3000])
+    // Sign-in went through the tunnel's URL.
+    expect(fake.fetch).toHaveBeenCalledWith('http://127.0.0.1:52001/api/clients/session', expect.anything())
+  })
+
+  it('reconnects with backoff after the connection drops, then signs in again', async () => {
+    const fake = fakeDaemon()
+    let up = true
+    const { machine } = await machineFor(fake, undefined, {
+      label: 'devbox',
+      reconnectDelaysMs: [5, 5],
+      connect: async () => {
+        if (!up) throw new Error('SSH to devbox failed: Operation timed out')
+        return 'http://127.0.0.1:52001'
+      },
+    })
+    await machine.refresh()
+    expect(machine.current().phase).toBe('ready')
+    const phases: string[] = []
+    machine.subscribe((state) => phases.push(state.phase))
+
+    up = false
+    fake.daemon.tokens.clear()
+    machine.connectionLost('The SSH connection to devbox closed.')
+    expect(machine.current()).toMatchObject({ phase: 'reconnecting', message: 'The SSH connection to devbox closed.' })
+    await vi.waitFor(() => expect(machine.current()).toMatchObject({ phase: 'reconnecting', message: 'SSH to devbox failed: Operation timed out' }))
+    up = true
+    await vi.waitFor(() => expect(machine.current().phase).toBe('ready'))
+    expect(phases.filter((phase) => phase === 'error')).toEqual([])
+    // A failure later, outside reconnecting, is an error again rather than a silent retry loop.
+    up = false
+    await machine.act('retry')
+    expect(machine.current()).toMatchObject({ phase: 'error', message: 'SSH to devbox failed: Operation timed out' })
+  })
+})
+
+describe('connection probe', () => {
+  it('notices a daemon that stopped answering (dead tunnel) and reconnects', async () => {
+    const fake = fakeDaemon()
+    let hung = false
+    const lost = vi.fn()
+    const probing = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith('/api/health')) {
+        if (!hung) return Response.json({ ok: true })
+        return new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal?.reason)))
+      }
+      return fake.fetch(input, init)
+    }) as unknown as typeof fetch
+    const { machine } = await machineFor(fake, undefined, { label: 'devbox', fetch: probing, probe: { intervalMs: 5, timeoutMs: 20 }, onLost: lost, reconnectDelaysMs: [60_000] })
+    await machine.refresh()
+    expect(machine.current().phase).toBe('ready')
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(lost).not.toHaveBeenCalled()
+
+    hung = true
+    await vi.waitFor(() => expect(machine.current()).toMatchObject({ phase: 'reconnecting', message: 'devbox stopped answering.' }))
+    expect(lost).toHaveBeenCalledTimes(1)
+    machine.dispose()
+  })
+})
+
 describe('machine proxy', () => {
   it('forwards with the session, drops page credentials, and signs in again when the daemon restarted', async () => {
     const fake = fakeDaemon()
     const { machine } = await machineFor(fake)
     await machine.refresh()
-    const forward = createMachineProxy({ local: machine }, fake.fetch)
+    const forward = createMachineProxy((id) => (id === 'local' ? machine : undefined), fake.fetch)
 
     const first = await forward(new Request('cotta://app/machines/local/api/projects?limit=2', { headers: { Cookie: 'cotta_session=x' } }))
     expect(await first?.json()).toEqual({ path: '/api/projects', search: '?limit=2', method: 'GET', cookie: null })
@@ -200,6 +297,13 @@ describe('machine proxy', () => {
     const after = await forward(new Request('cotta://app/machines/local/api/sessions/s/turns', { method: 'POST', body: '{"text":"hi"}', headers: { 'Content-Type': 'application/json' } }))
     expect(after?.status).toBe(200)
     expect(await after?.json()).toMatchObject({ path: '/api/sessions/s/turns', method: 'POST' })
+
+    // The daemon cannot be reached at all (tunnel down): not retried, the machine reconnects.
+    const lost = vi.fn()
+    const unreachable = createMachineProxy(() => ({ sessionFor: () => machine.sessionFor(), connectionLost: lost }), (async () =>
+      Promise.reject(new TypeError('fetch failed'))) as unknown as typeof fetch)
+    expect((await unreachable(new Request('cotta://app/machines/local/api/projects')))?.status).toBe(503)
+    expect(lost).toHaveBeenCalledWith('The daemon could not be reached: fetch failed')
 
     expect(await forward(new Request('cotta://app/index.html'))).toBeNull()
     expect((await forward(new Request('cotta://app/machines/other/api/projects')))?.status).toBe(404)

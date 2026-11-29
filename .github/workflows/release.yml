@@ -60,9 +60,55 @@ jobs:
             dist-release/*.tar.gz
             dist-release/*.tar.gz.sha256
 
+  # Cotta.dmg for Apple Silicon, signed with the maintainer's self-signed certificate (stage 4, E7). The same
+  # certificate as local builds: the Keychain item holding the app's client key only opens for that signer.
+  # Secrets: MAC_SIGNING_P12 (base64 of the exported certificate and private key), MAC_SIGNING_PASSWORD.
+  desktop:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Import the signing certificate into a temporary keychain
+        env:
+          P12: ${{ secrets.MAC_SIGNING_P12 }}
+          P12_PASSWORD: ${{ secrets.MAC_SIGNING_PASSWORD }}
+        run: |
+          if [ -z "$P12" ]; then echo "::error::Set the MAC_SIGNING_P12 and MAC_SIGNING_PASSWORD secrets (see the comment on this job)."; exit 1; fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password=$(openssl rand -hex 24)
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/signing.p12"
+          # codesign may use the key without a prompt; the keychain is searched first.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          # A self-signed certificate is not a valid signing identity until trusted for code signing.
+          security find-certificate -c "Cotta Local Signing" -p "$keychain" > "$RUNNER_TEMP/signing.pem"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/signing.pem"
+          security find-identity -v -p codesigning "$keychain"
+      - run: npm run package --workspace @cotta/desktop
+      - name: Check the signature
+        run: |
+          codesign --verify --deep --strict apps/desktop/release/mac-arm64/Cotta.app
+          codesign -dvv apps/desktop/release/mac-arm64/Cotta.app 2>&1 | grep -E '^(Identifier|Authority)='
+      - uses: actions/upload-artifact@v5
+        with:
+          name: desktop-darwin-arm64
+          path: apps/desktop/release/*.dmg
+      - name: Remove the temporary keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [npm-package, daemon]
+    needs: [npm-package, daemon, desktop]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -80,7 +126,7 @@ jobs:
           # they stay out of "Latest" and don't pollute the default download.
           prerelease_flag=""
           case "$TAG" in *-*) prerelease_flag="--prerelease" ;; esac
-          gh release create "$TAG" dist-release/*.tgz dist-release/*.tar.gz dist-release/*.tar.gz.sha256 dist-release/install.sh \
+          gh release create "$TAG" dist-release/*.tgz dist-release/*.tar.gz dist-release/*.tar.gz.sha256 dist-release/install.sh dist-release/*.dmg \
             --title "$TAG" \
             --generate-notes \
             $prerelease_flag

@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "npm --prefix ../.. run build --workspace @cotta/shared && wrangler d1 migrations apply cotta-cloud --local && wrangler dev",
+    "deploy": "npm --prefix ../.. run build --workspace @cotta/shared && wrangler d1 migrations apply cotta-cloud --remote && wrangler deploy",
     "test": "vitest run src",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },

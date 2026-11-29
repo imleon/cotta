@@ -14,8 +14,8 @@ import {
 import { z } from 'zod'
 import { identityDir, type MachineIdentity } from './machine-identity.js'
 
-/** Local cloud backend served by `wrangler dev` until the cloud is deployed. */
-export const DEFAULT_CLOUD_URL = 'http://127.0.0.1:8787'
+/** The deployed Cotta cloud; `--cloud` or COTTA_CLOUD_URL points elsewhere (e.g. `wrangler dev` on http://127.0.0.1:8787). */
+export const DEFAULT_CLOUD_URL = 'https://cotta-cloud.lostleon.workers.dev'
 
 export function cloudUrl(override?: string): string {
   return (override ?? process.env.COTTA_CLOUD_URL ?? DEFAULT_CLOUD_URL).replace(/\/+$/, '')

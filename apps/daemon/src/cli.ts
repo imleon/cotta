@@ -320,7 +320,7 @@ async function serviceCommand(args: string[], reconfigureGithub: boolean): Promi
   let environment = readDetectedEnvironment()
   if (!environment) {
     environment = await detectEnvironment()
-    if (environment) console.log(`Detected PATH from your login shell (${environment.shell}).`)
+    if (environment) console.log(`Detected the environment of your login shell (${environment.shell}).`)
     else console.error("Could not read PATH from your login shell; the service uses this shell's PATH. Run `cotta env detect` and reinstall to change it.")
   }
   return service.installService({ command, environment: service.serviceEnvironment(environment?.path ?? null), logPath: logFilePath() }, io)

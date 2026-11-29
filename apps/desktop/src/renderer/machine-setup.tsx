@@ -49,18 +49,25 @@ function Step({ state, name, remote, act, openExternal }: { state: MachineState;
           {state.canInstall ? (
             <>
               <p className="muted">
-                Installing downloads the matching release from GitHub with <code>install.sh</code> into <code>~/.cotta</code>
+                Installing runs <code>install.sh</code> {remote ? `on ${name}` : 'here'}: it downloads the matching release from GitHub into <code>~/.cotta</code>
                 {remote ? ' (needs curl or wget, and tar)' : ''}.
               </p>
               <button type="button" onClick={() => act('install')}>
                 Install
               </button>
             </>
-          ) : (
+          ) : null}
+          {state.command ? (
+            <>
+              <p className="muted">Or run this on {name} yourself (for example when it needs a proxy to reach GitHub), then Retry:</p>
+              <CopyableCommand command={state.command} />
+            </>
+          ) : null}
+          {!state.canInstall && !state.command ? (
             <p className="muted">
               Install it with <code>install.sh</code>, then retry.
             </p>
-          )}
+          ) : null}
           <button type="button" className="secondary" onClick={() => act('retry')}>
             Retry
           </button>
@@ -131,6 +138,27 @@ function Step({ state, name, remote, act, openExternal }: { state: MachineState;
         </>
       )
   }
+}
+
+function CopyableCommand({ command }: { command: string }) {
+  const [copied, setCopied] = useState(false)
+  return (
+    <div className="command">
+      <code>{command}</code>
+      <button
+        type="button"
+        className="secondary"
+        onClick={() =>
+          void navigator.clipboard.writeText(command).then(() => {
+            setCopied(true)
+            setTimeout(() => setCopied(false), 1500)
+          })
+        }
+      >
+        {copied ? 'Copied' : 'Copy'}
+      </button>
+    </div>
+  )
 }
 
 /** Adding a machine reached over SSH with the user's own OpenSSH setup. */

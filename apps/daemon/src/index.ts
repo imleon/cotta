@@ -14,7 +14,7 @@ import type { createClaudeSessionRegistry } from './claude-session-registry.js'
 import type { ClientAuthenticator } from './client-auth.js'
 import { createCottaCore, createSessionMutationTarget } from './core.js'
 import { acquireServerLock, serverUrl, writePidRecord } from './cotta-home.js'
-import { applyDetectedEnvironment, readDetectedEnvironment } from './environment.js'
+import { loadEnvironmentAtStart } from './environment.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
 import { LiveTurnManager } from './live-turn-manager.js'
 import { defaultModelCatalogProvider, type ModelCatalogProvider } from './model-catalog.js'
@@ -285,8 +285,10 @@ export async function runServer(opts: { reconfigureGithub: boolean }): Promise<b
   if (!acquireServerLock()) return false
   // Write the pid now, not on listen, so `cotta stop` can still kill a server stuck in setup; readiness is probed over HTTP.
   writePidRecord({ pid: process.pid, host, port, startedAt: Date.now() })
-  // The user's detected PATH (from install or a recheck), before anything spawns the CLI or its tools.
-  applyDetectedEnvironment(readDetectedEnvironment())
+  // The user's shell environment (PATH, proxies, Claude Code's variables), before anything spawns the CLI or its tools.
+  const loaded = await loadEnvironmentAtStart()
+  if (loaded.environment) console.log(`Environment from ${loaded.environment.shell}${loaded.fresh ? '' : ` (saved ${loaded.environment.detectedAt}; the shell could not be read now)`}.`)
+  else console.log("Could not read your login shell's environment; Claude Code runs with the service's. Run `cotta env detect` to check.")
   const core = await createCottaCore({
     onSettingsReady: (settingsStore) => ensureGithubConfig(settingsStore, { force: opts.reconfigureGithub }),
   })

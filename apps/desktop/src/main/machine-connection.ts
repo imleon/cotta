@@ -92,6 +92,8 @@ export type MachineConnectionOptions = {
   startArgs: string[]
   /** Installs the daemon; absent when there is nothing to install (development). */
   install?: () => Promise<CliResult>
+  /** The line to run on the machine to install the daemon by hand, shown beside Install. */
+  manualInstallCommand?: string
   /** The name the machine registers with; absent lets the daemon use its own hostname. */
   registerName?: string
   /**
@@ -204,7 +206,8 @@ export class MachineConnection {
     try {
       const stop = this.options.preflight ? await this.options.preflight() : null
       if (stop) return this.set(stop)
-      if (!(await this.options.cli.available())) return this.set({ phase: 'not_installed', canInstall: Boolean(this.options.install) })
+      if (!(await this.options.cli.available()))
+        return this.set({ phase: 'not_installed', canInstall: Boolean(this.options.install), ...(this.options.manualInstallCommand ? { command: this.options.manualInstallCommand } : {}) })
       const status = await this.status()
       if (!status.running || !status.url) {
         this.session = null
@@ -276,7 +279,7 @@ export class MachineConnection {
     if (action === 'install' && this.options.install) {
       this.set({ phase: 'installing' })
       const result = await this.options.install()
-      if (result.code !== 0) return this.set({ phase: 'error', message: `Installing the Cotta daemon failed: ${lastLine(result)}` })
+      if (result.code !== 0) return this.set({ phase: 'error', message: `Installing the Cotta daemon failed: ${lastLine(result)}`, details: outputTail(result) })
       return this.refresh()
     }
     if (action === 'start') {
@@ -409,6 +412,12 @@ export class MachineConnection {
     await this.refresh()
     return this.state.phase === 'ready' ? this.session : null
   }
+}
+
+/** The last lines a command printed (stdout, then stderr), for an error's details. */
+function outputTail(result: CliResult, lines = 30): string | undefined {
+  const text = `${result.stdout}${result.stdout && result.stderr ? '\n' : ''}${result.stderr}`.trim()
+  return text ? text.split('\n').slice(-lines).join('\n') : undefined
 }
 
 function lastLine(result: CliResult): string {

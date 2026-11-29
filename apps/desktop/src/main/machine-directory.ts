@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { LOCAL_MACHINE_ID, type MachineSummary } from '../shared/machines.js'
 import { type DaemonStatus, MachineConnection, type MachineConnectionOptions } from './machine-connection.js'
-import { type HostCheck, Ssh, type SshOptions, validDestination } from './ssh.js'
+import { type HostCheck, manualInstallCommand, Ssh, type SshOptions, validDestination } from './ssh.js'
 
 type SavedMachine = { id: string; destination: string }
 
@@ -72,6 +72,7 @@ export class MachineDirectory {
       knownMachineFile: join(this.options.dataDir, 'machines', `${saved.id}.json`),
       startArgs: ['service', 'install'],
       install: () => ssh.install(this.options.daemonVersion),
+      manualInstallCommand: manualInstallCommand(this.options.daemonVersion),
       diagnose: () => ssh.diagnose(),
       probe: { intervalMs: 5000, timeoutMs: 4000 },
       onLost: () => tunnel.close(),

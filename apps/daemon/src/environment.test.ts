@@ -1,8 +1,8 @@
-import { mkdtemp, rm, stat } from 'node:fs/promises'
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { applyDetectedEnvironment, detectEnvironment, mergePath, probeShellPath, readDetectedEnvironment } from './environment.js'
+import { applyDetectedEnvironment, carriedVariable, detectEnvironment, loadEnvironmentAtStart, mergePath, probeShellEnvironment, probeShellPath, readDetectedEnvironment } from './environment.js'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -28,10 +28,61 @@ describe('detected environment', () => {
   it('saves what the shell reported, privately, and reads it back', async () => {
     const file = await tempFile()
     const now = () => new Date('2026-11-28T00:00:00.000Z')
-    const saved = await detectEnvironment({ shell: '/bin/zsh', file, now, probe: async () => '/home/u/.local/bin:/usr/bin' })
-    expect(saved).toEqual({ version: 1, shell: '/bin/zsh', path: '/home/u/.local/bin:/usr/bin', detectedAt: '2026-11-28T00:00:00.000Z' })
+    const shellEnv = {
+      PATH: '/home/u/.local/bin:/usr/bin',
+      HTTPS_PROXY: 'http://proxy:8080',
+      ANTHROPIC_BASE_URL: 'https://gw.example',
+      PWD: '/home/u',
+      SSH_CONNECTION: 'x',
+      PORT: '9',
+      COTTA_DB_PATH: '/x',
+    }
+    const saved = await detectEnvironment({ shell: '/bin/zsh', file, now, probe: async () => shellEnv })
+    // The user's setup is kept; the shell's session (PWD, SSH_*) and the daemon's own variables are not.
+    expect(saved).toEqual({
+      version: 2,
+      shell: '/bin/zsh',
+      path: '/home/u/.local/bin:/usr/bin',
+      env: { HTTPS_PROXY: 'http://proxy:8080', ANTHROPIC_BASE_URL: 'https://gw.example' },
+      detectedAt: '2026-11-28T00:00:00.000Z',
+    })
     expect(readDetectedEnvironment(file)).toEqual(saved)
     expect((await stat(file)).mode & 0o777).toBe(0o600)
+  })
+
+  it('carries the user’s variables into the daemon, never over its own', () => {
+    const env: NodeJS.ProcessEnv = { PATH: '/usr/bin', PORT: '3100', HTTPS_PROXY: 'http://old' }
+    applyDetectedEnvironment({ version: 2, shell: '/bin/bash', path: '/home/u/bin', env: { HTTPS_PROXY: 'http://proxy:8080', ANTHROPIC_AUTH_TOKEN: 't', PORT: '1' }, detectedAt: 'x' }, env)
+    expect(env).toEqual({ PATH: '/home/u/bin:/usr/bin', PORT: '3100', HTTPS_PROXY: 'http://proxy:8080', ANTHROPIC_AUTH_TOKEN: 't' })
+    expect(carriedVariable('XDG_SESSION_ID')).toBe(false)
+    expect(carriedVariable('NVM_DIR')).toBe(true)
+  })
+
+  it('reads the shell afresh on start, and falls back to the saved environment when it cannot', async () => {
+    const file = await tempFile()
+    const saved = await detectEnvironment({ shell: '/bin/sh', file, probe: async () => ({ PATH: '/saved/bin', HTTP_PROXY: 'saved' }) })
+    const env = process.env
+    const before = { PATH: env.PATH, HTTP_PROXY: env.HTTP_PROXY }
+    try {
+      const loaded = await loadEnvironmentAtStart({ file, detect: async () => null })
+      expect(loaded).toEqual({ environment: saved, fresh: false })
+      expect(env.HTTP_PROXY).toBe('saved')
+      const fresh = await loadEnvironmentAtStart({ file, detect: (options) => detectEnvironment({ ...options, shell: '/bin/sh', probe: async () => ({ PATH: '/new/bin', HTTP_PROXY: 'new' }) }) })
+      expect(fresh.fresh).toBe(true)
+      expect(env.HTTP_PROXY).toBe('new')
+      expect(readDetectedEnvironment(file)?.env).toEqual({ HTTP_PROXY: 'new' })
+    } finally {
+      env.PATH = before.PATH
+      if (before.HTTP_PROXY === undefined) delete env.HTTP_PROXY
+      else env.HTTP_PROXY = before.HTTP_PROXY
+    }
+  })
+
+  it('still reads a version 1 file (PATH only)', async () => {
+    const file = await tempFile()
+    await detectEnvironment({ shell: '/bin/sh', file, probe: async () => ({ PATH: '/a' }) })
+    await writeFile(file, JSON.stringify({ version: 1, shell: '/bin/zsh', path: '/old/bin', detectedAt: 'x' }))
+    expect(readDetectedEnvironment(file)).toEqual({ version: 1, shell: '/bin/zsh', path: '/old/bin', detectedAt: 'x' })
   })
 
   it('saves nothing when the shell cannot be read, and ignores a damaged file', async () => {
@@ -40,11 +91,19 @@ describe('detected environment', () => {
     expect(readDetectedEnvironment(file)).toBeNull()
   })
 
-  it('reads PATH from a real shell between markers, ignoring what its startup prints', async () => {
-    // /bin/sh reads no rc file non-interactively; -l -i is still accepted. The value must come back verbatim.
-    const path = await probeShellPath('/bin/sh')
-    expect(path).toBeTruthy()
-    expect(path).not.toContain('__COTTA_PATH__')
+  it('reads the environment from a real shell between markers, multi-line values intact', async () => {
+    // /bin/sh reads no rc file non-interactively; -l -i is still accepted. Values must come back verbatim.
+    const previous = process.env.COTTA_TEST_MULTILINE
+    process.env.COTTA_TEST_MULTILINE = 'line one\nline "two" __COTTA_ENV__'
+    try {
+      const env = await probeShellEnvironment('/bin/sh')
+      expect(env?.PATH).toBeTruthy()
+      expect(env?.COTTA_TEST_MULTILINE).toBe('line one\nline "two" __COTTA_ENV__')
+    } finally {
+      if (previous === undefined) delete process.env.COTTA_TEST_MULTILINE
+      else process.env.COTTA_TEST_MULTILINE = previous
+    }
+    expect(await probeShellPath('/bin/sh')).toBeTruthy()
     expect(await probeShellPath('/nonexistent/shell')).toBeNull()
   })
 })

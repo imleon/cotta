@@ -36,22 +36,33 @@ export type HostCheck =
   | { status: 'unknown'; fingerprints: string[]; entries: string }
   | { status: 'failed'; message: string }
 
-/**
- * The shell script that installs `version` of the daemon with that release's install.sh (needs curl or wget, and
- * tar), on this Mac or over SSH, without its service (the Start step). The version is given rather than looked up,
- * which needs the GitHub API (rate limited, not always reachable), and is the one this app goes with, so every
- * machine runs the same version.
- */
-export function installCommand(version: string): string {
+function releaseInstallScript(version: string): string {
   if (!/^[0-9A-Za-z.+-]+$/.test(version)) throw new Error(`Not a release version: ${version}`)
-  const url = `https://raw.githubusercontent.com/${REPOSITORY}/v${version}/apps/daemon/install.sh`
+  return `https://raw.githubusercontent.com/${REPOSITORY}/v${version}/apps/daemon/install.sh`
+}
+
+/**
+ * The one line a user runs on a machine to install `version` of the daemon and start it as a login service: that
+ * release's install.sh (it downloads the build from GitHub Releases). Shown for SSH machines, to run by hand.
+ */
+export function manualInstallCommand(version: string): string {
+  return `curl -fsSL ${releaseInstallScript(version)} | sh -s -- --version ${version}`
+}
+
+/**
+ * The same install as a script this app runs (on this Mac, or over SSH): the same install.sh and version, but a
+ * failed download stops it with a message instead of piping nothing into sh, and wget is tried when curl fails.
+ * `service: false` leaves the service to the Start step. The version is given rather than looked up (the GitHub API is
+ * rate limited and not always reachable) and is the one this app goes with, so every machine runs the same version.
+ */
+export function installCommand(version: string, options: { service: boolean }): string {
+  const url = releaseInstallScript(version)
   return [
     'set -e',
-    `if command -v curl >/dev/null 2>&1; then fetch="curl -fsSL ${url}"`,
-    `elif command -v wget >/dev/null 2>&1; then fetch="wget -qO- ${url}"`,
-    'else echo "Installing Cotta needs curl or wget on this machine." >&2; exit 1; fi',
+    'command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || { echo "Installing Cotta needs curl or wget on this machine." >&2; exit 1; }',
     'command -v tar >/dev/null 2>&1 || { echo "Installing Cotta needs tar on this machine." >&2; exit 1; }',
-    `$fetch | sh -s -- --version ${version} --no-service`,
+    `script=$(curl -fsSL ${url} 2>/dev/null || wget -qO- ${url}) || { echo "Could not download ${url} with curl or wget." >&2; exit 1; }`,
+    `printf '%s\\n' "$script" | sh -s -- --version ${version}${options.service ? '' : ' --no-service'}`,
   ].join('\n')
 }
 
@@ -221,9 +232,9 @@ export class Ssh {
     return `${result.stdout}${result.stderr}`.trim()
   }
 
-  /** Installs `version` of the daemon on the host (see `installCommand`); the Start step sets up the service. */
+  /** Installs `version` of the daemon on the host and starts its service, as `manualInstallCommand` does by hand. */
   async install(version: string): Promise<CliResult> {
-    const result = await this.run(this.commandArgs(`sh -c ${shellQuote(installCommand(version))}`))
+    const result = await this.run(this.commandArgs(`sh -c ${shellQuote(installCommand(version, { service: true }))}`))
     if (result.code === 255) return { ...result, stderr: sshFailure(result.stderr, this.destination).message }
     return result
   }

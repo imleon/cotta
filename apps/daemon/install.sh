@@ -38,15 +38,25 @@ case "$(uname -s)-$(uname -m)" in
   *) fail "unsupported platform $(uname -s) $(uname -m); Cotta runs on Linux (x64, arm64) and Apple Silicon Macs." ;;
 esac
 
-if command -v curl >/dev/null 2>&1; then
-  fetch() { curl -fsSL --retry 3 -o "$2" "$1"; }
-  fetch_stdout() { curl -fsSL --retry 3 "$1"; }
-elif command -v wget >/dev/null 2>&1; then
-  fetch() { wget -q -O "$2" "$1"; }
-  fetch_stdout() { wget -q -O - "$1"; }
-else
-  fail "curl or wget is required"
-fi
+# curl, then wget when curl is missing or fails (a curl built without the machine's CA bundle or proxy setup while
+# wget works is common enough). Each prints why it failed.
+has_curl=; has_wget=
+command -v curl >/dev/null 2>&1 && has_curl=1
+command -v wget >/dev/null 2>&1 && has_wget=1
+[ -n "$has_curl$has_wget" ] || fail "curl or wget is required"
+fetch() {
+  if [ -n "$has_curl" ] && curl -fsSL --retry 3 -o "$2" "$1"; then return 0; fi
+  if [ -n "$has_wget" ]; then
+    [ -n "$has_curl" ] && say "curl could not download it; trying wget."
+    wget -q -O "$2" "$1" && return 0
+    echo "wget: download failed (exit $?)" >&2
+  fi
+  return 1
+}
+fetch_stdout() {
+  if [ -n "$has_curl" ] && curl -fsSL --retry 3 "$1"; then return 0; fi
+  [ -n "$has_wget" ] && wget -q -O - "$1"
+}
 command -v tar >/dev/null 2>&1 || fail "tar is required"
 
 sha256_of() {

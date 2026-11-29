@@ -21,3 +21,4 @@ icon.html
 docs/
 .wrangler/
 dist-release/
+out/

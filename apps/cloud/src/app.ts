@@ -35,7 +35,7 @@ const OAUTH_STATE_TTL_S = 10 * 60
 
 /** A same-origin path to return to after sign-in; anything else (absolute, protocol-relative, odd) becomes `/`. */
 export function safeReturnPath(value: string | undefined): string {
-  if (!value || !value.startsWith('/') || value.startsWith('//') || value.includes('\\') || /[\u0000-\u001f]/.test(value)) return '/'
+  if (!value?.startsWith('/') || value.startsWith('//') || value.includes('\\') || [...value].some((character) => character.charCodeAt(0) < 0x20)) return '/'
   return value
 }
 

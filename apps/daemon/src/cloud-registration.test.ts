@@ -120,4 +120,21 @@ describe('cloud heartbeat', () => {
 
     expect(log.mock.calls.map(([message]) => message)).toEqual(['Cloud heartbeat failed (unreachable); local operation continues.', 'Cloud heartbeat ok (m_1)'])
   })
+
+  it('explains a cloud it cannot reach instead of crashing', async () => {
+    const { identity } = await identityFixture()
+    const lines: string[] = []
+    const fetchImpl = (async () => Promise.reject(new TypeError('fetch failed', { cause: { code: 'ETIMEDOUT' } }))) as unknown as typeof fetch
+    const dir = await mkdtemp(join(tmpdir(), 'cotta-reg-'))
+    const code = await registerMachine({
+      identity,
+      cloudUrl: 'https://cloud.test',
+      io: { log: (line) => lines.push(line), error: (line) => lines.push(line), sleep: async () => {} },
+      fetch: fetchImpl,
+      dir,
+    })
+    expect(code).toBe(1)
+    expect(lines[0]).toBe('Could not reach https://cloud.test (ETIMEDOUT).')
+    expect(lines[1]).toContain('HTTPS_PROXY')
+  })
 })

@@ -362,7 +362,14 @@ export async function main(argv: string[]): Promise<number> {
     case 'identity':
       return (await import('./cli-clients.js')).identityCommand(console)
     case 'register': {
-      const [{ registerMachine, cloudUrl }, { loadOrCreateMachineIdentity }] = await Promise.all([import('./cloud-registration.js'), import('./machine-identity.js')])
+      const [{ registerMachine, cloudUrl }, { loadOrCreateMachineIdentity }, environment] = await Promise.all([
+        import('./cloud-registration.js'),
+        import('./machine-identity.js'),
+        import('./environment.js'),
+      ])
+      // Reaching the cloud may need the user's proxy, which a command run over SSH (from Desktop) does not get.
+      environment.applyDetectedEnvironment(environment.readDetectedEnvironment())
+      environment.useEnvironmentProxy()
       return registerMachine({ identity: loadOrCreateMachineIdentity(), cloudUrl: cloudUrl(values.cloud), name: values.name, io: { log: console.log, error: console.error, sleep } })
     }
     case 'env':

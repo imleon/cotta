@@ -60,17 +60,25 @@ export async function registerMachine(input: { identity: MachineIdentity; cloudU
     return 0
   }
   const timestampMs = now()
-  const response = await request(`${input.cloudUrl}/v1/machines/registrations`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      publicKey: identity.publicKey,
-      name: (input.name ?? hostname()).trim().slice(0, 100),
-      platform: machinePlatform(),
-      timestampMs,
-      signature: identity.sign(Buffer.from(machineRegistrationMessage(identity.publicKey, timestampMs))).toString('base64url'),
-    }),
-  })
+  let response: Response
+  try {
+    response = await request(`${input.cloudUrl}/v1/machines/registrations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        publicKey: identity.publicKey,
+        name: (input.name ?? hostname()).trim().slice(0, 100),
+        platform: machinePlatform(),
+        timestampMs,
+        signature: identity.sign(Buffer.from(machineRegistrationMessage(identity.publicKey, timestampMs))).toString('base64url'),
+      }),
+    })
+  } catch (error) {
+    const cause = error instanceof Error ? ((error.cause as { code?: string; message?: string } | undefined)?.code ?? (error.cause as Error | undefined)?.message ?? error.message) : String(error)
+    io.error(`Could not reach ${input.cloudUrl} (${cause}).`)
+    io.error('If this machine reaches the internet through a proxy, set HTTPS_PROXY in your shell profile; Cotta reads it from there.')
+    return 1
+  }
   if (response.status === 409) {
     io.error('This machine key is already registered to an account. Remove the machine in the cloud, or reset this machine identity, before registering again.')
     return 1
@@ -84,8 +92,9 @@ export async function registerMachine(input: { identity: MachineIdentity; cloudU
   io.log(`Machine fingerprint: ${identity.fingerprint}`)
   while (now() < registration.expiresAtMs) {
     await io.sleep(registration.pollIntervalMs)
-    const poll = await request(`${input.cloudUrl}/v1/machines/registrations/${encodeURIComponent(registration.registrationId)}/poll`, { method: 'POST' })
-    if (!poll.ok) continue
+    // A failed poll (a network hiccup) is retried at the next interval.
+    const poll = await request(`${input.cloudUrl}/v1/machines/registrations/${encodeURIComponent(registration.registrationId)}/poll`, { method: 'POST' }).catch(() => null)
+    if (!poll?.ok) continue
     const result = machineRegistrationPollResponseSchema.parse(await poll.json())
     if (result.status === 'approved') {
       writeMachineRecord({ machineId: result.machineId, cloudUrl: input.cloudUrl, registeredAtMs: now() }, input.dir)

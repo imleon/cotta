@@ -145,8 +145,10 @@ describe('client authentication over HTTP', () => {
     const { token } = (await session.json()) as { token: string }
     const authorized = { headers: { Authorization: `Bearer ${token}` } }
     expect((await context.app.request('/api/projects', authorized)).status).toBe(200)
+    expect(await (await context.app.request('/api/auth/session', authorized)).json()).toEqual({ authenticated: true, user: null, client: { clientId: key.clientId, name: 'Desktop' } })
 
     context.clients.revoke(key.clientId)
+    expect(await (await context.app.request('/api/auth/session', authorized)).json()).toMatchObject({ authenticated: false })
     expect((await context.app.request('/api/projects', authorized)).status).toBe(401)
     expect((await context.json('/api/clients/challenge', { clientId: key.clientId })).status).toBe(403)
   })

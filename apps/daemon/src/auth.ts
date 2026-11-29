@@ -306,6 +306,9 @@ export function createAuth(input: { github?: GitHubAuthConfig; settingsStore?: S
 
   function registerRoutes(app: Hono): void {
     app.get('/api/auth/session', (c) => {
+      const token = bearerToken(c.req.header('Authorization'))
+      const client = token ? input.clientAuthenticator?.authenticate(token) : null
+      if (client) return c.json({ authenticated: true, user: null, client: { clientId: client.clientId, name: client.name } })
       const user = currentUser(c)
       return c.json({
         authenticated: Boolean(user),

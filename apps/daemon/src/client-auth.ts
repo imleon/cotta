@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { clientAuthMessageText } from '@cotta/shared'
 import type { Hono } from 'hono'
 import { z } from 'zod'
 import type { MachineIdentity } from './machine-identity.js'
@@ -11,7 +12,7 @@ const MAX_OUTSTANDING_CHALLENGES = 1000
 
 /** Domain-separated bytes a client signs to prove key possession to this specific machine. */
 export function clientAuthMessage(machineFingerprint: string, clientId: string, nonce: string): Buffer {
-  return Buffer.from(`cotta-client-auth:v1\n${machineFingerprint}\n${clientId}\n${nonce}`, 'utf8')
+  return Buffer.from(clientAuthMessageText(machineFingerprint, clientId, nonce), 'utf8')
 }
 
 const pairingRequestSchema = z.strictObject({ publicKey: z.string(), name: z.string() })

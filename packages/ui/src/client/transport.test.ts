@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CreateTurnHttpError, createCottaApi } from '../api'
-import { type CottaTransport, createSameOriginTransport } from './transport'
+import { type CottaTransport, createPrefixedTransport, createSameOriginTransport } from './transport'
 
 function recordingTransport() {
   const calls: Array<{ kind: 'fetch' | 'eventSource' | 'webSocket'; path: string; init?: RequestInit }> = []
@@ -126,5 +126,28 @@ describe('createSameOriginTransport', () => {
 
     expect(WebSocketMock.mock.calls).toEqual([['wss://cotta.example:8443/api/terminal'], ['ws://127.0.0.1:3000/api/terminal']])
     expect(transport.resolveUrl('/api/share/t/asset?src=a')).toBe('/api/share/t/asset?src=a')
+  })
+})
+
+describe('createPrefixedTransport', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('puts every request, stream and URL under the prefix, and offers no sockets', async () => {
+    const fetchMock = vi.fn(async () => new Response(null, { status: 204 }))
+    const EventSourceMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    vi.stubGlobal('EventSource', EventSourceMock)
+    const transport = createPrefixedTransport('cotta://app/machines/local/')
+
+    await transport.fetch('/api/projects')
+    await transport.fetch('/api/sessions/s/turns', { method: 'POST' })
+    transport.eventSource('/api/sessions/s/events')
+
+    expect(fetchMock.mock.calls).toEqual([['cotta://app/machines/local/api/projects'], ['cotta://app/machines/local/api/sessions/s/turns', { method: 'POST' }]])
+    expect(EventSourceMock.mock.calls).toEqual([['cotta://app/machines/local/api/sessions/s/events']])
+    expect(transport.resolveUrl('/api/share/t/asset?src=a')).toBe('cotta://app/machines/local/api/share/t/asset?src=a')
+    expect(() => transport.webSocket('/api/terminal')).toThrow('not available')
   })
 })

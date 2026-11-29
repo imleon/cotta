@@ -94,11 +94,12 @@ describe('detected environment', () => {
   it('reads the environment from a real shell between markers, multi-line values intact', async () => {
     // /bin/sh reads no rc file non-interactively; -l -i is still accepted. Values must come back verbatim.
     const previous = process.env.COTTA_TEST_MULTILINE
-    process.env.COTTA_TEST_MULTILINE = 'line one\nline "two" __COTTA_ENV__'
+    // Like CI runners that keep the command line in a variable: a value holding the marker's parts must not cut it short.
+    process.env.COTTA_TEST_MULTILINE = 'line one\nline "two" __COTTA_ENV_ ünï __'
     try {
       const env = await probeShellEnvironment('/bin/sh')
       expect(env?.PATH).toBeTruthy()
-      expect(env?.COTTA_TEST_MULTILINE).toBe('line one\nline "two" __COTTA_ENV__')
+      expect(env?.COTTA_TEST_MULTILINE).toBe('line one\nline "two" __COTTA_ENV_ ünï __')
     } finally {
       if (previous === undefined) delete process.env.COTTA_TEST_MULTILINE
       else process.env.COTTA_TEST_MULTILINE = previous

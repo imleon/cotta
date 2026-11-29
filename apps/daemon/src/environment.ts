@@ -96,11 +96,14 @@ export function userShell(env: NodeJS.ProcessEnv = process.env): string {
  */
 export function probeShellEnvironment(shell: string, timeoutMs = DETECT_TIMEOUT_MS): Promise<Record<string, string> | null> {
   return new Promise((resolve) => {
-    // A fresh marker each time, so no value (or rc output) can contain it.
-    const marker = `__COTTA_ENV_${randomBytes(9).toString('hex')}__`
+    // Node prints the environment as base64 JSON between markers it assembles from two arguments, so the marker never
+    // appears whole in the command line (some environments keep the command line in a variable) and cannot occur in
+    // the payload (no `_` in base64), whatever rc files print around it.
+    const nonce = randomBytes(9).toString('hex')
+    const marker = `__COTTA_ENV_${nonce}__`
     const node = `'${process.execPath.replaceAll("'", `'\\''`)}'`
-    // Markers isolate the value from whatever the rc files print (banners, prompts, warnings).
-    const script = `printf '\\n${marker}'; ${node} -e 'process.stdout.write(JSON.stringify(process.env))'; printf '${marker}\\n'`
+    const code = 'const m=process.argv[1]+process.argv[2]+"__";process.stdout.write("\\n"+m+Buffer.from(JSON.stringify(process.env)).toString("base64")+m+"\\n")'
+    const script = `${node} -e '${code}' __COTTA_ENV_ ${nonce}`
     const child = spawn(shell, ['-l', '-i', '-c', script], { stdio: ['ignore', 'pipe', 'ignore'], detached: false })
     let output = ''
     const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs)
@@ -115,9 +118,9 @@ export function probeShellEnvironment(shell: string, timeoutMs = DETECT_TIMEOUT_
     })
     child.on('close', () => {
       clearTimeout(timer)
-      const match = output.match(new RegExp(`${marker}([\\s\\S]*?)${marker}`))
+      const match = output.match(new RegExp(`${marker}([A-Za-z0-9+/=]*)${marker}`))
       try {
-        const parsed = match?.[1] ? (JSON.parse(match[1]) as Record<string, unknown>) : null
+        const parsed = match?.[1] ? (JSON.parse(Buffer.from(match[1], 'base64').toString('utf8')) as Record<string, unknown>) : null
         const env = parsed ? Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === 'string')) : null
         resolve(env?.PATH ? env : null)
       } catch {

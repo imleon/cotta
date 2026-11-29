@@ -28,7 +28,7 @@ Commands:
   start [-f|--foreground] [--reconfigure-github]   Start the server (background by default)
   stop                                             Stop the running server
   restart [--reconfigure-github]                   Restart the server in the background
-  status                                           Show whether the server is running
+  status [--json]                                  Show whether the server is running (--json: for clients such as Desktop)
   identity                                         Show this machine's identity fingerprint
   clients list|approve|revoke                      Manage clients trusted to use this machine
   register [--cloud <url>] [--name <name>]         Register this machine to your Cotta cloud account
@@ -188,6 +188,30 @@ async function waitForLockRelease(): Promise<boolean> {
   return true
 }
 
+/**
+ * Machine-readable status for clients that manage this daemon (Desktop locally, or over SSH): where it listens, who it
+ * is, and whether it is registered. Always exits 0 with one JSON object; `running` says whether it answers.
+ */
+async function statusJson(): Promise<number> {
+  const [{ loadOrCreateMachineIdentity }, { readMachineRecord }] = await Promise.all([import('./machine-identity.js'), import('./cloud-registration.js')])
+  const identity = loadOrCreateMachineIdentity()
+  const registration = readMachineRecord()
+  const running = runningServer()
+  const record = running?.record ?? null
+  const answering = record ? await responds(record) : false
+  console.log(
+    JSON.stringify({
+      version: cottaVersion(),
+      running: answering,
+      url: record && answering ? serverUrl(record) : null,
+      pid: record?.pid ?? null,
+      machine: { publicKey: identity.publicKey, fingerprint: identity.fingerprint, machineId: registration?.machineId ?? null, cloudUrl: registration?.cloudUrl ?? null },
+      database: databasePath(),
+    }),
+  )
+  return 0
+}
+
 async function status(): Promise<number> {
   const running = runningServer()
   if (!running) {
@@ -313,6 +337,7 @@ export async function main(argv: string[]): Promise<number> {
       all: { type: 'boolean', short: 'a' },
       cloud: { type: 'string' },
       name: { type: 'string' },
+      json: { type: 'boolean' },
       version: { type: 'boolean', short: 'v' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -331,7 +356,7 @@ export async function main(argv: string[]): Promise<number> {
     case 'restart':
       return (await stop()) === 0 ? startBackground(reconfigureGithub) : 1
     case 'status':
-      return status()
+      return values.json ? statusJson() : status()
     case 'uninstall':
       return uninstall(values.yes ?? false)
     case 'identity':

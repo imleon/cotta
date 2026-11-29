@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { stdin, stdout } from 'node:process'
 import { createInterface } from 'node:readline/promises'
@@ -232,7 +233,7 @@ async function uninstall(yes: boolean): Promise<number> {
       console.error('Refusing to uninstall without a terminal. Re-run with --yes to confirm.')
       return 1
     }
-    console.log(`This stops Cotta, deletes ${home} (database, auth sessions, share assets, logs), and removes the npm package.`)
+    console.log(`This stops Cotta, removes its service, deletes ${home} (database, auth sessions, share assets, logs, installed versions), and removes the package.`)
     console.log('Claude Code transcripts are not touched.')
     if (!(await confirm('Continue? [y/N] '))) {
       console.log('Aborted.')
@@ -249,6 +250,13 @@ async function uninstall(yes: boolean): Promise<number> {
   rmSync(home, { recursive: true, force: true })
   console.log(`Deleted ${home}.`)
 
+  if (process.env.COTTA_INSTALL_ROOT) {
+    // install.sh put the install under ~/.cotta (now gone) and linked it from ~/.local/bin.
+    const link = join(homedir(), '.local', 'bin', 'cotta')
+    if (existsSync(link) || lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(link, { force: true })
+    console.log(`Removed ${link}.`)
+    return 0
+  }
   if (!globalInstall) {
     console.log('No npm global install of cotta detected; remove the package with the package manager you installed it with.')
     return 0

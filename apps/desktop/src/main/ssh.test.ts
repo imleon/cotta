@@ -152,6 +152,8 @@ describe('Ssh', () => {
     expect(command).toContain('https://raw.githubusercontent.com/imleon/cotta/v0.2.0-alpha.1/apps/daemon/install.sh')
     // No lookup of the latest release (GitHub API: rate limited, not always reachable).
     expect(command).toContain('sh -s -- --version 0.2.0-alpha.1 --no-service')
+    // wget when curl fails, for install.sh as for the release itself.
+    expect(command).toContain('|| wget -qO- https://raw.githubusercontent.com/imleon/cotta/v0.2.0-alpha.1/apps/daemon/install.sh')
     await expect(ssh.install('1; rm -rf ~')).rejects.toThrow('Not a release version')
   })
 

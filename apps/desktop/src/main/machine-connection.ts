@@ -276,7 +276,7 @@ export class MachineConnection {
     if (action === 'install' && this.options.install) {
       this.set({ phase: 'installing' })
       const result = await this.options.install()
-      if (result.code !== 0) return this.set({ phase: 'error', message: `Installing the Cotta daemon failed: ${lastLine(result)}` })
+      if (result.code !== 0) return this.set({ phase: 'error', message: `Installing the Cotta daemon failed: ${lastLine(result)}`, details: outputTail(result) })
       return this.refresh()
     }
     if (action === 'start') {
@@ -409,6 +409,12 @@ export class MachineConnection {
     await this.refresh()
     return this.state.phase === 'ready' ? this.session : null
   }
+}
+
+/** The last lines a command printed (stdout, then stderr), for an error's details. */
+function outputTail(result: CliResult, lines = 30): string | undefined {
+  const text = `${result.stdout}${result.stdout && result.stderr ? '\n' : ''}${result.stderr}`.trim()
+  return text ? text.split('\n').slice(-lines).join('\n') : undefined
 }
 
 function lastLine(result: CliResult): string {

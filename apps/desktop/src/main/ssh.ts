@@ -45,13 +45,13 @@ export type HostCheck =
 export function installCommand(version: string): string {
   if (!/^[0-9A-Za-z.+-]+$/.test(version)) throw new Error(`Not a release version: ${version}`)
   const url = `https://raw.githubusercontent.com/${REPOSITORY}/v${version}/apps/daemon/install.sh`
+  // curl, then wget when curl is missing or fails (wget may have a proxy of its own in wgetrc that curl lacks).
   return [
     'set -e',
-    `if command -v curl >/dev/null 2>&1; then fetch="curl -fsSL ${url}"`,
-    `elif command -v wget >/dev/null 2>&1; then fetch="wget -qO- ${url}"`,
-    'else echo "Installing Cotta needs curl or wget on this machine." >&2; exit 1; fi',
+    'command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || { echo "Installing Cotta needs curl or wget on this machine." >&2; exit 1; }',
     'command -v tar >/dev/null 2>&1 || { echo "Installing Cotta needs tar on this machine." >&2; exit 1; }',
-    `$fetch | sh -s -- --version ${version} --no-service`,
+    `script=$(curl -fsSL ${url} 2>/dev/null || wget -qO- ${url}) || { echo "Could not download ${url} with curl or wget." >&2; exit 1; }`,
+    `printf '%s\\n' "$script" | sh -s -- --version ${version} --no-service`,
   ].join('\n')
 }
 

@@ -72,6 +72,7 @@ export class MachineDirectory {
       knownMachineFile: join(this.options.dataDir, 'machines', `${saved.id}.json`),
       startArgs: ['service', 'install'],
       install: () => ssh.install(this.options.daemonVersion),
+      diagnose: () => ssh.diagnose(),
       probe: { intervalMs: 5000, timeoutMs: 4000 },
       onLost: () => tunnel.close(),
       preflight: async () => {

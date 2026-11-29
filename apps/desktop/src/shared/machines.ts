@@ -27,7 +27,8 @@ export type MachineState =
   | { phase: 'ready'; machine: { fingerprint: string; machineId: string | null; daemonUrl: string } }
   /** Was connected and lost the connection (SSH dropped); retried with backoff, nothing is resent meanwhile. */
   | { phase: 'reconnecting'; message: string; retryAtMs: number }
-  | { phase: 'error'; message: string }
+  /** `details`: what the machine said about it (service status, the daemon's last log lines). */
+  | { phase: 'error'; message: string; details?: string }
 
 export type MachineAction = 'retry' | 'trust_host' | 'install' | 'start' | 'register' | 'cancel_register'
 

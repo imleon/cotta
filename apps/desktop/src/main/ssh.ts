@@ -55,6 +55,9 @@ export function installCommand(version: string): string {
   ].join('\n')
 }
 
+/** Shell script printing the daemon's service status and last log lines, for a daemon that did not start. */
+export const DIAGNOSE_COMMAND = ['"$HOME/.cotta/current/bin/cotta" service status 2>&1', 'echo', 'echo "--- ~/.cotta/cotta.log (last 20 lines)"', 'tail -n 20 "$HOME/.cotta/cotta.log" 2>&1'].join('; ')
+
 /** Whether a destination is something to hand to `ssh` (not an option, no spaces or control characters). */
 export function validDestination(destination: string): boolean {
   return /^[^\s-][^\s]*$/.test(destination) && ![...destination].some((char) => char.charCodeAt(0) < 0x20 || char.charCodeAt(0) === 0x7f)
@@ -210,6 +213,12 @@ export class Ssh {
         return result
       },
     }
+  }
+
+  /** The daemon's service status and last log lines on the host. */
+  async diagnose(): Promise<string> {
+    const result = this.check(await this.run(this.commandArgs(`sh -c ${shellQuote(DIAGNOSE_COMMAND)}`)))
+    return `${result.stdout}${result.stderr}`.trim()
   }
 
   /** Installs `version` of the daemon on the host (see `installCommand`); the Start step sets up the service. */

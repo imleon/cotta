@@ -118,6 +118,8 @@ export type MachineConnectionOptions = {
    * went away keeps accepting connections that never answer, so a dropped SSH link only shows this way.
    */
   probe?: { intervalMs: number; timeoutMs: number }
+  /** Collects what explains a daemon that did not start: its service status and last log lines. */
+  diagnose?: () => Promise<string>
   /** Called when the connection is found lost, before reconnecting (SSH: closes the stale tunnel). */
   onLost?: () => void
 }
@@ -283,13 +285,15 @@ export class MachineConnection {
       const result = await this.options.cli.run(this.options.startArgs)
       if (result.code !== 0) return this.set({ phase: 'error', message: `Starting the Cotta daemon failed: ${lastLine(result)}` })
       // The service returns at once; the daemon listens only after indexing transcripts, which can take a while.
-      const deadline = this.now() + (this.options.startTimeoutMs ?? START_TIMEOUT_MS)
+      const timeoutMs = this.options.startTimeoutMs ?? START_TIMEOUT_MS
+      const deadline = this.now() + timeoutMs
       while (this.now() < deadline) {
         const status = await this.status().catch(() => null)
-        if (status?.running && status.url) break
+        if (status?.running && status.url) return this.refresh()
         await new Promise((resolve) => setTimeout(resolve, this.options.pollIntervalMs ?? 1000))
       }
-      return this.refresh()
+      const details = this.options.diagnose ? await this.options.diagnose().catch((error) => String(error)) : undefined
+      return this.set({ phase: 'error', message: `The Cotta daemon on ${this.options.label} did not start within ${Math.round(timeoutMs / 1000)} seconds.`, details })
     }
     if (action === 'register') return this.register()
     if (action === 'cancel_register') {

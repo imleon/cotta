@@ -124,6 +124,7 @@ function Step({ state, name, remote, act, openExternal }: { state: MachineState;
       return (
         <>
           <p className="error">{state.message}</p>
+          {state.details ? <pre className="details">{state.details}</pre> : null}
           <button type="button" onClick={() => act('retry')}>
             Retry
           </button>

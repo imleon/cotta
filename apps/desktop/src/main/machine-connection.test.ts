@@ -170,6 +170,18 @@ describe('local machine', () => {
     expect(fake.calls.filter((args) => args[0] === 'service')).toHaveLength(1)
   })
 
+  it('explains a daemon that did not start in time with what the machine says', async () => {
+    const fake = fakeDaemon({ running: false, listensAfterPolls: 1_000_000 })
+    const { machine } = await machineFor(fake, undefined, { startTimeoutMs: 20, diagnose: async () => 'cotta.service: failed\n--- log\nError: listen EADDRINUSE' })
+    await machine.refresh()
+    await machine.act('start')
+    expect(machine.current()).toEqual({
+      phase: 'error',
+      message: 'The Cotta daemon on This Mac did not start within 0 seconds.',
+      details: 'cotta.service: failed\n--- log\nError: listen EADDRINUSE',
+    })
+  })
+
   it('refuses a daemon whose key differs from the one first seen locally', async () => {
     const fake = fakeDaemon()
     const { machine, root } = await machineFor(fake)

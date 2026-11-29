@@ -8,7 +8,7 @@ import { type ClientIdentity, developmentSecretBox, loadOrCreateClientIdentity }
 import { createDaemonCli, MachineConnection } from './machine-connection.js'
 import { MachineDirectory } from './machine-directory.js'
 import { createMachineProxy } from './machine-proxy.js'
-import { installCommand } from './ssh.js'
+import { DIAGNOSE_COMMAND, installCommand } from './ssh.js'
 
 // The page and the machines it talks to share one privileged origin, cotta://app: the page's files, and
 // /machines/<id>/… forwarded to that machine by the proxy.
@@ -70,6 +70,10 @@ const localMachine = new MachineConnection({
   // A development checkout runs its own daemon; only the app installs a release.
   install: app.isPackaged ? () => createDaemonCli('/bin/sh').run(['-c', installCommand(daemonVersion())]) : undefined,
   openExternal,
+  diagnose: async () => {
+    const result = await createDaemonCli('/bin/sh').run(['-c', DIAGNOSE_COMMAND])
+    return `${result.stdout}${result.stderr}`.trim()
+  },
 })
 const machines = new MachineDirectory({ dataDir: app.getPath('userData'), daemonVersion: daemonVersion(), local: localMachine, shared: { identity: clientIdentity, openExternal } })
 const forwardToMachine = createMachineProxy((id) => machines.get(id))

@@ -88,7 +88,8 @@ describe('detected environment', () => {
     }
   })
 
-  it('routes this process’s own requests through the user’s proxy once applied, and survives a malformed one', async () => {
+  // http.setGlobalProxyFromEnv arrived in Node 24 (the daemon's bundled runtime); older Nodes keep going direct.
+  it.skipIf(!('setGlobalProxyFromEnv' in http))('routes this process’s own requests through the user’s proxy once applied, and survives a malformed one', async () => {
     const { createServer } = await import('node:net')
     const requests: string[] = []
     const proxy = createServer((socket) =>

@@ -1,14 +1,14 @@
 // @vitest-environment jsdom
 
 import type { ListVersionsEvent } from '@cotta/shared'
-import type { QueryClient } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { ReactElement } from 'react'
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { browserHost, memoryNavigation, type WorkbenchHost, WorkbenchHostProvider } from './host/workbench-host'
+import { WorkspaceShell } from './workbench'
 
 const mocks = vi.hoisted(() => ({
-  mount: vi.fn(),
   rename: vi.fn(),
   sessions: vi.fn(),
   projects: vi.fn(),
@@ -22,7 +22,6 @@ const mocks = vi.hoisted(() => ({
   selection: vi.fn(),
 }))
 
-vi.mock('react-dom/client', () => ({ createRoot: () => ({ render: mocks.mount }) }))
 vi.mock('./api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./api')>()),
   fetchAuthSession: async () => ({ authenticated: true, user: { login: 'imleon', name: null, avatarUrl: null } }),
@@ -99,11 +98,14 @@ vi.mock('./app/terminal-panel', () => ({
 }))
 vi.mock('./app/session-search-dialog', () => ({ SessionSearchDialog: () => null }))
 
-let app: ReactElement<{ client: QueryClient }>
-beforeAll(async () => {
-  await import('./main')
-  app = mocks.mount.mock.calls[0][0].props.children
-})
+const queryClient = new QueryClient()
+const app = (
+  <QueryClientProvider client={queryClient}>
+    <main className="shell">
+      <WorkspaceShell />
+    </main>
+  </QueryClientProvider>
+)
 beforeEach(() => {
   mocks.rename.mockReset().mockResolvedValue({ ok: true })
   mocks.sessions.mockReset().mockResolvedValue({ sessionsByProject: { project: { sessions: [], hasMore: false, nextCursor: null } } })
@@ -120,7 +122,7 @@ afterEach(() => {
   cleanup()
   // The workbench layout is remembered per browser tab; each test starts from the default layout.
   window.sessionStorage.clear()
-  app.props.client.clear()
+  queryClient.clear()
   vi.restoreAllMocks()
 })
 

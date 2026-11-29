@@ -1,11 +1,12 @@
 import { existsSync, readdirSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, hostname } from 'node:os'
 import { extname, join, normalize, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, ipcMain, net, protocol, safeStorage, shell } from 'electron'
-import { LOCAL_MACHINE_ID, type LocalMachineAction } from '../shared/local-machine.js'
+import type { MachineAction } from '../shared/machines.js'
 import { type ClientIdentity, developmentSecretBox, loadOrCreateClientIdentity } from './client-identity.js'
-import { createDaemonCli, LocalMachine } from './local-machine.js'
+import { createDaemonCli, MachineConnection } from './machine-connection.js'
+import { MachineDirectory } from './machine-directory.js'
 import { createMachineProxy } from './machine-proxy.js'
 
 // The page and the machines it talks to share one privileged origin, cotta://app: the page's files, and
@@ -56,16 +57,20 @@ const clientIdentity = () => {
 
 const cli = createDaemonCli(daemonCommand())
 const bundled = bundledDaemon()
-const localMachine = new LocalMachine({
+const openExternal = (url: string) => void shell.openExternal(url)
+const localMachine = new MachineConnection({
   cli,
   identity: clientIdentity,
-  knownMachineFile: join(app.getPath('userData'), 'machines', `${LOCAL_MACHINE_ID}.json`),
+  label: 'This Mac',
+  registerName: hostname(),
+  knownMachineFile: join(app.getPath('userData'), 'machines', 'local.json'),
   // A development checkout is not installable as a service; it runs in the background instead.
   startArgs: app.isPackaged || process.env.COTTA_DESKTOP_CLI ? ['service', 'install'] : ['start'],
   install: bundled ? () => createDaemonCli('/bin/sh').run([bundled.installer, '--archive', bundled.archive, '--no-service']) : undefined,
-  openExternal: (url) => void shell.openExternal(url),
+  openExternal,
 })
-const forwardToMachine = createMachineProxy({ [LOCAL_MACHINE_ID]: localMachine })
+const machines = new MachineDirectory({ dataDir: app.getPath('userData'), local: localMachine, shared: { identity: clientIdentity, openExternal } })
+const forwardToMachine = createMachineProxy((id) => machines.get(id))
 
 const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html',
@@ -124,23 +129,26 @@ function createWindow(): void {
 
 app.whenReady().then(() => {
   protocol.handle('cotta', handleAppRequest)
-  ipcMain.handle('local-machine:state', () => localMachine.current())
-  ipcMain.handle('local-machine:action', (_event, action: LocalMachineAction) => localMachine.act(action))
+  ipcMain.handle('machines:list', () => machines.list())
+  ipcMain.handle('machines:action', (_event, id: string, action: MachineAction) => machines.get(String(id))?.act(action))
+  ipcMain.handle('machines:add-ssh', (_event, destination: string) => machines.addSsh(String(destination)))
+  ipcMain.handle('machines:remove', (_event, id: string) => machines.remove(String(id)))
   ipcMain.handle('open-external', (_event, url: string) => {
     if (typeof url === 'string' && /^https?:\/\//.test(url)) return shell.openExternal(url)
   })
-  localMachine.subscribe((state) => {
-    if (!app.isPackaged) console.log('[local machine]', JSON.stringify(state))
-    for (const window of BrowserWindow.getAllWindows()) window.webContents.send('local-machine:state', state)
+  machines.subscribe((list) => {
+    if (!app.isPackaged) console.log('[machines]', JSON.stringify(list.map((machine) => [machine.id, machine.state])))
+    for (const window of BrowserWindow.getAllWindows()) window.webContents.send('machines:changed', list)
   })
   createWindow()
-  void localMachine.refresh()
+  machines.refreshAll()
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
 })
 
-// Closing the window leaves the daemon and its running turns alone (it is a separate service).
+// Closing the window leaves the daemons and their running turns alone (separate services); SSH tunnels end with the app.
+app.on('will-quit', () => machines.closeAll())
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit()
 })

@@ -1,0 +1,52 @@
+/** The machine on this Mac; SSH machines get ids of their own (`ssh-…`). */
+export const LOCAL_MACHINE_ID = 'local'
+/** Where the page reaches a machine: the main process forwards `cotta://app/machines/<id>/…` with the client's session. */
+export const MACHINE_PROXY_ORIGIN = 'cotta://app'
+export const machinePrefix = (machineId: string) => `${MACHINE_PROXY_ORIGIN}/machines/${encodeURIComponent(machineId)}`
+
+/**
+ * Setting up and connecting to one machine's Cotta daemon, one step at a time. The page shows the step and offers its
+ * action; everything that touches the system (or the SSH connection) happens in the main process.
+ */
+export type MachineState =
+  | { phase: 'checking' }
+  /** SSH: the host's key is not known yet. Connecting needs the user to confirm these fingerprints first. */
+  | { phase: 'host_unknown'; fingerprints: string[] }
+  /** No daemon installed (and none bundled to install, in development). */
+  | { phase: 'not_installed'; canInstall: boolean }
+  | { phase: 'installing' }
+  /** Installed but not answering; starting runs it as a login service. */
+  | { phase: 'not_running' }
+  | { phase: 'starting' }
+  /** Running, not yet registered to the user's Cotta account. */
+  | { phase: 'unregistered'; fingerprint: string }
+  /** `cotta register` is waiting for the user to approve the code in the browser. */
+  | { phase: 'registering'; fingerprint: string; userCode: string | null; verificationUrl: string | null }
+  /** Pairing this app's key with the daemon (approved on the machine itself: locally, or over SSH). */
+  | { phase: 'pairing' }
+  | { phase: 'ready'; machine: { fingerprint: string; machineId: string | null; daemonUrl: string } }
+  /** Was connected and lost the connection (SSH dropped); retried with backoff, nothing is resent meanwhile. */
+  | { phase: 'reconnecting'; message: string; retryAtMs: number }
+  | { phase: 'error'; message: string }
+
+export type MachineAction = 'retry' | 'trust_host' | 'install' | 'start' | 'register' | 'cancel_register'
+
+export type MachineSummary = {
+  id: string
+  kind: 'local' | 'ssh'
+  /** What the user calls it: "This Mac", or the SSH destination as entered. */
+  label: string
+  state: MachineState
+}
+
+/** What the preload exposes to the page as `window.cottaDesktop`. */
+export type CottaDesktopBridge = {
+  machines(): Promise<MachineSummary[]>
+  onMachines(listener: (machines: MachineSummary[]) => void): () => void
+  machineAction(machineId: string, action: MachineAction): Promise<void>
+  /** Adds an SSH machine by its destination (`~/.ssh/config` alias, `user@host`, or `ssh://user@host:port`). */
+  addSshMachine(destination: string): Promise<{ id: string } | { error: string }>
+  removeMachine(machineId: string): Promise<void>
+  /** Opens an http(s) URL in the user's browser. */
+  openExternal(url: string): Promise<void>
+}

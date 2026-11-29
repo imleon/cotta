@@ -60,3 +60,165 @@
   background: transparent;
   color: inherit;
 }
+
+.desktop-setup-card .link {
+  margin-top: 8px;
+  padding: 0;
+  background: none;
+  color: var(--text-tertiary, #7a7168);
+  text-decoration: underline;
+}
+
+.desktop-setup-card .mono-title {
+  font-family: ui-monospace, monospace;
+  font-size: 18px;
+}
+
+.desktop-setup-card .fingerprints {
+  margin: 0;
+  padding: 8px 12px;
+  list-style: none;
+  border: 1px solid var(--border-default, #ddd5cc);
+  border-radius: 6px;
+}
+
+.desktop-setup-card .field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+}
+
+.desktop-setup-card input {
+  padding: 6px 8px;
+  border: 1px solid var(--border-default, #ddd5cc);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font:
+    13px ui-monospace,
+    monospace;
+}
+
+.desktop-setup-card button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* The machine rail: one button per machine, left of the workbench (folded into the sidebar in step 5). */
+.desktop-frame {
+  display: flex;
+  height: 100vh;
+}
+
+.desktop-content {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
+.desktop-content > .shell {
+  height: 100%;
+}
+
+.desktop-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 52px;
+  padding: 40px 0 12px;
+  border-right: 1px solid var(--border-default, #ddd5cc);
+  background: var(--surface-sunken, #f2ede7);
+  -webkit-app-region: drag;
+}
+
+.desktop-rail-machine {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--border-default, #ddd5cc);
+  border-radius: 8px;
+  background: var(--surface-base, #faf7f4);
+  color: var(--text-primary, #1f1b16);
+  font:
+    600 14px -apple-system,
+    BlinkMacSystemFont,
+    sans-serif;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+
+.desktop-rail-machine[aria-current="true"] {
+  border-color: var(--text-primary, #1f1b16);
+}
+
+.desktop-rail-machine.add {
+  border-style: dashed;
+  color: var(--text-tertiary, #7a7168);
+}
+
+.desktop-rail-status {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--surface-sunken, #f2ede7);
+  border-radius: 50%;
+  background: var(--text-tertiary, #7a7168);
+}
+
+.desktop-rail-status.online {
+  background: #3d9a50;
+}
+
+.desktop-rail-status.connecting {
+  background: #c9a227;
+}
+
+.desktop-rail-status.offline {
+  background: var(--danger-default, #b94736);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.desktop-connection-banner {
+  position: absolute;
+  z-index: 50;
+  top: 8px;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 12px;
+  transform: translateX(-50%);
+  border: 1px solid var(--border-default, #ddd5cc);
+  border-radius: 8px;
+  background: var(--surface-base, #faf7f4);
+  color: var(--text-primary, #1f1b16);
+  font:
+    13px -apple-system,
+    BlinkMacSystemFont,
+    sans-serif;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 12%);
+}
+
+.desktop-connection-banner button {
+  padding: 2px 10px;
+  border: 1px solid var(--border-default, #ddd5cc);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}

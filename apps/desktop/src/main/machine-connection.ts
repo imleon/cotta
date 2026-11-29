@@ -3,11 +3,11 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { dirname } from 'node:path'
 import { clientAuthMessageText } from '@cotta/shared'
-import type { LocalMachineAction, LocalMachineState } from '../shared/local-machine.js'
+import type { MachineAction, MachineState } from '../shared/machines.js'
 import type { ClientIdentity } from './client-identity.js'
 
 /** `cotta status --json` (apps/daemon/src/cli.ts). */
-type DaemonStatus = {
+export type DaemonStatus = {
   version: string
   running: boolean
   url: string | null
@@ -18,19 +18,29 @@ export type CliResult = { code: number | null; stdout: string; stderr: string }
 
 /** How this app runs the daemon's `cotta` command; injected so tests use a fake. */
 export type DaemonCli = {
-  /** Whether a `cotta` command is there to run. */
-  available(): boolean
+  /** Whether a `cotta` command is there to run (over SSH: rejects when the host cannot be reached). */
+  available(): boolean | Promise<boolean>
   run(args: string[]): Promise<CliResult>
   /** Starts a long-running command and reports each output line. */
   spawn(args: string[], onLine: (line: string) => void): { done: Promise<number | null>; cancel(): void }
 }
 
+/** The installed `cotta` command on this Mac. */
 export function createDaemonCli(command: string): DaemonCli {
+  return createProcessCli(
+    command,
+    (args) => args,
+    () => existsSync(command),
+  )
+}
+
+/** A `cotta` command run as `command ...toArgv(args)`: directly, or through `ssh` with the command line for the host. */
+export function createProcessCli(command: string, toArgv: (args: string[]) => string[], available: DaemonCli['available'], run: typeof spawn = spawn): DaemonCli {
   return {
-    available: () => existsSync(command),
+    available,
     run: (args) =>
       new Promise((resolve) => {
-        const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+        const child = run(command, toArgv(args), { stdio: ['ignore', 'pipe', 'pipe'] })
         let stdout = ''
         let stderr = ''
         child.stdout.on('data', (chunk) => {
@@ -43,7 +53,7 @@ export function createDaemonCli(command: string): DaemonCli {
         child.on('close', (code) => resolve({ code, stdout, stderr }))
       }),
     spawn(args, onLine) {
-      const child: ChildProcess = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+      const child: ChildProcess = run(command, toArgv(args), { stdio: ['ignore', 'pipe', 'pipe'] })
       let buffered = ''
       const feed = (chunk: Buffer) => {
         buffered += chunk.toString('utf8')
@@ -62,63 +72,84 @@ export function createDaemonCli(command: string): DaemonCli {
   }
 }
 
-/** What this app remembers about the local machine: its key as first seen over the trusted local path (`known_hosts`). */
+/** What this app remembers about a machine: its key as first seen over a trusted path (locally, or over verified SSH). */
 type KnownMachine = { publicKey: string; fingerprint: string }
 
 type Session = { token: string; expiresAtMs: number; daemonUrl: string }
 
 const SESSION_REFRESH_MARGIN_MS = 5 * 60 * 1000
+const START_TIMEOUT_MS = 2 * 60 * 1000
+const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10_000, 30_000]
 
-export type LocalMachineOptions = {
+export type MachineConnectionOptions = {
   cli: DaemonCli
   identity: () => Promise<ClientIdentity>
   /** Where the known machine key is kept. */
   knownMachineFile: string
+  /** What the machine is called in messages: "This Mac", or the SSH destination. */
+  label: string
   /** Starts the daemon: a login service when installed, `cotta start` for a development checkout. */
   startArgs: string[]
-  /** Installs the bundled daemon; absent when there is nothing to install (development). */
+  /** Installs the daemon; absent when there is nothing to install (development). */
   install?: () => Promise<CliResult>
+  /** The name the machine registers with; absent lets the daemon use its own hostname. */
+  registerName?: string
+  /**
+   * Checks to pass before talking to the daemon (SSH: the host key). Returns the state to stop in, or null to go on;
+   * a thrown error is shown as the connection failing.
+   */
+  preflight?: () => Promise<MachineState | null>
+  /** Keeps the host keys the user confirmed in the `host_unknown` step. */
+  trustHost?: () => void
+  /** Opens the way to the running daemon and returns its URL: as reported locally, or an SSH tunnel to it. */
+  connect?: (status: DaemonStatus) => Promise<string>
   openExternal: (url: string) => void
   fetch?: typeof fetch
   now?: () => number
+  /** This Mac's name, shown on the daemon as "Cotta Desktop on <name>". */
   clientName?: string
   /** How long Start waits for the daemon to listen, and how often it checks. */
   startTimeoutMs?: number
   pollIntervalMs?: number
+  /** Waits between attempts to reconnect after a lost connection; the last repeats. */
+  reconnectDelaysMs?: number[]
 }
 
-const START_TIMEOUT_MS = 2 * 60 * 1000
-
 /**
- * The daemon on this Mac, from installed to connected: running, registered to the account, and this app paired as a
- * trusted client. Pairing is approved by running `cotta clients approve` locally — the trusted path, like
- * `ssh-copy-id` — and the daemon's key is checked against the one `cotta status` reported locally, so a different
- * process on the port cannot pose as the machine.
+ * One machine's daemon, from installed to connected: running, registered to the account, and this app paired as a
+ * trusted client. Pairing is approved by running `cotta clients approve` on the machine itself — locally or over SSH,
+ * the trusted paths, like `ssh-copy-id` — and the daemon's key is checked against the one `cotta status` reported
+ * there, so a different process on the port (or at the end of the tunnel) cannot pose as the machine.
  */
-export class LocalMachine {
-  private state: LocalMachineState = { phase: 'checking' }
-  private readonly listeners = new Set<(state: LocalMachineState) => void>()
+export class MachineConnection {
+  private state: MachineState = { phase: 'checking' }
+  private readonly listeners = new Set<(state: MachineState) => void>()
   private session: Session | null = null
   private registration: { cancel(): void } | null = null
   private refreshing: Promise<void> | null = null
+  /** Set while reconnecting after a lost connection: failures then wait and retry instead of stopping in error. */
+  private reconnectAttempt: number | null = null
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private disposed = false
   private readonly fetch: typeof fetch
   private readonly now: () => number
 
-  constructor(private readonly options: LocalMachineOptions) {
+  constructor(private readonly options: MachineConnectionOptions) {
     this.fetch = options.fetch ?? fetch
     this.now = options.now ?? Date.now
   }
 
-  current(): LocalMachineState {
+  current(): MachineState {
     return this.state
   }
 
-  subscribe(listener: (state: LocalMachineState) => void): () => void {
+  subscribe(listener: (state: MachineState) => void): () => void {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
   }
 
-  private set(state: LocalMachineState): void {
+  private set(state: MachineState): void {
+    if (this.disposed) return
     this.state = state
     for (const listener of this.listeners) listener(state)
   }
@@ -133,30 +164,75 @@ export class LocalMachine {
 
   private async advance(): Promise<void> {
     try {
-      if (!this.options.cli.available()) {
-        this.set({ phase: 'not_installed', canInstall: Boolean(this.options.install) })
-        return
-      }
+      const stop = this.options.preflight ? await this.options.preflight() : null
+      if (stop) return this.set(stop)
+      if (!(await this.options.cli.available())) return this.set({ phase: 'not_installed', canInstall: Boolean(this.options.install) })
       const status = await this.status()
       if (!status.running || !status.url) {
         this.session = null
-        this.set({ phase: 'not_running' })
-        return
+        return this.set({ phase: 'not_running' })
       }
       if (!status.machine.machineId) {
         if (this.state.phase !== 'registering') this.set({ phase: 'unregistered', fingerprint: status.machine.fingerprint })
         return
       }
-      await this.ensureSession(status)
-      this.set({ phase: 'ready', machine: { fingerprint: status.machine.fingerprint, machineId: status.machine.machineId, daemonUrl: status.url } })
+      const daemonUrl = this.options.connect ? await this.options.connect(status) : status.url
+      await this.ensureSession(status, daemonUrl)
+      this.reconnectAttempt = null
+      if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+      this.set({ phase: 'ready', machine: { fingerprint: status.machine.fingerprint, machineId: status.machine.machineId, daemonUrl } })
     } catch (error) {
       this.session = null
-      this.set({ phase: 'error', message: error instanceof Error ? error.message : String(error) })
+      const message = error instanceof Error ? error.message : String(error)
+      if (this.reconnectAttempt !== null) this.scheduleReconnect(message)
+      else this.set({ phase: 'error', message })
     }
   }
 
-  async act(action: LocalMachineAction): Promise<void> {
-    if (action === 'retry') return this.refresh()
+  /**
+   * The way to a connected machine broke (the SSH tunnel exited, a request could not reach the daemon). Reconnects
+   * with backoff; the page keeps its state and resends nothing on its own.
+   */
+  connectionLost(message: string): void {
+    if (this.state.phase !== 'ready' && this.state.phase !== 'reconnecting') return
+    this.session = null
+    this.reconnectAttempt ??= 0
+    this.scheduleReconnect(message)
+  }
+
+  private scheduleReconnect(message: string): void {
+    if (this.disposed) return
+    const delays = this.options.reconnectDelaysMs ?? RECONNECT_DELAYS_MS
+    const attempt = this.reconnectAttempt ?? 0
+    const delay = delays[Math.min(attempt, delays.length - 1)] ?? 1000
+    this.reconnectAttempt = attempt + 1
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null
+      void this.refresh()
+    }, delay)
+    this.set({ phase: 'reconnecting', message, retryAtMs: this.now() + delay })
+  }
+
+  /** Stops reconnecting and any registration in progress; the machine is being removed. */
+  dispose(): void {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+    this.registration?.cancel()
+    this.disposed = true
+  }
+
+  async act(action: MachineAction): Promise<void> {
+    if (action === 'retry') {
+      if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+      return this.refresh()
+    }
+    if (action === 'trust_host') {
+      if (this.state.phase !== 'host_unknown' || !this.options.trustHost) return
+      this.options.trustHost()
+      return this.refresh()
+    }
     if (action === 'install' && this.options.install) {
       this.set({ phase: 'installing' })
       const result = await this.options.install()
@@ -193,7 +269,8 @@ export class LocalMachine {
     const update = (userCode: string | null, verificationUrl: string | null) => this.set({ phase: 'registering', fingerprint, userCode, verificationUrl })
     update(null, null)
     let state = { userCode: null as string | null, verificationUrl: null as string | null }
-    const run = this.options.cli.spawn(['register', '--name', this.options.clientName ?? hostname()], (line) => {
+    const name = this.options.registerName
+    const run = this.options.cli.spawn(['register', ...(name ? ['--name', name] : [])], (line) => {
       const url = line.match(/https?:\/\/\S+\/activate\?code=([A-Z0-9-]+)/)
       if (url && !opened) {
         opened = true
@@ -241,15 +318,14 @@ export class LocalMachine {
     return { status: response.status, body: (await response.json().catch(() => ({}))) as T }
   }
 
-  /** A session token for the local daemon, signing in (and pairing first, if needed) when there is none. */
-  private async ensureSession(status: DaemonStatus): Promise<Session> {
-    const daemonUrl = status.url as string
+  /** A session token for the daemon at `daemonUrl`, signing in (and pairing first, if needed) when there is none. */
+  private async ensureSession(status: DaemonStatus, daemonUrl: string): Promise<Session> {
     if (this.session && this.session.daemonUrl === daemonUrl && this.session.expiresAtMs - this.now() > SESSION_REFRESH_MARGIN_MS) return this.session
     const known = this.known()
-    // `cotta status` ran locally as this user: the trusted source of the machine's key.
+    // `cotta status` ran on the machine itself (locally, or over verified SSH): the trusted source of its key.
     if (known && known.publicKey !== status.machine.publicKey) {
       throw new Error(
-        `This Mac's Cotta identity changed (now ${status.machine.fingerprint}, was ${known.fingerprint}). If you reset it on purpose, remove ${this.options.knownMachineFile} and reconnect.`,
+        `${this.options.label}: the Cotta identity changed (now ${status.machine.fingerprint}, was ${known.fingerprint}). If it was reset on purpose, remove ${this.options.knownMachineFile} and reconnect.`,
       )
     }
     if (!known) this.remember({ publicKey: status.machine.publicKey, fingerprint: status.machine.fingerprint })
@@ -261,7 +337,7 @@ export class LocalMachine {
       challenge = await this.post(daemonUrl, '/api/clients/challenge', { clientId: identity.clientId })
     }
     if (challenge.status !== 200 || !challenge.body.nonce) throw new Error(`The daemon refused to sign this app in (${challenge.status}).`)
-    if (challenge.body.machine?.fingerprint !== status.machine.fingerprint) throw new Error('The server on the daemon port is not this Mac’s Cotta daemon.')
+    if (challenge.body.machine?.fingerprint !== status.machine.fingerprint) throw new Error(`The server on the daemon port is not the Cotta daemon of ${this.options.label}.`)
     const signed = await this.post<{ token?: string; expiresAtMs?: number }>(daemonUrl, '/api/clients/session', {
       clientId: identity.clientId,
       nonce: challenge.body.nonce,
@@ -276,7 +352,7 @@ export class LocalMachine {
     const name = `Cotta Desktop on ${this.options.clientName ?? hostname()}`
     const request = await this.post<{ code?: string; machine?: { publicKey: string }; error?: string }>(daemonUrl, '/api/clients/pairings', { publicKey: identity.publicKey, name })
     if (request.status !== 201 || !request.body.code) throw new Error(`The daemon did not accept pairing (${request.body.error ?? request.status}).`)
-    if (request.body.machine?.publicKey !== status.machine.publicKey) throw new Error('The server on the daemon port is not this Mac’s Cotta daemon.')
+    if (request.body.machine?.publicKey !== status.machine.publicKey) throw new Error(`The server on the daemon port is not the Cotta daemon of ${this.options.label}.`)
     const approved = await this.options.cli.run(['clients', 'approve', request.body.code, '--yes'])
     if (approved.code !== 0) throw new Error(`Approving this app on the daemon failed: ${lastLine(approved)}`)
   }

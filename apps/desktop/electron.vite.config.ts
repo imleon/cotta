@@ -5,8 +5,9 @@ import { defineConfig } from 'electron-vite'
 
 // main and preload run in Node (Electron); the renderer is the shared UI in a sandboxed page with no Node access.
 export default defineConfig({
-  main: { build: { rollupOptions: { input: resolve(import.meta.dirname, 'src/main/index.ts') } } },
-  preload: { build: { rollupOptions: { input: resolve(import.meta.dirname, 'src/preload/index.ts'), output: { format: 'cjs', entryFileNames: '[name].cjs' } } } },
+  // Everything is bundled, so the packaged app carries no node_modules (and no workspace links).
+  main: { build: { externalizeDeps: false, rollupOptions: { input: resolve(import.meta.dirname, 'src/main/index.ts') } } },
+  preload: { build: { externalizeDeps: false, rollupOptions: { input: resolve(import.meta.dirname, 'src/preload/index.ts'), output: { format: 'cjs', entryFileNames: '[name].cjs' } } } },
   renderer: {
     root: resolve(import.meta.dirname, 'src/renderer'),
     build: { rollupOptions: { input: resolve(import.meta.dirname, 'src/renderer/index.html') } },

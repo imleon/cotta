@@ -114,7 +114,8 @@ export function createAuth(input: { github?: GitHubAuthConfig; settingsStore?: S
   }
 
   const startupConfig = currentGithubConfig()
-  if (!isSingleUser(startupConfig.allowedUser)) throw new Error('GitHub login requires exactly one allowed user')
+  // No allowed user means Web sign-in is off (every GitHub login is refused below); more than one is a misconfiguration.
+  if (startupConfig.allowedUser !== null && !isSingleUser(startupConfig.allowedUser)) throw new Error('GitHub login requires exactly one allowed user')
   const resolvedSecret = input.github?.sessionSecret ?? (input.settingsStore ? loadSessionSecret(input.settingsStore) : undefined)
   if (!resolvedSecret) throw new Error('session secret unavailable: provide settingsStore or github.sessionSecret')
   const sessionSecret: string = resolvedSecret

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { loadGithubConfig, saveGithubConfig } from './auth.js'
+import { createAuth, loadGithubConfig, saveGithubConfig } from './auth.js'
 import { createCottaDatabase } from './database.js'
 import { SqliteSettingsStore } from './settings-store.js'
 import { ensureGithubConfig, ensureModelCatalog } from './startup-config.js'
@@ -114,6 +114,25 @@ describe('ensureGithubConfig', () => {
       await expect(ensureGithubConfig(store, { force: true, prompt: async () => 'imleon,teammate' })).rejects.toThrow('exit')
       expect(exit).toHaveBeenCalledWith(1)
     } finally {
+      exit.mockRestore()
+      db.close()
+    }
+  })
+
+  it('starts without Web sign-in when there is no terminal and nothing is configured', async () => {
+    const db = createCottaDatabase(':memory:')
+    const exit = vi.spyOn(process, 'exit')
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const store = new SqliteSettingsStore(db)
+      await ensureGithubConfig(store, { isTTY: false })
+      expect(exit).not.toHaveBeenCalled()
+      expect(loadGithubConfig(store)).toEqual({ allowedUsers: null })
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('trusted clients such as Desktop are unaffected'))
+      // The server's auth accepts that: Web logins are refused, everything else works.
+      expect(() => createAuth({ settingsStore: store })).not.toThrow()
+    } finally {
+      log.mockRestore()
       exit.mockRestore()
       db.close()
     }

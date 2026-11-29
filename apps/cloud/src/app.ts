@@ -30,6 +30,25 @@ const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const REGISTRATION_TTL_MS = 15 * 60 * 1000
 const REGISTRATION_POLL_INTERVAL_MS = 3000
 
+const OAUTH_STATE_COOKIE = 'cotta_cloud_oauth'
+const OAUTH_STATE_TTL_S = 10 * 60
+
+/** A same-origin path to return to after sign-in; anything else (absolute, protocol-relative, odd) becomes `/`. */
+export function safeReturnPath(value: string | undefined): string {
+  if (!value || !value.startsWith('/') || value.startsWith('//') || value.includes('\\') || /[\u0000-\u001f]/.test(value)) return '/'
+  return value
+}
+
+function withQuery(path: string, key: string, value: string): string {
+  const url = new URL(path, 'https://cloud.invalid')
+  url.searchParams.set(key, value)
+  return `${url.pathname}${url.search}${url.hash}`
+}
+
+function callbackUrl(c: Context): string {
+  return `${new URL(c.req.url).origin}/v1/auth/github/callback`
+}
+
 type Account = { accountId: string; githubId: number; githubLogin: string }
 type Env = { Variables: { account: Account } }
 
@@ -54,6 +73,27 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       .bind(await sha256Hex(token), now())
       .first<{ account_id: string; github_id: number; github_login: string }>()
     return row ? { accountId: row.account_id, githubId: row.github_id, githubLogin: row.github_login } : null
+  }
+
+  /** Signs `user` in: their account (created on first login) and a new session cookie. */
+  async function startSession(c: Context<Env>, user: { id: number; login: string }): Promise<void> {
+    const current = now()
+    await db
+      .prepare(
+        `INSERT INTO accounts (account_id, github_id, github_login, created_at_ms, last_login_at_ms) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (github_id) DO UPDATE SET github_login = excluded.github_login, last_login_at_ms = excluded.last_login_at_ms`,
+      )
+      .bind(`acct_${randomToken(16)}`, user.id, user.login, current, current)
+      .run()
+    const account = await db.prepare('SELECT account_id FROM accounts WHERE github_id = ?').bind(user.id).first<{ account_id: string }>()
+    if (!account) throw new Error('account upsert failed')
+    const token = randomToken()
+    await db.prepare('DELETE FROM account_sessions WHERE expires_at_ms <= ?').bind(current).run()
+    await db
+      .prepare('INSERT INTO account_sessions (token_hash, account_id, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?)')
+      .bind(await sha256Hex(token), account.account_id, current, current + SESSION_TTL_MS)
+      .run()
+    setCookie(c, SESSION_COOKIE, token, { httpOnly: true, sameSite: 'Lax', path: '/', maxAge: SESSION_TTL_MS / 1000, secure: new URL(c.req.url).protocol === 'https:' })
   }
 
   /** Signed-in account required. State-changing requests must be JSON, which a cross-site form cannot send. */
@@ -108,23 +148,44 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     await db.prepare('DELETE FROM login_flows WHERE flow_id = ?').bind(parsed.data.flowId).run()
     if (result.status !== 'approved') return c.json({ status: result.status })
     const user = await github.user(result.accessToken)
-    await db
-      .prepare(
-        `INSERT INTO accounts (account_id, github_id, github_login, created_at_ms, last_login_at_ms) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (github_id) DO UPDATE SET github_login = excluded.github_login, last_login_at_ms = excluded.last_login_at_ms`,
-      )
-      .bind(`acct_${randomToken(16)}`, user.id, user.login, current, current)
-      .run()
-    const account = await db.prepare('SELECT account_id FROM accounts WHERE github_id = ?').bind(user.id).first<{ account_id: string }>()
-    if (!account) throw new Error('account upsert failed')
-    const token = randomToken()
-    await db.prepare('DELETE FROM account_sessions WHERE expires_at_ms <= ?').bind(current).run()
-    await db
-      .prepare('INSERT INTO account_sessions (token_hash, account_id, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?)')
-      .bind(await sha256Hex(token), account.account_id, current, current + SESSION_TTL_MS)
-      .run()
-    setCookie(c, SESSION_COOKIE, token, { httpOnly: true, sameSite: 'Lax', path: '/', maxAge: SESSION_TTL_MS / 1000, secure: new URL(c.req.url).protocol === 'https:' })
+    await startSession(c, user)
     return c.json({ status: 'approved', account: { githubLogin: user.login } })
+  })
+
+  // ---- Browser sign-in (GitHub OAuth web flow; needs the app's client secret) ----
+
+  app.get('/v1/auth/config', (c) => c.json({ webLogin: Boolean(github.web) }))
+
+  app.get('/v1/auth/github/login', (c) => {
+    if (!github.web) return c.json({ error: 'web_login_unavailable' }, 404)
+    const state = randomToken()
+    const secure = new URL(c.req.url).protocol === 'https:'
+    // The state binds the callback to this browser; the return path is ours, never an absolute URL.
+    setCookie(c, OAUTH_STATE_COOKIE, `${state}.${encodeURIComponent(safeReturnPath(c.req.query('return')))}`, {
+      httpOnly: true,
+      sameSite: 'Lax',
+      path: '/v1/auth/github',
+      maxAge: OAUTH_STATE_TTL_S,
+      secure,
+    })
+    return c.redirect(github.web.authorizeUrl({ redirectUri: callbackUrl(c), state }), 302)
+  })
+
+  app.get('/v1/auth/github/callback', async (c) => {
+    if (!github.web) return c.json({ error: 'web_login_unavailable' }, 404)
+    const stored = getCookie(c, OAUTH_STATE_COOKIE) ?? ''
+    deleteCookie(c, OAUTH_STATE_COOKIE, { path: '/v1/auth/github' })
+    const separator = stored.indexOf('.')
+    const state = separator > 0 ? stored.slice(0, separator) : ''
+    const returnPath = separator > 0 ? safeReturnPath(decodeURIComponent(stored.slice(separator + 1))) : '/'
+    const failed = (reason: string) => c.redirect(withQuery(returnPath, 'login_error', reason), 302)
+    if (!state || c.req.query('state') !== state) return failed('state_mismatch')
+    const code = c.req.query('code')
+    if (!code) return failed(c.req.query('error') === 'access_denied' ? 'denied' : 'no_code')
+    const accessToken = await github.web.exchangeCode({ code, redirectUri: callbackUrl(c) })
+    if (!accessToken) return failed('code_rejected')
+    await startSession(c, await github.user(accessToken))
+    return c.redirect(returnPath, 302)
   })
 
   app.get('/v1/auth/session', async (c) => {

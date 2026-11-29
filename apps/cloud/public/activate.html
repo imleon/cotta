@@ -35,6 +35,7 @@
         <h2>Sign in</h2>
         <p class="muted">Sign in with GitHub to register machines to your account.</p>
         <button id="sign-in" type="button">Sign in with GitHub</button>
+        <p id="login-message" class="error"></p>
         <div id="github-code" hidden>
           <p>Open <a id="github-link" href="https://github.com/login/device" target="_blank" rel="noopener">github.com/login/device</a> and enter:</p>
           <p class="code mono" id="github-user-code"></p>
@@ -73,6 +74,12 @@
 
       async function signIn() {
         $('sign-in').disabled = true
+        // Browser sign-in when the deployment has it: GitHub sends us back to this page, code and all.
+        const config = await (await fetch('/v1/auth/config')).json().catch(() => ({ webLogin: false }))
+        if (config.webLogin) {
+          location.assign(`/v1/auth/github/login?return=${encodeURIComponent(location.pathname + location.search)}`)
+          return
+        }
         const flow = await (await post('/v1/auth/github/start')).json()
         $('github-link').href = flow.verificationUri
         $('github-user-code').textContent = flow.userCode
@@ -138,6 +145,12 @@
       }
 
       async function start() {
+        const params = new URLSearchParams(location.search)
+        if (params.has('login_error')) {
+          $('login-message').textContent = params.get('login_error') === 'denied' ? 'GitHub sign-in was cancelled.' : 'GitHub sign-in failed. Try again.'
+          params.delete('login_error')
+          history.replaceState(null, '', `${location.pathname}${params.size ? `?${params}` : ''}`)
+        }
         const session = await fetch('/v1/auth/session')
         const signedIn = session.ok
         $('signed-out').hidden = signedIn

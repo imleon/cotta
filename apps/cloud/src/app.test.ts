@@ -1,7 +1,7 @@
 import { createHash, generateKeyPairSync, type KeyObject, sign } from 'node:crypto'
 import { MACHINE_HEARTBEAT_SIGNATURE_HEADER, machineHeartbeatMessage, machineRegistrationMessage } from '@cotta/shared/cloud-protocol'
 import { describe, expect, it } from 'vitest'
-import { createCloudApp } from './app.js'
+import { createCloudApp, safeReturnPath } from './app.js'
 import type { GitHubClient, GitHubTokenPoll } from './github.js'
 import { testDatabase } from './test-database.js'
 
@@ -21,6 +21,10 @@ function fakeGitHub(user = { id: 42, login: 'octo' }) {
     startDeviceFlow: async () => ({ deviceCode: 'device-code', userCode: 'GH-CODE', verificationUri: 'https://github.com/login/device', expiresInS: 900, intervalS: 5 }),
     pollToken: async () => polls.shift() ?? { status: 'pending' },
     user: async () => user,
+    web: {
+      authorizeUrl: ({ redirectUri, state }) => `https://github.test/authorize?redirect_uri=${encodeURIComponent(redirectUri)}&state=${state}`,
+      exchangeCode: async ({ code, redirectUri }) => (code === 'good-code' && redirectUri === 'https://cloud.test/v1/auth/github/callback' ? 'gh-token' : null),
+    },
   }
   return { github, polls }
 }
@@ -226,5 +230,57 @@ describe('heartbeat and directory', () => {
     const removed = await context.app.request(`https://cloud.test/v1/machines/${machineId}`, { method: 'DELETE', headers: { Cookie: cookie, 'Content-Type': 'application/json' } })
     expect(removed.status).toBe(200)
     expect((await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'darwin' }))).status).toBe(404)
+  })
+})
+
+describe('browser sign-in', () => {
+  async function startLogin(context: ReturnType<typeof setup>, returnPath: string) {
+    const start = await context.app.request(`https://cloud.test/v1/auth/github/login?return=${encodeURIComponent(returnPath)}`)
+    expect(start.status).toBe(302)
+    const location = new URL(start.headers.get('Location') ?? '')
+    const cookie = start.headers.get('Set-Cookie')?.split(';')[0] ?? ''
+    expect(cookie).toMatch(/^cotta_cloud_oauth=/)
+    expect(start.headers.get('Set-Cookie')).toContain('HttpOnly')
+    return { state: location.searchParams.get('state') ?? '', cookie, redirectUri: location.searchParams.get('redirect_uri') }
+  }
+
+  it('signs in through GitHub and returns to the page that asked', async () => {
+    const context = setup()
+    expect(await (await context.app.request('https://cloud.test/v1/auth/config')).json()).toEqual({ webLogin: true })
+    const { state, cookie, redirectUri } = await startLogin(context, '/activate?code=ABCD-EFGH')
+    expect(redirectUri).toBe('https://cloud.test/v1/auth/github/callback')
+
+    const callback = await context.app.request(`https://cloud.test/v1/auth/github/callback?code=good-code&state=${state}`, { headers: { Cookie: cookie } })
+    expect(callback.status).toBe(302)
+    expect(callback.headers.get('Location')).toBe('/activate?code=ABCD-EFGH')
+    const session = callback.headers
+      .getSetCookie()
+      .find((value) => value.startsWith('cotta_cloud_session='))
+      ?.split(';')[0]
+    expect(session).toBeTruthy()
+    expect(await (await context.app.request('https://cloud.test/v1/auth/session', { headers: { Cookie: session ?? '' } })).json()).toEqual({ account: { githubLogin: 'octo' } })
+  })
+
+  it("refuses a callback without this browser's state, or with a code GitHub rejects", async () => {
+    const context = setup()
+    const { state, cookie } = await startLogin(context, '/activate')
+    const forged = await context.app.request(`https://cloud.test/v1/auth/github/callback?code=good-code&state=${state}`)
+    expect(forged.headers.get('Location')).toBe('/?login_error=state_mismatch')
+    const rejected = await context.app.request(`https://cloud.test/v1/auth/github/callback?code=bad-code&state=${state}`, { headers: { Cookie: cookie } })
+    expect(rejected.headers.get('Location')).toBe('/activate?login_error=code_rejected')
+    expect(rejected.headers.getSetCookie().some((value) => value.startsWith('cotta_cloud_session='))).toBe(false)
+  })
+
+  it('only returns to paths on this site', () => {
+    expect(safeReturnPath('/activate?code=X')).toBe('/activate?code=X')
+    for (const unsafe of [undefined, '', 'https://evil.example', '//evil.example/x', '/\\evil.example', 'activate']) expect(safeReturnPath(unsafe)).toBe('/')
+  })
+
+  it('is unavailable without a client secret, leaving the device-code login', async () => {
+    const db = testDatabase()
+    const { github } = fakeGitHub()
+    const app = createCloudApp({ db, github: { ...github, web: undefined } })
+    expect(await (await app.request('https://cloud.test/v1/auth/config')).json()).toEqual({ webLogin: false })
+    expect((await app.request('https://cloud.test/v1/auth/github/login')).status).toBe(404)
   })
 })

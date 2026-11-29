@@ -17,4 +17,5 @@ run('node', [join(repo, 'apps/daemon/scripts/build-dist.mjs'), '--out', daemonDi
 rmSync(join(daemonDir, '.sha256'), { force: true })
 copyFileSync(join(repo, 'apps/daemon/install.sh'), join(daemonDir, 'install.sh'))
 run('npm', ['run', 'build'])
-run('npx', ['electron-builder', '--mac', '--arm64', ...(process.env.CSC_NAME ? [`-c.mac.identity=${process.env.CSC_NAME}`] : [])])
+// Publishing is the release workflow's job; electron-builder would otherwise try on a CI tag build.
+run('npx', ['electron-builder', '--mac', '--arm64', '--publish', 'never', ...(process.env.CSC_NAME ? [`-c.mac.identity=${process.env.CSC_NAME}`] : [])])

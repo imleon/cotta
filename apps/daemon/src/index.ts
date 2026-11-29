@@ -19,6 +19,7 @@ import { defaultModelCatalogProvider, type ModelCatalogProvider } from './model-
 import { type ModelProvider, registerProviderRoutes } from './model-provider.js'
 import { ProjectFilesWatcherRegistry } from './project-files-watcher-registry.js'
 import type { RequestLedger } from './request-ledger.js'
+import { applyDetectedEnvironment, readDetectedEnvironment } from './environment.js'
 import { registerHealthRoute } from './routes/health.js'
 import { type ClaudeCliReadiness, claudeCliReadiness } from './claude-cli/readiness.js'
 import { registerProjectFileRoutes } from './routes/project-files.js'
@@ -245,6 +246,8 @@ export async function runServer(opts: { reconfigureGithub: boolean }): Promise<b
   if (!acquireServerLock()) return false
   // Write the pid now, not on listen, so `cotta stop` can still kill a server stuck in setup; readiness is probed over HTTP.
   writePidRecord({ pid: process.pid, host, port, startedAt: Date.now() })
+  // The user's detected PATH (from install or a recheck), before anything spawns the CLI or its tools.
+  applyDetectedEnvironment(readDetectedEnvironment())
   const core = await createCottaCore({
     onSettingsReady: (settingsStore) => ensureGithubConfig(settingsStore, { force: opts.reconfigureGithub }),
   })

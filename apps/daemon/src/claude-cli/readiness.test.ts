@@ -31,6 +31,21 @@ describe('Claude Code CLI readiness', () => {
     expect((await readiness.recheck()).state).toBe('unsupported')
   })
 
+  it('detects the environment again before a recheck probes, so a CLI installed on a new PATH is found', async () => {
+    const order: string[] = []
+    const readiness = new ClaudeCliReadiness(
+      async () => {
+        order.push('probe')
+        return { path: '/home/u/.local/bin/claude', output: '2.1.0 (Claude Code)' }
+      },
+      async () => {
+        order.push('detect')
+      },
+    )
+    await readiness.recheck()
+    expect(order).toEqual(['detect', 'probe'])
+  })
+
   it('refuses with an explicit code and a fix', async () => {
     await expect(new ClaudeCliReadiness(async () => null).require()).rejects.toMatchObject({ code: 'claude_cli_not_found' })
     const old = new ClaudeCliReadiness(async () => ({ path: '/bin/claude', output: '1.0.0 (Claude Code)' })).require()

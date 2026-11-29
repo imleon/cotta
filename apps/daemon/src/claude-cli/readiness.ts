@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import type { ClaudeCliStatus } from '@cotta/shared'
+import { redetectEnvironment } from '../environment.js'
 import { claudeProcessEnv, resolveClaudeExecutable } from './executable.js'
 
 /**
@@ -91,7 +92,11 @@ function unavailableError(status: Exclude<ClaudeCliStatus, { state: 'ready' }>):
 export class ClaudeCliReadiness {
   private ready: Promise<ClaudeCliStatus> | null = null
 
-  constructor(private readonly probe: Probe = defaultProbe) {}
+  constructor(
+    private readonly probe: Probe = defaultProbe,
+    /** Runs before a recheck probes, e.g. to detect the user's PATH again after installing the CLI somewhere new. */
+    private readonly beforeRecheck: () => Promise<unknown> = async () => {},
+  ) {}
 
   async status(): Promise<ClaudeCliStatus> {
     if (this.ready) return this.ready
@@ -101,8 +106,9 @@ export class ClaudeCliReadiness {
     return status
   }
 
-  recheck(): Promise<ClaudeCliStatus> {
+  async recheck(): Promise<ClaudeCliStatus> {
     this.ready = null
+    await this.beforeRecheck()
     return this.status()
   }
 
@@ -113,4 +119,4 @@ export class ClaudeCliReadiness {
   }
 }
 
-export const claudeCliReadiness = new ClaudeCliReadiness()
+export const claudeCliReadiness = new ClaudeCliReadiness(defaultProbe, redetectEnvironment)

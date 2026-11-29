@@ -31,6 +31,7 @@ Commands:
   identity                                         Show this machine's identity fingerprint
   clients list|approve|revoke                      Manage clients trusted to use this machine
   register [--cloud <url>] [--name <name>]         Register this machine to your Cotta cloud account
+  env [detect|show]                                Detect the PATH the server runs tools with (from your login shell)
   uninstall [-y|--yes]                             Stop, delete ~/.cotta, and remove the npm package
   help                                             Show this help
 
@@ -282,6 +283,8 @@ export async function main(argv: string[]): Promise<number> {
       const [{ registerMachine, cloudUrl }, { loadOrCreateMachineIdentity }] = await Promise.all([import('./cloud-registration.js'), import('./machine-identity.js')])
       return registerMachine({ identity: loadOrCreateMachineIdentity(), cloudUrl: cloudUrl(values.cloud), name: values.name, io: { log: console.log, error: console.error, sleep } })
     }
+    case 'env':
+      return (await import('./cli-env.js')).envCommand(positionals.slice(1), { log: console.log, error: console.error })
     case 'clients':
       return (await import('./cli-clients.js')).clientsCommand(positionals.slice(1), { yes: values.yes ?? false, all: values.all ?? false }, { log: console.log, error: console.error, confirm })
     case undefined:

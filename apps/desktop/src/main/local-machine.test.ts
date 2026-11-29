@@ -22,9 +22,10 @@ async function tempDir(): Promise<string> {
 const machineKey = { publicKey: 'machine-public-key', fingerprint: 'SHA256:machine' }
 
 /** A daemon with its CLI: status, pairing approved by `clients approve`, and challenge/session checked with the client key. */
-function fakeDaemon(options: { machineId?: string | null; running?: boolean; publicKey?: string } = {}) {
+function fakeDaemon(options: { machineId?: string | null; running?: boolean; publicKey?: string; listensAfterPolls?: number } = {}) {
   const daemon = {
     running: options.running ?? true,
+    startingPolls: -1,
     machineId: options.machineId === undefined ? 'm_1' : options.machineId,
     trusted: new Set<string>(),
     pending: new Map<string, string>(),
@@ -38,7 +39,8 @@ function fakeDaemon(options: { machineId?: string | null; running?: boolean; pub
     available: () => true,
     run: async (args) => {
       calls.push(args)
-      if (args[0] === 'status')
+      if (args[0] === 'status') {
+        if (daemon.startingPolls >= 0 && daemon.startingPolls-- === 0) daemon.running = true
         return ok(
           JSON.stringify({
             version: '1',
@@ -47,6 +49,7 @@ function fakeDaemon(options: { machineId?: string | null; running?: boolean; pub
             machine: { publicKey: daemon.publicKey, fingerprint: machineKey.fingerprint, machineId: daemon.machineId, cloudUrl: null },
           }),
         )
+      }
       if (args[0] === 'clients' && args[1] === 'approve') {
         const clientKey = daemon.pending.get(args[2] ?? '')
         if (!clientKey) return { code: 1, stdout: '', stderr: 'No pairing request' }
@@ -54,7 +57,8 @@ function fakeDaemon(options: { machineId?: string | null; running?: boolean; pub
         return ok('Approved')
       }
       if (args[0] === 'start' || args[0] === 'service') {
-        daemon.running = true
+        if (options.listensAfterPolls) daemon.startingPolls = options.listensAfterPolls
+        else daemon.running = true
         return ok()
       }
       return { code: 1, stdout: '', stderr: `unexpected ${args.join(' ')}` }
@@ -116,6 +120,7 @@ async function machineFor(fake: ReturnType<typeof fakeDaemon>, dir?: string) {
     openExternal: (url) => opened.push(url),
     fetch: fake.fetch,
     clientName: 'test-mac',
+    pollIntervalMs: 1,
   })
   return { machine, opened, root }
 }
@@ -151,6 +156,15 @@ describe('local machine', () => {
     expect(fake.calls).toContainEqual(['register', '--name', 'test-mac'])
     expect(opened).toEqual(['https://cloud.test/activate?code=ABCD-EFGH'])
     expect(machine.current().phase).toBe('ready')
+  })
+
+  it('waits for a started daemon to listen before moving on', async () => {
+    const fake = fakeDaemon({ running: false, listensAfterPolls: 3 })
+    const { machine } = await machineFor(fake)
+    await machine.refresh()
+    await machine.act('start')
+    expect(machine.current().phase).toBe('ready')
+    expect(fake.calls.filter((args) => args[0] === 'service')).toHaveLength(1)
   })
 
   it('refuses a daemon whose key differs from the one first seen locally', async () => {

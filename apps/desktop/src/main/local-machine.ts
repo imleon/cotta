@@ -82,7 +82,12 @@ export type LocalMachineOptions = {
   fetch?: typeof fetch
   now?: () => number
   clientName?: string
+  /** How long Start waits for the daemon to listen, and how often it checks. */
+  startTimeoutMs?: number
+  pollIntervalMs?: number
 }
+
+const START_TIMEOUT_MS = 2 * 60 * 1000
 
 /**
  * The daemon on this Mac, from installed to connected: running, registered to the account, and this app paired as a
@@ -159,9 +164,17 @@ export class LocalMachine {
       return this.refresh()
     }
     if (action === 'start') {
+      if (this.state.phase === 'starting') return
       this.set({ phase: 'starting' })
       const result = await this.options.cli.run(this.options.startArgs)
       if (result.code !== 0) return this.set({ phase: 'error', message: `Starting the Cotta daemon failed: ${lastLine(result)}` })
+      // The service returns at once; the daemon listens only after indexing transcripts, which can take a while.
+      const deadline = this.now() + (this.options.startTimeoutMs ?? START_TIMEOUT_MS)
+      while (this.now() < deadline) {
+        const status = await this.status().catch(() => null)
+        if (status?.running && status.url) break
+        await new Promise((resolve) => setTimeout(resolve, this.options.pollIntervalMs ?? 1000))
+      }
       return this.refresh()
     }
     if (action === 'register') return this.register()

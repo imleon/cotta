@@ -24,3 +24,4 @@ dist-release/
 out/
 release/
 apps/desktop/build/daemon/
+.DS_Store

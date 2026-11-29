@@ -12,6 +12,11 @@ import { createMachineProxy } from './machine-proxy.js'
 // /machines/<id>/… forwarded to that machine by the proxy.
 protocol.registerSchemesAsPrivileged([{ scheme: 'cotta', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true } }])
 
+// The installed app and a development checkout keep separate data (client key, known machines): they usually talk
+// to different daemons, and the installed one must not inherit a development daemon's identity.
+app.setName('Cotta')
+app.setPath('userData', join(app.getPath('appData'), app.isPackaged ? 'Cotta' : 'Cotta Dev'))
+
 const devServerUrl = process.env.ELECTRON_RENDERER_URL
 // Development: COTTA_DESKTOP_DEBUG_PORT exposes the page over the DevTools protocol for inspection.
 if (!app.isPackaged && process.env.COTTA_DESKTOP_DEBUG_PORT) app.commandLine.appendSwitch('remote-debugging-port', process.env.COTTA_DESKTOP_DEBUG_PORT)

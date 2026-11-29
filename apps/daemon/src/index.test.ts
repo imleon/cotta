@@ -795,9 +795,9 @@ describe('server routes', () => {
     expect((await app.request('/api/projects', { headers: { cookie } })).status).toBe(401)
   })
 
-  it('refuses to construct without exactly one allowed user', () => {
-    expect(() => createAuth({ github: { allowedUsers: '', sessionSecret: 'test-secret' } })).toThrow('exactly one allowed user')
+  it('refuses more than one allowed user, and treats none as web sign-in off', () => {
     expect(() => createAuth({ github: { allowedUsers: 'imleon,teammate', sessionSecret: 'test-secret' } })).toThrow('exactly one allowed user')
+    expect(() => createAuth({ github: { allowedUsers: '', sessionSecret: 'test-secret' } })).not.toThrow()
   })
 
   it('persists a generated session secret in the settings store', () => {

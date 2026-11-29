@@ -8,20 +8,20 @@ import { requestId } from 'hono/request-id'
 import { EnvHttpProxyAgent, setGlobalDispatcher } from 'undici'
 import { type CottaAuth, createAuth, noopAuth } from './auth.js'
 import { forceCloseOwnedClaudeProcesses } from './claude-cli/query.js'
+import { type ClaudeCliReadiness, claudeCliReadiness } from './claude-cli/readiness.js'
 import { type ClaudeCodeApi, createClaudeCodeApi } from './claude-code-api.js'
 import type { createClaudeSessionRegistry } from './claude-session-registry.js'
 import type { ClientAuthenticator } from './client-auth.js'
 import { createCottaCore, createSessionMutationTarget } from './core.js'
 import { acquireServerLock, serverUrl, writePidRecord } from './cotta-home.js'
+import { applyDetectedEnvironment, readDetectedEnvironment } from './environment.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
 import { LiveTurnManager } from './live-turn-manager.js'
 import { defaultModelCatalogProvider, type ModelCatalogProvider } from './model-catalog.js'
 import { type ModelProvider, registerProviderRoutes } from './model-provider.js'
 import { ProjectFilesWatcherRegistry } from './project-files-watcher-registry.js'
 import type { RequestLedger } from './request-ledger.js'
-import { applyDetectedEnvironment, readDetectedEnvironment } from './environment.js'
 import { registerHealthRoute } from './routes/health.js'
-import { type ClaudeCliReadiness, claudeCliReadiness } from './claude-cli/readiness.js'
 import { registerProjectFileRoutes } from './routes/project-files.js'
 import {
   type ProjectRoutesLiveTurnManager,
@@ -238,9 +238,48 @@ export function shutdownServer(server: { close(callback: () => void): unknown },
   void Promise.allSettled([serverClosed, closeResources()]).then(finishShutdown)
 }
 
+const DEFAULT_PORT = 3000
+const SERVER_SETTINGS_SCOPE = 'server'
+
+/**
+ * Listens on `port`, or, when it is taken and `fallback` allows, on a free port the system picks. Resolves to the port
+ * listened on; rejects with the listen error otherwise.
+ */
+export function listenServer(
+  server: {
+    listen(port: number, host: string): unknown
+    once(event: 'listening' | 'error', listener: (error?: NodeJS.ErrnoException) => void): unknown
+    off(event: 'listening' | 'error', listener: (error?: NodeJS.ErrnoException) => void): unknown
+    address(): unknown
+  },
+  options: { host: string; port: number; fallback: boolean },
+): Promise<number> {
+  const attempt = (port: number) =>
+    new Promise<number>((resolve, reject) => {
+      const onError = (error?: NodeJS.ErrnoException) => {
+        server.off('listening', onListening)
+        reject(error)
+      }
+      const onListening = () => {
+        server.off('error', onError)
+        const address = server.address()
+        resolve(typeof address === 'object' && address && 'port' in address ? Number(address.port) : port)
+      }
+      server.once('error', onError)
+      server.once('listening', onListening)
+      server.listen(port, options.host)
+    })
+  return attempt(options.port).catch((error: NodeJS.ErrnoException) => {
+    if (error?.code !== 'EADDRINUSE' || !options.fallback) throw error
+    return attempt(0)
+  })
+}
+
 export async function runServer(opts: { reconfigureGithub: boolean }): Promise<boolean> {
   const host = process.env.HOST ?? '127.0.0.1'
-  const port = Number(process.env.PORT ?? 3000)
+  // An explicit PORT is kept (taken means failing); otherwise the port this server listened on last time, from 3000.
+  const explicitPort = process.env.PORT ? Number(process.env.PORT) : null
+  let port = explicitPort ?? DEFAULT_PORT
   // Take the single-instance lock before touching the database, so a second server never indexes or writes.
   // False means another server holds it; the caller reports that.
   if (!acquireServerLock()) return false
@@ -254,27 +293,35 @@ export async function runServer(opts: { reconfigureGithub: boolean }): Promise<b
   // Hosting concerns stay here: authentication and the bundled web UI are not part of the core.
   const auth = createAuth({ settingsStore: core.settingsStore, clientAuthenticator: core.clientAuthenticator })
   const app = createApp({ ...core.appInput, auth, webRoot: resolveWebRoot(), claudeCli: claudeCliReadiness })
+  const rememberedPort = Number(core.settingsStore.getAll(SERVER_SETTINGS_SCOPE).port)
+  if (explicitPort === null && Number.isInteger(rememberedPort) && rememberedPort > 0) port = rememberedPort
 
   const server = createAdaptorServer({ fetch: app.fetch })
   attachTerminalWebSocket({ server: server as import('node:http').Server, auth, registry: core.terminalRegistry })
-  server.listen(port, host, () => {
-    console.log(`Cotta server listening on ${serverUrl({ host, port })}`)
-  })
 
   const shutdown = () => shutdownServer(server, () => core.close())
   process.once('SIGINT', shutdown)
   process.once('SIGTERM', shutdown)
 
-  server.on('error', (error: NodeJS.ErrnoException) => {
-    if (error.code === 'EADDRINUSE') {
+  try {
+    const listened = await listenServer(server as unknown as Parameters<typeof listenServer>[0], { host, port, fallback: explicitPort === null })
+    if (listened !== port) {
+      // Another program has the port (3000 is a common one on development machines): keep the new port, so this
+      // machine's address stays the same from now on. Clients find it with `cotta status`.
+      console.log(`${serverUrl({ host, port })} is in use by another program; using port ${listened} from now on.`)
+      core.settingsStore.setMany(SERVER_SETTINGS_SCOPE, { port: listened })
+    }
+    writePidRecord({ pid: process.pid, host, port: listened, startedAt: Date.now() })
+    console.log(`Cotta server listening on ${serverUrl({ host, port: listened })}`)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'EADDRINUSE') {
       console.error(`Cotta server failed to start: ${serverUrl({ host, port })} is already in use.`)
       console.error('Stop the process using that port, or start Cotta with a different PORT.')
       // Exit outright like shutdown(): a lingering handle would otherwise keep the single-instance lock held.
       void core.close().finally(() => process.exit(1))
-      return
+      return true
     }
-
     throw error
-  })
+  }
   return true
 }

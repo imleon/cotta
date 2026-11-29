@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs'
-import { dirname, relative } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { stdin, stdout } from 'node:process'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
@@ -32,6 +32,7 @@ Commands:
   clients list|approve|revoke                      Manage clients trusted to use this machine
   register [--cloud <url>] [--name <name>]         Register this machine to your Cotta cloud account
   env [detect|show]                                Detect the PATH the server runs tools with (from your login shell)
+  service install|uninstall|status                 Run the server as your login service (LaunchAgent / systemd user unit)
   uninstall [-y|--yes]                             Stop, delete ~/.cotta, and remove the npm package
   help                                             Show this help
 
@@ -85,12 +86,14 @@ async function startForeground(reconfigureGithub: boolean): Promise<number> {
   return reportAlreadyRunning(readPidRecord())
 }
 
-async function startBackground(reconfigureGithub: boolean): Promise<number> {
-  // Hold the lock through setup so a concurrent start or server never migrates or prompts alongside us;
-  // release it just before spawning, and the daemon's own lock still rejects anyone who slips in between.
+/**
+ * First-run setup that needs the user's terminal (the daemon has none), done before handing the server to a
+ * background process or a service. Holds the lock through setup so a concurrent start or server never migrates or
+ * prompts alongside us; null when done, else the exit code.
+ */
+async function prepareFirstRun(reconfigureGithub: boolean): Promise<number | null> {
   if (!acquireServerLock()) return reportAlreadyRunning(readPidRecord())
   try {
-    // The daemon has no TTY, so first-run GitHub setup must happen here in the user's terminal.
     assertNoLegacyDatabase()
     const [{ createCottaDatabase }, { SqliteSettingsStore }, { ensureGithubConfig }] = await Promise.all([import('./database.js'), import('./settings-store.js'), import('./startup-config.js')])
     const db = createCottaDatabase()
@@ -102,6 +105,13 @@ async function startBackground(reconfigureGithub: boolean): Promise<number> {
   } finally {
     releaseServerLock()
   }
+  return null
+}
+
+async function startBackground(reconfigureGithub: boolean): Promise<number> {
+  // The daemon's own lock still rejects anyone who slips in between setup and spawn.
+  const prepared = await prepareFirstRun(reconfigureGithub)
+  if (prepared !== null) return prepared
 
   mkdirSync(dirname(logFilePath()), { recursive: true })
   const logFd = openSync(logFilePath(), 'a')
@@ -235,6 +245,7 @@ async function uninstall(yes: boolean): Promise<number> {
     return 1
   }
   const globalInstall = isNpmGlobalInstall(fileURLToPath(import.meta.url), npmGlobalRoot())
+  ;(await import('./service.js')).uninstallService({ log: console.log, error: console.error })
   rmSync(home, { recursive: true, force: true })
   console.log(`Deleted ${home}.`)
 
@@ -243,6 +254,44 @@ async function uninstall(yes: boolean): Promise<number> {
     return 0
   }
   return spawnSync('npm', ['uninstall', '-g', 'cotta'], { stdio: 'inherit' }).status ?? 1
+}
+
+/** The command a service runs: the install's launcher when there is one (it survives upgrades), else this CLI. */
+function serviceStartCommand(): string[] | null {
+  const entry = fileURLToPath(import.meta.url)
+  if (entry.endsWith('.ts')) return null
+  const installRoot = process.env.COTTA_INSTALL_ROOT
+  if (installRoot) return [join(installRoot, 'bin', 'cotta'), 'start', '--foreground']
+  return [process.execPath, '--disable-warning=ExperimentalWarning', entry, 'start', '--foreground']
+}
+
+async function serviceCommand(args: string[], reconfigureGithub: boolean): Promise<number> {
+  const io = { log: console.log, error: console.error }
+  const service = await import('./service.js')
+  const [subcommand = 'status'] = args
+  if (subcommand === 'status') return service.serviceStatus(io)
+  if (subcommand === 'uninstall') return service.uninstallService(io)
+  if (subcommand !== 'install') {
+    console.error(`Unknown service command: ${subcommand}. Use install, uninstall or status.`)
+    return 1
+  }
+  const command = serviceStartCommand()
+  if (!command) {
+    console.error('Install a built Cotta (install.sh or npm) to run it as a service; a source checkout is started with `npm run dev`.')
+    return 1
+  }
+  // The service starts its own server; one started by `cotta start` would hold the lock and make it fail.
+  if (runningServer() && (await stop()) !== 0) return 1
+  const prepared = await prepareFirstRun(reconfigureGithub)
+  if (prepared !== null) return prepared
+  const { detectEnvironment, readDetectedEnvironment } = await import('./environment.js')
+  let environment = readDetectedEnvironment()
+  if (!environment) {
+    environment = await detectEnvironment()
+    if (environment) console.log(`Detected PATH from your login shell (${environment.shell}).`)
+    else console.error("Could not read PATH from your login shell; the service uses this shell's PATH. Run `cotta env detect` and reinstall to change it.")
+  }
+  return service.installService({ command, environment: service.serviceEnvironment(environment?.path ?? null), logPath: logFilePath() }, io)
 }
 
 export async function main(argv: string[]): Promise<number> {
@@ -285,6 +334,8 @@ export async function main(argv: string[]): Promise<number> {
     }
     case 'env':
       return (await import('./cli-env.js')).envCommand(positionals.slice(1), { log: console.log, error: console.error })
+    case 'service':
+      return serviceCommand(positionals.slice(1), reconfigureGithub)
     case 'clients':
       return (await import('./cli-clients.js')).clientsCommand(positionals.slice(1), { yes: values.yes ?? false, all: values.all ?? false }, { log: console.log, error: console.error, confirm })
     case undefined:

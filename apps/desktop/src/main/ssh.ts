@@ -36,6 +36,25 @@ export type HostCheck =
   | { status: 'unknown'; fingerprints: string[]; entries: string }
   | { status: 'failed'; message: string }
 
+/**
+ * The shell script that installs `version` of the daemon with that release's install.sh (needs curl or wget, and
+ * tar), on this Mac or over SSH, without its service (the Start step). The version is given rather than looked up,
+ * which needs the GitHub API (rate limited, not always reachable), and is the one this app goes with, so every
+ * machine runs the same version.
+ */
+export function installCommand(version: string): string {
+  if (!/^[0-9A-Za-z.+-]+$/.test(version)) throw new Error(`Not a release version: ${version}`)
+  const url = `https://raw.githubusercontent.com/${REPOSITORY}/v${version}/apps/daemon/install.sh`
+  return [
+    'set -e',
+    `if command -v curl >/dev/null 2>&1; then fetch="curl -fsSL ${url}"`,
+    `elif command -v wget >/dev/null 2>&1; then fetch="wget -qO- ${url}"`,
+    'else echo "Installing Cotta needs curl or wget on this machine." >&2; exit 1; fi',
+    'command -v tar >/dev/null 2>&1 || { echo "Installing Cotta needs tar on this machine." >&2; exit 1; }',
+    `$fetch | sh -s -- --version ${version} --no-service`,
+  ].join('\n')
+}
+
 /** Whether a destination is something to hand to `ssh` (not an option, no spaces or control characters). */
 export function validDestination(destination: string): boolean {
   return /^[^\s-][^\s]*$/.test(destination) && ![...destination].some((char) => char.charCodeAt(0) < 0x20 || char.charCodeAt(0) === 0x7f)
@@ -193,23 +212,9 @@ export class Ssh {
     }
   }
 
-  /**
-   * Installs `version` of the daemon on the host with that release's install.sh (needs curl or wget, and tar). The
-   * version is given rather than looked up, which needs the GitHub API (rate limited, not always reachable). The
-   * service is set up by the Start step, as on this Mac.
-   */
+  /** Installs `version` of the daemon on the host (see `installCommand`); the Start step sets up the service. */
   async install(version: string): Promise<CliResult> {
-    if (!/^[0-9A-Za-z.+-]+$/.test(version)) throw new Error(`Not a release version: ${version}`)
-    const installScript = `https://raw.githubusercontent.com/${REPOSITORY}/v${version}/apps/daemon/install.sh`
-    const script = [
-      'set -e',
-      `if command -v curl >/dev/null 2>&1; then fetch="curl -fsSL ${installScript}"`,
-      `elif command -v wget >/dev/null 2>&1; then fetch="wget -qO- ${installScript}"`,
-      'else echo "Installing Cotta needs curl or wget on this machine." >&2; exit 1; fi',
-      'command -v tar >/dev/null 2>&1 || { echo "Installing Cotta needs tar on this machine." >&2; exit 1; }',
-      `$fetch | sh -s -- --version ${version} --no-service`,
-    ].join('\n')
-    const result = await this.run(this.commandArgs(`sh -c ${shellQuote(script)}`))
+    const result = await this.run(this.commandArgs(`sh -c ${shellQuote(installCommand(version))}`))
     if (result.code === 255) return { ...result, stderr: sshFailure(result.stderr, this.destination).message }
     return result
   }

@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { extname, join, normalize, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -8,6 +8,7 @@ import { type ClientIdentity, developmentSecretBox, loadOrCreateClientIdentity }
 import { createDaemonCli, MachineConnection } from './machine-connection.js'
 import { MachineDirectory } from './machine-directory.js'
 import { createMachineProxy } from './machine-proxy.js'
+import { installCommand } from './ssh.js'
 
 // The page and the machines it talks to share one privileged origin, cotta://app: the page's files, and
 // /machines/<id>/… forwarded to that machine by the proxy.
@@ -30,18 +31,12 @@ function daemonCommand(): string {
   return join(homedir(), '.cotta/current/bin/cotta')
 }
 
-/** The daemon build shipped inside the app, installed with its install.sh. */
-function bundledDaemon(): { installer: string; archive: string } | null {
-  if (!app.isPackaged) return null
-  const dir = join(process.resourcesPath, 'daemon')
-  const archive = existsSync(dir) ? readdirSync(dir).find((file) => file.endsWith('.tar.gz')) : undefined
-  return archive ? { installer: join(dir, 'install.sh'), archive: join(dir, archive) } : null
-}
-
-/** The daemon release this app goes with: the bundled build's version, or this checkout's while developing. */
+/**
+ * The daemon release this app goes with (they are released together with one version), installed from GitHub
+ * Releases on this Mac and over SSH; a development checkout uses its daemon's version.
+ */
 function daemonVersion(): string {
-  const bundledVersion = bundledDaemon()?.archive.match(/cotta-(.+)-(darwin|linux)-[^-]+\.tar\.gz$/)?.[1]
-  if (bundledVersion) return bundledVersion
+  if (app.isPackaged) return app.getVersion()
   return (JSON.parse(readFileSync(join(app.getAppPath(), '../daemon/package.json'), 'utf8')) as { version: string }).version
 }
 
@@ -63,7 +58,6 @@ const clientIdentity = () => {
 }
 
 const cli = createDaemonCli(daemonCommand())
-const bundled = bundledDaemon()
 const openExternal = (url: string) => void shell.openExternal(url)
 const localMachine = new MachineConnection({
   cli,
@@ -73,7 +67,8 @@ const localMachine = new MachineConnection({
   knownMachineFile: join(app.getPath('userData'), 'machines', 'local.json'),
   // A development checkout is not installable as a service; it runs in the background instead.
   startArgs: app.isPackaged || process.env.COTTA_DESKTOP_CLI ? ['service', 'install'] : ['start'],
-  install: bundled ? () => createDaemonCli('/bin/sh').run([bundled.installer, '--archive', bundled.archive, '--no-service']) : undefined,
+  // A development checkout runs its own daemon; only the app installs a release.
+  install: app.isPackaged ? () => createDaemonCli('/bin/sh').run(['-c', installCommand(daemonVersion())]) : undefined,
   openExternal,
 })
 const machines = new MachineDirectory({ dataDir: app.getPath('userData'), daemonVersion: daemonVersion(), local: localMachine, shared: { identity: clientIdentity, openExternal } })

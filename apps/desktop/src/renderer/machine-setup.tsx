@@ -48,11 +48,10 @@ function Step({ state, name, remote, act, openExternal }: { state: MachineState;
           <p>The Cotta daemon runs your Claude Code sessions on {name}. It is not installed yet.</p>
           {state.canInstall ? (
             <>
-              {remote ? (
-                <p className="muted">
-                  Installing downloads the latest release with <code>install.sh</code> into <code>~/.cotta</code> (needs curl or wget, and tar).
-                </p>
-              ) : null}
+              <p className="muted">
+                Installing downloads the matching release from GitHub with <code>install.sh</code> into <code>~/.cotta</code>
+                {remote ? ' (needs curl or wget, and tar)' : ''}.
+              </p>
               <button type="button" onClick={() => act('install')}>
                 Install
               </button>

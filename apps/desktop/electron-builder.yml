@@ -9,10 +9,6 @@ directories:
 files:
   - out/**
   - package.json
-extraResources:
-  # The daemon build for this Mac and its installer, installed by the app on first run.
-  - from: build/daemon
-    to: daemon
 mac:
   target:
     - target: dmg

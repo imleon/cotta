@@ -3,12 +3,14 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # Builds every platform without publishing, to try the packaging on a branch.
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  npm-package:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -20,21 +22,65 @@ jobs:
       # prepack builds shared + web, copies assets, and bundles the server into one ESM file.
       # Pack from the repo root with --workspace cotta: `npm pack` inside apps/daemon fails with
       # ENOWORKSPACES, and prepack's `--prefix ../..` builds assume this root-relative layout.
-      - name: Build tarball
+      - name: Build npm tarball
         run: |
           # npm pack won't create the destination dir; make it first or it ENOENTs.
           mkdir -p dist-release
           npm pack --workspace cotta --pack-destination dist-release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: dist-release/*.tgz
+
+  # Self-contained daemon builds (bundled Node + native node-pty), one per platform on its own runner,
+  # since the native binary must match the platform and the bundled Node.
+  daemon:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+          - runner: macos-14
+            platform: darwin-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: node apps/daemon/scripts/build-dist.mjs --out dist-release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daemon-${{ matrix.platform }}
+          path: |
+            dist-release/*.tar.gz
+            dist-release/*.tar.gz.sha256
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [npm-package, daemon]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          cp apps/daemon/install.sh dist-release/
           # Semver prereleases (tag contains a hyphen, e.g. v1.0.0-alpha.1) are marked prerelease so
           # they stay out of "Latest" and don't pollute the default download.
           prerelease_flag=""
           case "$TAG" in *-*) prerelease_flag="--prerelease" ;; esac
-          gh release create "$TAG" dist-release/*.tgz \
+          gh release create "$TAG" dist-release/*.tgz dist-release/*.tar.gz dist-release/*.tar.gz.sha256 dist-release/install.sh \
             --title "$TAG" \
             --generate-notes \
             $prerelease_flag

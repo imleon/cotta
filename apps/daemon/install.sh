@@ -1,0 +1,119 @@
+#!/bin/sh
+# Installs the Cotta daemon for the current user (stage 4, E3/E9): no root, no system Node.
+#
+#   curl -fsSL https://raw.githubusercontent.com/imleon/cotta/main/apps/daemon/install.sh | sh
+#   sh install.sh [--version <v>] [--archive <file.tar.gz>] [--no-service]
+#
+# Downloads cotta-<version>-<platform>.tar.gz from GitHub Releases, verifies its sha256, unpacks it to
+# ~/.cotta/versions/<version>, points ~/.cotta/current at it, links ~/.local/bin/cotta, detects the PATH from your
+# login shell, and runs the server as your login service. Re-running upgrades in place; older versions stay in
+# ~/.cotta/versions until removed. Claude Code itself is not installed: install it yourself and sign in.
+set -eu
+
+REPO="imleon/cotta"
+COTTA_HOME="${HOME}/.cotta"
+BIN_DIR="${HOME}/.local/bin"
+version=""
+archive=""
+service=1
+
+say() { printf '%s\n' "$*"; }
+fail() { printf 'cotta install: %s\n' "$*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version) [ $# -ge 2 ] || fail "--version needs a value"; version="${2#v}"; shift 2 ;;
+    --archive) [ $# -ge 2 ] || fail "--archive needs a file"; archive="$2"; shift 2 ;;
+    --no-service) service=0; shift ;;
+    -h|--help) sed -n '2,12p' "$0" 2>/dev/null || true; exit 0 ;;
+    *) fail "unknown option $1" ;;
+  esac
+done
+
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64|Linux-amd64) platform="linux-x64" ;;
+  Linux-aarch64|Linux-arm64) platform="linux-arm64" ;;
+  Darwin-arm64) platform="darwin-arm64" ;;
+  Darwin-x86_64) fail "Intel Macs are not supported yet; Cotta runs on Apple Silicon Macs and on Linux (x64, arm64)." ;;
+  *) fail "unsupported platform $(uname -s) $(uname -m); Cotta runs on Linux (x64, arm64) and Apple Silicon Macs." ;;
+esac
+
+if command -v curl >/dev/null 2>&1; then
+  fetch() { curl -fsSL --retry 3 -o "$2" "$1"; }
+  fetch_stdout() { curl -fsSL --retry 3 "$1"; }
+elif command -v wget >/dev/null 2>&1; then
+  fetch() { wget -q -O "$2" "$1"; }
+  fetch_stdout() { wget -q -O - "$1"; }
+else
+  fail "curl or wget is required"
+fi
+command -v tar >/dev/null 2>&1 || fail "tar is required"
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
+  else fail "sha256sum or shasum is required to verify the download"
+  fi
+}
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/cotta-install.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT INT TERM
+
+if [ -n "$archive" ]; then
+  [ -f "$archive" ] || fail "no such archive: $archive"
+  name=$(basename "$archive" .tar.gz)
+  version="${name#cotta-}"
+  version="${version%-"$platform"}"
+  [ "$name" = "cotta-${version}-${platform}" ] || fail "$archive is not a $platform build (expected cotta-<version>-${platform}.tar.gz)"
+  cp "$archive" "$tmp/$name.tar.gz"
+  if [ -f "$archive.sha256" ]; then cp "$archive.sha256" "$tmp/$name.tar.gz.sha256"; fi
+else
+  if [ -z "$version" ]; then
+    # The newest release, prereleases included (Cotta has no stable release yet).
+    version=$(fetch_stdout "https://api.github.com/repos/${REPO}/releases?per_page=1" | sed -n 's/.*"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p' | head -n 1)
+    [ -n "$version" ] || fail "could not find the latest release; pass --version"
+  fi
+  name="cotta-${version}-${platform}"
+  base="https://github.com/${REPO}/releases/download/v${version}"
+  say "Downloading ${name}…"
+  fetch "${base}/${name}.tar.gz" "$tmp/$name.tar.gz" || fail "download failed: ${base}/${name}.tar.gz"
+  fetch "${base}/${name}.tar.gz.sha256" "$tmp/$name.tar.gz.sha256" || fail "checksum download failed"
+fi
+
+if [ -f "$tmp/$name.tar.gz.sha256" ]; then
+  expected=$(cut -d' ' -f1 "$tmp/$name.tar.gz.sha256")
+  actual=$(sha256_of "$tmp/$name.tar.gz")
+  [ "$expected" = "$actual" ] || fail "checksum mismatch for $name.tar.gz"
+elif [ -z "$archive" ]; then
+  fail "no checksum for $name.tar.gz"
+else
+  say "No $archive.sha256 beside the archive; installing it unverified."
+fi
+
+mkdir -p "$COTTA_HOME/versions" "$BIN_DIR"
+chmod 700 "$COTTA_HOME"
+tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
+[ -x "$tmp/$name/bin/cotta" ] || fail "$name.tar.gz has no bin/cotta"
+rm -rf "$COTTA_HOME/versions/$version"
+mv "$tmp/$name" "$COTTA_HOME/versions/$version"
+# Switch versions with one rename, so `current` always points at a complete install.
+ln -s "versions/$version" "$COTTA_HOME/current.new"
+mv -f "$COTTA_HOME/current.new" "$COTTA_HOME/current" 2>/dev/null || { rm -f "$COTTA_HOME/current"; mv "$COTTA_HOME/current.new" "$COTTA_HOME/current"; }
+ln -sf "$COTTA_HOME/current/bin/cotta" "$BIN_DIR/cotta"
+cotta="$COTTA_HOME/current/bin/cotta"
+say "Installed Cotta $("$cotta" --version) to $COTTA_HOME/versions/$version"
+
+case ":${PATH}:" in
+  *":$BIN_DIR:"*) ;;
+  *) say "Add $BIN_DIR to your PATH to run \`cotta\` directly (or run $cotta)." ;;
+esac
+
+"$cotta" env detect || say "Continuing with this shell's PATH; run \`cotta env detect\` later."
+
+if [ "$service" -eq 1 ]; then
+  "$cotta" service install
+else
+  say "Skipped the service. Start the server with \`cotta service install\` or \`cotta start\`."
+fi
+
+say "Next: \`cotta register\` links this machine to your Cotta account."

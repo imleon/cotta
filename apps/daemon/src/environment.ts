@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
@@ -6,17 +7,73 @@ import { z } from 'zod'
 import { databasePath } from './cotta-home.js'
 
 /**
- * The user's own command environment, detected once and kept in `environment.json` beside the database (`~/.cotta/`). A daemon run by launchd
- * or systemd gets only a minimal PATH (`/usr/bin:/bin:…`), so `claude`, `node` and the tools Claude Code runs (git,
- * package managers) would not be found. Detection runs the user's login + interactive shell — the only mode that
- * reads both profile and rc files, where installers add `~/.local/bin` and friends — at install time or when the
- * user asks to recheck; the daemon never guesses at runtime.
+ * The user's own command environment, read from their login + interactive shell — the only mode that reads both
+ * profile and rc files — and applied to the daemon. A daemon run by launchd or systemd starts with an almost empty
+ * environment: a minimal PATH (`/usr/bin:/bin:…`) and none of what the user set up for Claude Code in their shell
+ * (proxies, ANTHROPIC_BASE_URL and keys, nvm or conda). It is read on every start, so a change to the rc files takes
+ * effect on the next start, and kept in `environment.json` beside the database (`~/.cotta/`, 0600) as the fallback
+ * when the shell cannot be read; Recheck in Settings reads it again.
  */
-const environmentFileSchema = z.object({ version: z.literal(1), shell: z.string(), path: z.string(), detectedAt: z.string() })
+const environmentFileSchema = z.object({
+  version: z.union([z.literal(1), z.literal(2)]),
+  shell: z.string(),
+  path: z.string(),
+  /** Version 2: every variable worth carrying over (see `carriedVariables`). Version 1 kept PATH only. */
+  env: z.record(z.string(), z.string()).optional(),
+  detectedAt: z.string(),
+})
 export type DetectedEnvironment = z.infer<typeof environmentFileSchema>
 
-const MARKER = '__COTTA_PATH__'
 const DETECT_TIMEOUT_MS = 15_000
+/** On start a slow shell must not hold the daemon up for long; the saved environment covers it. */
+export const START_DETECT_TIMEOUT_MS = 10_000
+
+/** Variables of the shell's session or terminal, not of the user's setup: never carried over. */
+const SESSION_VARIABLES = new Set([
+  'PWD',
+  'OLDPWD',
+  'SHLVL',
+  '_',
+  'TERM',
+  'COLORTERM',
+  'COLUMNS',
+  'LINES',
+  'DISPLAY',
+  'WAYLAND_DISPLAY',
+  'DBUS_SESSION_BUS_ADDRESS',
+  'XDG_RUNTIME_DIR',
+  'TMPDIR',
+  'TMUX',
+  'TMUX_PANE',
+  'STY',
+  'WINDOWID',
+  'PS1',
+  'PS2',
+  'PS3',
+  'PS4',
+  'PROMPT',
+  'RPROMPT',
+  'HISTFILE',
+  'MAIL',
+  'SECURITYSESSIONID',
+  'LaunchInstanceID',
+  'INVOCATION_ID',
+  'JOURNAL_STREAM',
+  'MANAGERPID',
+  'NOTIFY_SOCKET',
+])
+const SESSION_PREFIXES = ['SSH_', 'XDG_SESSION_', 'TERM_', 'ITERM_', 'VSCODE_', 'KITTY_', 'WEZTERM_', 'GHOSTTY_', 'ALACRITTY_', '__CF', 'Apple_', 'COTTA_', 'npm_']
+/** Set by the service for the daemon itself (address, data): the shell never overrides them. */
+const DAEMON_VARIABLES = new Set(['PORT', 'HOST', 'NODE_ENV'])
+
+/** Whether a variable from the user's shell is part of their setup, to carry into the daemon. */
+export function carriedVariable(name: string): boolean {
+  return !SESSION_VARIABLES.has(name) && !DAEMON_VARIABLES.has(name) && !SESSION_PREFIXES.some((prefix) => name.startsWith(prefix))
+}
+
+function carriedVariables(env: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => name !== 'PATH' && carriedVariable(name)))
+}
 
 /** Beside the database, like the lock and log, so a dev server on its own COTTA_DB_PATH keeps its own. */
 export function environmentFilePath(): string {
@@ -33,17 +90,24 @@ export function userShell(env: NodeJS.ProcessEnv = process.env): string {
   return process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh'
 }
 
-/** Runs `shell` as a login + interactive shell and reads its PATH; null when it fails or prints none. */
-export function probeShellPath(shell: string, timeoutMs = DETECT_TIMEOUT_MS): Promise<string | null> {
+/**
+ * Runs `shell` as a login + interactive shell and reads its whole environment, printed as JSON by this process's own
+ * Node (exact for any value, multi-line included); null when it fails or prints none.
+ */
+export function probeShellEnvironment(shell: string, timeoutMs = DETECT_TIMEOUT_MS): Promise<Record<string, string> | null> {
   return new Promise((resolve) => {
+    // A fresh marker each time, so no value (or rc output) can contain it.
+    const marker = `__COTTA_ENV_${randomBytes(9).toString('hex')}__`
+    const node = `'${process.execPath.replaceAll("'", `'\\''`)}'`
     // Markers isolate the value from whatever the rc files print (banners, prompts, warnings).
-    const child = spawn(shell, ['-l', '-i', '-c', `printf '\\n${MARKER}%s${MARKER}\\n' "$PATH"`], { stdio: ['ignore', 'pipe', 'ignore'], detached: false })
+    const script = `printf '\\n${marker}'; ${node} -e 'process.stdout.write(JSON.stringify(process.env))'; printf '${marker}\\n'`
+    const child = spawn(shell, ['-l', '-i', '-c', script], { stdio: ['ignore', 'pipe', 'ignore'], detached: false })
     let output = ''
     const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs)
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => {
       output += chunk
-      if (output.length > 1_000_000) child.kill('SIGKILL')
+      if (output.length > 4_000_000) child.kill('SIGKILL')
     })
     child.on('error', () => {
       clearTimeout(timer)
@@ -51,10 +115,21 @@ export function probeShellPath(shell: string, timeoutMs = DETECT_TIMEOUT_MS): Pr
     })
     child.on('close', () => {
       clearTimeout(timer)
-      const match = output.match(new RegExp(`${MARKER}(.*?)${MARKER}`))
-      resolve(match?.[1]?.trim() || null)
+      const match = output.match(new RegExp(`${marker}([\\s\\S]*?)${marker}`))
+      try {
+        const parsed = match?.[1] ? (JSON.parse(match[1]) as Record<string, unknown>) : null
+        const env = parsed ? Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === 'string')) : null
+        resolve(env?.PATH ? env : null)
+      } catch {
+        resolve(null)
+      }
     })
   })
+}
+
+/** The PATH of the user's login + interactive shell; null when it cannot be read. */
+export async function probeShellPath(shell: string, timeoutMs = DETECT_TIMEOUT_MS): Promise<string | null> {
+  return (await probeShellEnvironment(shell, timeoutMs))?.PATH?.trim() || null
 }
 
 /** The detected PATH first, then any entries of the current PATH it lacks; empty and duplicate entries dropped. */
@@ -85,19 +160,27 @@ function writeDetectedEnvironment(environment: DetectedEnvironment, file: string
   renameSync(temporary, file)
 }
 
-/** Detects the user's PATH and saves it; null (and nothing saved) when the shell could not be read. */
-export async function detectEnvironment(options: { shell?: string; file?: string; probe?: typeof probeShellPath; now?: () => Date } = {}): Promise<DetectedEnvironment | null> {
+/** Detects the user's environment and saves it; null (and nothing saved) when the shell could not be read. */
+export async function detectEnvironment(
+  options: { shell?: string; file?: string; probe?: typeof probeShellEnvironment; now?: () => Date; timeoutMs?: number } = {},
+): Promise<DetectedEnvironment | null> {
   const shell = options.shell ?? userShell()
-  const path = await (options.probe ?? probeShellPath)(shell)
-  if (!path) return null
-  const environment: DetectedEnvironment = { version: 1, shell, path, detectedAt: (options.now?.() ?? new Date()).toISOString() }
+  const env = await (options.probe ?? probeShellEnvironment)(shell, options.timeoutMs ?? DETECT_TIMEOUT_MS)
+  const path = env?.PATH?.trim()
+  if (!env || !path) return null
+  const environment: DetectedEnvironment = { version: 2, shell, path, env: carriedVariables(env), detectedAt: (options.now?.() ?? new Date()).toISOString() }
   writeDetectedEnvironment(environment, options.file ?? environmentFilePath())
   return environment
 }
 
-/** Puts a detected PATH in front of this process's PATH, so the CLI and everything it spawns see the user's tools. */
+/**
+ * Applies a detected environment to this process, so the CLI and everything it spawns see the user's setup: the
+ * user's variables (their values win over the service's, except the daemon's own), and their PATH in front.
+ */
 export function applyDetectedEnvironment(environment: DetectedEnvironment | null, env: NodeJS.ProcessEnv = process.env): void {
-  if (environment) env.PATH = mergePath(environment.path, env.PATH)
+  if (!environment) return
+  for (const [name, value] of Object.entries(environment.env ?? {})) if (carriedVariable(name)) env[name] = value
+  env.PATH = mergePath(environment.path, env.PATH)
 }
 
 /** Detects again and applies it to this process; keeps the current environment when detection fails. */
@@ -105,4 +188,15 @@ export async function redetectEnvironment(): Promise<DetectedEnvironment | null>
   const environment = await detectEnvironment().catch(() => null)
   applyDetectedEnvironment(environment)
   return environment
+}
+
+/**
+ * On start: reads the user's shell environment afresh (within `START_DETECT_TIMEOUT_MS`), or falls back to the one
+ * saved last time, and applies it. Returns what was applied and where it came from.
+ */
+export async function loadEnvironmentAtStart(options: { detect?: typeof detectEnvironment; file?: string } = {}): Promise<{ environment: DetectedEnvironment | null; fresh: boolean }> {
+  const fresh = await (options.detect ?? detectEnvironment)({ timeoutMs: START_DETECT_TIMEOUT_MS, ...(options.file ? { file: options.file } : {}) }).catch(() => null)
+  const environment = fresh ?? readDetectedEnvironment(options.file)
+  applyDetectedEnvironment(environment)
+  return { environment, fresh: Boolean(fresh) }
 }

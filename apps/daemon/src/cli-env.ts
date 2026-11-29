@@ -20,16 +20,19 @@ function report(environment: DetectedEnvironment, io: Io): void {
   io.log(`PATH:   ${environment.path}`)
   io.log(`claude: ${findOnPath('claude', environment.path) ?? 'not found'}`)
   io.log(`node:   ${findOnPath('node', environment.path) ?? 'not found'}`)
+  // Names only: values may be keys or tokens.
+  const names = Object.keys(environment.env ?? {}).sort()
+  io.log(`Variables: ${names.length ? `${names.length} carried over (${names.join(', ')})` : 'PATH only'}`)
   io.log(`Saved:  ${environmentFilePath()} (${environment.detectedAt})`)
 }
 
-/** `cotta env detect` saves the PATH from the user's login shell; `cotta env show` prints what is saved. */
+/** `cotta env detect` saves the environment of the user's login shell; `cotta env show` prints what is saved. */
 export async function envCommand(args: string[], io: Io, detect: typeof detectEnvironment = detectEnvironment): Promise<number> {
   const [subcommand = 'show'] = args
   if (subcommand === 'detect') {
     const environment = await detect()
     if (!environment) {
-      io.error(`Could not read PATH from ${userShell()} (login + interactive). Check that it starts without waiting for input.`)
+      io.error(`Could not read the environment of ${userShell()} (login + interactive). Check that it starts without waiting for input.`)
       return 1
     }
     report(environment, io)

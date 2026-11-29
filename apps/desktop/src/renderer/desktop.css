@@ -1,0 +1,62 @@
+/* Desktop-only chrome around the shared UI. */
+.desktop-setup {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  padding: 24px;
+  background: var(--surface-base, #faf7f4);
+  color: var(--text-primary, #1f1b16);
+  font:
+    14px / 1.5 -apple-system,
+    BlinkMacSystemFont,
+    sans-serif;
+  -webkit-app-region: drag;
+}
+
+.desktop-setup-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  width: min(440px, 100%);
+  -webkit-app-region: no-drag;
+}
+
+.desktop-setup-card h1 {
+  margin: 0 0 4px;
+  font-size: 20px;
+}
+
+.desktop-setup-card p {
+  margin: 0;
+}
+
+.desktop-setup-card .muted {
+  color: var(--text-tertiary, #7a7168);
+}
+
+.desktop-setup-card .mono {
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.desktop-setup-card .error {
+  color: var(--danger-default, #b94736);
+}
+
+.desktop-setup-card button {
+  padding: 6px 14px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--text-primary, #1f1b16);
+  color: var(--surface-base, #faf7f4);
+  font: inherit;
+  cursor: pointer;
+}
+
+.desktop-setup-card button.secondary {
+  border-color: var(--border-default, #ddd5cc);
+  background: transparent;
+  color: inherit;
+}

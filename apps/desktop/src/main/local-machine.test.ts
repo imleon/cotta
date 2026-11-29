@@ -1,0 +1,235 @@
+import { generateKeyPairSync, verify } from 'node:crypto'
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { clientAuthMessageText } from '@cotta/shared'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { clientIdForKey, developmentSecretBox, loadOrCreateClientIdentity, type SecretBox } from './client-identity.js'
+import { type CliResult, type DaemonCli, LocalMachine } from './local-machine.js'
+import { createMachineProxy } from './machine-proxy.js'
+
+const roots: string[] = []
+afterEach(async () => {
+  await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
+})
+
+async function tempDir(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'cotta-desktop-'))
+  roots.push(root)
+  return root
+}
+
+const machineKey = { publicKey: 'machine-public-key', fingerprint: 'SHA256:machine' }
+
+/** A daemon with its CLI: status, pairing approved by `clients approve`, and challenge/session checked with the client key. */
+function fakeDaemon(options: { machineId?: string | null; running?: boolean; publicKey?: string; listensAfterPolls?: number } = {}) {
+  const daemon = {
+    running: options.running ?? true,
+    startingPolls: -1,
+    machineId: options.machineId === undefined ? 'm_1' : options.machineId,
+    trusted: new Set<string>(),
+    pending: new Map<string, string>(),
+    nonces: new Set<string>(),
+    tokens: new Set<string>(),
+    publicKey: options.publicKey ?? machineKey.publicKey,
+  }
+  const calls: string[][] = []
+  const ok = (stdout = ''): CliResult => ({ code: 0, stdout, stderr: '' })
+  const cli: DaemonCli = {
+    available: () => true,
+    run: async (args) => {
+      calls.push(args)
+      if (args[0] === 'status') {
+        if (daemon.startingPolls >= 0 && daemon.startingPolls-- === 0) daemon.running = true
+        return ok(
+          JSON.stringify({
+            version: '1',
+            running: daemon.running,
+            url: daemon.running ? 'http://127.0.0.1:3000' : null,
+            machine: { publicKey: daemon.publicKey, fingerprint: machineKey.fingerprint, machineId: daemon.machineId, cloudUrl: null },
+          }),
+        )
+      }
+      if (args[0] === 'clients' && args[1] === 'approve') {
+        const clientKey = daemon.pending.get(args[2] ?? '')
+        if (!clientKey) return { code: 1, stdout: '', stderr: 'No pairing request' }
+        daemon.trusted.add(clientKey)
+        return ok('Approved')
+      }
+      if (args[0] === 'start' || args[0] === 'service') {
+        if (options.listensAfterPolls) daemon.startingPolls = options.listensAfterPolls
+        else daemon.running = true
+        return ok()
+      }
+      return { code: 1, stdout: '', stderr: `unexpected ${args.join(' ')}` }
+    },
+    spawn: (args, onLine) => {
+      calls.push(args)
+      onLine('To register this machine, open:')
+      onLine('  https://cloud.test/activate?code=ABCD-EFGH')
+      return {
+        done: Promise.resolve().then(() => {
+          daemon.machineId = 'm_1'
+          return 0
+        }),
+        cancel: () => {},
+      }
+    },
+  }
+  const keys = new Map<string, string>()
+  const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input))
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+    const json = (value: unknown, status = 200) => Response.json(value, { status })
+    if (url.pathname === '/api/clients/pairings') {
+      const clientId = clientIdForKey(body.publicKey)
+      keys.set(clientId, body.publicKey)
+      daemon.pending.set('PAIR-CODE', clientId)
+      return json({ code: 'PAIR-CODE', clientId, machine: { publicKey: daemon.publicKey, fingerprint: machineKey.fingerprint } }, 201)
+    }
+    if (url.pathname === '/api/clients/challenge') {
+      if (!daemon.trusted.has(body.clientId)) return json({ error: 'client_not_trusted' }, 403)
+      daemon.nonces.add('nonce-1')
+      return json({ nonce: 'nonce-1', machine: { publicKey: daemon.publicKey, fingerprint: machineKey.fingerprint } })
+    }
+    if (url.pathname === '/api/clients/session') {
+      const publicKey = keys.get(body.clientId)
+      const message = Buffer.from(clientAuthMessageText(machineKey.fingerprint, body.clientId, body.nonce))
+      const key = publicKey ? { key: { kty: 'OKP', crv: 'Ed25519', x: publicKey }, format: 'jwk' as const } : null
+      if (!key || !daemon.nonces.delete(body.nonce) || !verify(null, message, key, Buffer.from(body.signature, 'base64url'))) return json({ error: 'client_authentication_failed' }, 401)
+      const token = `token-${daemon.tokens.size + 1}`
+      daemon.tokens.add(token)
+      return json({ token, expiresAtMs: Date.now() + 12 * 60 * 60 * 1000 })
+    }
+    const authorization = new Headers(init?.headers).get('Authorization')?.replace('Bearer ', '')
+    if (!authorization || !daemon.tokens.has(authorization)) return json({ error: 'unauthorized' }, 401)
+    return json({ path: url.pathname, search: url.search, method: init?.method, cookie: new Headers(init?.headers).get('cookie') })
+  })
+  return { daemon, cli, calls, fetch: fetchImpl as unknown as typeof fetch }
+}
+
+async function machineFor(fake: ReturnType<typeof fakeDaemon>, dir?: string) {
+  const root = dir ?? (await tempDir())
+  const identity = loadOrCreateClientIdentity(join(root, 'client-key.pem'), developmentSecretBox)
+  const opened: string[] = []
+  const machine = new LocalMachine({
+    cli: fake.cli,
+    identity: () => identity,
+    knownMachineFile: join(root, 'machines', 'local.json'),
+    startArgs: ['service', 'install'],
+    openExternal: (url) => opened.push(url),
+    fetch: fake.fetch,
+    clientName: 'test-mac',
+    pollIntervalMs: 1,
+  })
+  return { machine, opened, root }
+}
+
+describe('local machine', () => {
+  it('pairs on first connect by approving locally, then signs in', async () => {
+    const fake = fakeDaemon()
+    const { machine, root } = await machineFor(fake)
+    const phases: string[] = []
+    machine.subscribe((state) => phases.push(state.phase))
+    await machine.refresh()
+    expect(phases).toEqual(['pairing', 'ready'])
+    expect(machine.current()).toEqual({ phase: 'ready', machine: { fingerprint: machineKey.fingerprint, machineId: 'm_1', daemonUrl: 'http://127.0.0.1:3000' } })
+    expect(fake.calls).toContainEqual(['clients', 'approve', 'PAIR-CODE', '--yes'])
+    expect(JSON.parse(await readFile(join(root, 'machines', 'local.json'), 'utf8'))).toEqual(machineKey)
+
+    // Reconnecting (a new app session) signs in without pairing again.
+    const again = await machineFor(fake, root)
+    await again.machine.refresh()
+    expect(again.machine.current().phase).toBe('ready')
+    expect(fake.calls.filter((args) => args[1] === 'approve')).toHaveLength(1)
+  })
+
+  it('walks a stopped and unregistered daemon through start and registration', async () => {
+    const fake = fakeDaemon({ running: false, machineId: null })
+    const { machine, opened } = await machineFor(fake)
+    await machine.refresh()
+    expect(machine.current()).toEqual({ phase: 'not_running' })
+    await machine.act('start')
+    expect(fake.calls).toContainEqual(['service', 'install'])
+    expect(machine.current()).toEqual({ phase: 'unregistered', fingerprint: machineKey.fingerprint })
+    await machine.act('register')
+    expect(fake.calls).toContainEqual(['register', '--name', 'test-mac'])
+    expect(opened).toEqual(['https://cloud.test/activate?code=ABCD-EFGH'])
+    expect(machine.current().phase).toBe('ready')
+  })
+
+  it('waits for a started daemon to listen before moving on', async () => {
+    const fake = fakeDaemon({ running: false, listensAfterPolls: 3 })
+    const { machine } = await machineFor(fake)
+    await machine.refresh()
+    await machine.act('start')
+    expect(machine.current().phase).toBe('ready')
+    expect(fake.calls.filter((args) => args[0] === 'service')).toHaveLength(1)
+  })
+
+  it('refuses a daemon whose key differs from the one first seen locally', async () => {
+    const fake = fakeDaemon()
+    const { machine, root } = await machineFor(fake)
+    await machine.refresh()
+    fake.daemon.publicKey = 'another-key'
+    const other = await machineFor(fake, root)
+    await other.machine.refresh()
+    expect(other.machine.current()).toMatchObject({ phase: 'error', message: expect.stringContaining('identity changed') })
+  })
+
+  it('reports a missing daemon, installable when one is bundled', async () => {
+    const fake = fakeDaemon()
+    fake.cli.available = () => false
+    const { machine } = await machineFor(fake)
+    await machine.refresh()
+    expect(machine.current()).toEqual({ phase: 'not_installed', canInstall: false })
+  })
+})
+
+describe('machine proxy', () => {
+  it('forwards with the session, drops page credentials, and signs in again when the daemon restarted', async () => {
+    const fake = fakeDaemon()
+    const { machine } = await machineFor(fake)
+    await machine.refresh()
+    const forward = createMachineProxy({ local: machine }, fake.fetch)
+
+    const first = await forward(new Request('cotta://app/machines/local/api/projects?limit=2', { headers: { Cookie: 'cotta_session=x' } }))
+    expect(await first?.json()).toEqual({ path: '/api/projects', search: '?limit=2', method: 'GET', cookie: null })
+
+    fake.daemon.tokens.clear() // restart: every token is gone
+    const after = await forward(new Request('cotta://app/machines/local/api/sessions/s/turns', { method: 'POST', body: '{"text":"hi"}', headers: { 'Content-Type': 'application/json' } }))
+    expect(after?.status).toBe(200)
+    expect(await after?.json()).toMatchObject({ path: '/api/sessions/s/turns', method: 'POST' })
+
+    expect(await forward(new Request('cotta://app/index.html'))).toBeNull()
+    expect((await forward(new Request('cotta://app/machines/other/api/projects')))?.status).toBe(404)
+  })
+})
+
+describe('client identity', () => {
+  it('keeps the key sealed at rest and reloads the same identity', async () => {
+    const root = await tempDir()
+    const sealed: SecretBox = {
+      isAvailable: async () => true,
+      encrypt: async (plain) => Buffer.from(Buffer.from(plain).toString('base64')),
+      decrypt: async (data) => Buffer.from(data.toString(), 'base64').toString(),
+    }
+    const file = join(root, 'client-key.bin')
+    const first = await loadOrCreateClientIdentity(file, sealed)
+    expect((await readFile(file, 'utf8')).includes('PRIVATE KEY')).toBe(false)
+    expect((await stat(file)).mode & 0o777).toBe(0o600)
+    const again = await loadOrCreateClientIdentity(file, sealed)
+    expect(again.publicKey).toBe(first.publicKey)
+    expect(first.clientId).toMatch(/^[A-Za-z0-9_-]{43}$/)
+    const { publicKey } = generateKeyPairSync('ed25519')
+    expect(first.publicKey).not.toBe((publicKey.export({ format: 'jwk' }) as { x: string }).x)
+  })
+
+  it('refuses to create a key it cannot protect', async () => {
+    const root = await tempDir()
+    const unavailable: SecretBox = { isAvailable: async () => false, encrypt: async () => Buffer.alloc(0), decrypt: async () => '' }
+    await expect(loadOrCreateClientIdentity(join(root, 'k'), unavailable)).rejects.toThrow('Secure storage is unavailable')
+    const refusing: SecretBox = { ...developmentSecretBox, encrypt: async () => Promise.reject(new Error('keychain')) }
+    await expect(loadOrCreateClientIdentity(join(root, 'k'), refusing)).rejects.toThrow('Keychain')
+  })
+})

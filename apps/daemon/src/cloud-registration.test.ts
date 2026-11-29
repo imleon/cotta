@@ -98,15 +98,19 @@ describe('cloud heartbeat', () => {
     expect(await sendHeartbeat({ identity, record, version: '0.2.0', fetch: (async () => Promise.reject(new Error('offline'))) as typeof fetch })).toBe(0)
   })
 
-  it('logs only transitions between reachable and unreachable', async () => {
+  it('starts once registered and logs only transitions between reachable and unreachable', async () => {
     const { identity } = await identityFixture()
-    const record = { machineId: 'm_1', cloudUrl: 'http://cloud.test', registeredAtMs: 0 }
+    let record: { machineId: string; cloudUrl: string; registeredAtMs: number } | null = null
     let online = false
     const cloud = fakeCloud(identity, [])
     const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => (online ? cloud.fetchImpl(url, init) : Promise.reject(new Error('offline')))) as typeof fetch
     const log = vi.fn()
 
-    const stop = startCloudHeartbeat({ identity, record, version: '0.2.0', fetch: fetchImpl, intervalMs: 5, log })
+    const stop = startCloudHeartbeat({ identity, record: () => record, version: '0.2.0', fetch: fetchImpl, intervalMs: 5, log })
+    // Not registered yet: nothing is sent. Registering while running starts the heartbeat.
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(log).not.toHaveBeenCalled()
+    record = { machineId: 'm_1', cloudUrl: 'http://cloud.test', registeredAtMs: 0 }
     await vi.waitFor(() => expect(log).toHaveBeenCalledTimes(1))
     await new Promise((resolve) => setTimeout(resolve, 30))
     online = true

@@ -117,12 +117,14 @@ export async function sendHeartbeat(input: { identity: MachineIdentity; record: 
 }
 
 /**
- * Sends a heartbeat now and then every minute while the daemon runs. Failures never affect local operation; only a
- * change between reachable and unreachable is logged, so an offline cloud does not flood the log.
+ * Sends a heartbeat now and then every minute while the daemon runs. The machine record is read on every beat, so a
+ * machine registered while the daemon runs (from Desktop, or `cotta register` in a terminal) shows online without a
+ * restart, and an unregistered one sends nothing. Failures never affect local operation; only a change between
+ * reachable and unreachable is logged, so an offline cloud does not flood the log.
  */
 export function startCloudHeartbeat(input: {
   identity: MachineIdentity
-  record: MachineRecord
+  record: () => MachineRecord | null
   version: string
   fetch?: typeof fetch
   intervalMs?: number
@@ -132,9 +134,11 @@ export function startCloudHeartbeat(input: {
   let lastStatus: number | null = null
   let stopped = false
   const beat = async () => {
-    const status = await sendHeartbeat(input)
+    const record = input.record()
+    if (!record) return
+    const status = await sendHeartbeat({ ...input, record })
     if (stopped || status === lastStatus) return
-    if (status === 200) log(`Cloud heartbeat ok (${input.record.machineId})`)
+    if (status === 200) log(`Cloud heartbeat ok (${record.machineId})`)
     else if (status === 404) log('Cloud no longer knows this machine; run cotta register again after resetting its identity.')
     else log(`Cloud heartbeat failed (${status === 0 ? 'unreachable' : status}); local operation continues.`)
     lastStatus = status

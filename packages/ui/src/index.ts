@@ -3,6 +3,7 @@
 export { AccessRequired } from './app/access-required'
 export { AnonTurnDetail } from './app/anon-turn-detail'
 export { AnonTurnShare } from './app/anon-turn-share'
-export { useMachineApi } from './client/machine-scope'
+export { createMachineScope, MachineScopeProvider, useMachineApi } from './client/machine-scope'
+export { createPrefixedTransport, type CottaTransport } from './client/transport'
 export { browserHost, browserNavigation, type HostLocation, type HostNavigation, memoryNavigation, useWorkbenchHost, type WorkbenchHost, WorkbenchHostProvider } from './host/workbench-host'
 export { WorkspaceShell } from './workbench'

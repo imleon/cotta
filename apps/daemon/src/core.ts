@@ -212,10 +212,10 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
   const machineIdentity = loadOrCreateMachineIdentity()
   const clientAuthenticator = new ClientAuthenticator(new TrustedClientStore(cottaDb), machineIdentity)
   console.log(`Machine identity ${machineIdentity.fingerprint}`)
-  // Unregistered machines still run locally; registering (`cotta register`) turns on cloud presence at the next start.
-  const machineRecord = readMachineRecord()
-  const stopCloudHeartbeat = machineRecord ? startCloudHeartbeat({ identity: machineIdentity, record: machineRecord, version: cottaVersion() }) : null
-  if (!machineRecord) console.log('Machine is not registered with the cloud yet; run cotta register.')
+  // Unregistered machines still run locally; registering (`cotta register`, or from Desktop) turns on cloud presence
+  // at the next heartbeat, without a restart.
+  if (!readMachineRecord()) console.log('Machine is not registered with the cloud yet; run cotta register.')
+  const stopCloudHeartbeat = startCloudHeartbeat({ identity: machineIdentity, record: () => readMachineRecord(), version: cottaVersion() })
   const sessionContextUsageStore = new SessionContextUsageStore(cottaDb)
   const sessionPinStore = new SessionPinStore(cottaDb)
   const turnMetaStore = new TurnMetaTranscriptStore(cottaDb, { settingsStore })
@@ -395,7 +395,7 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     },
     /** Releases every owned resource in the established order. Idempotent: later calls share the first close. */
     close(): Promise<void> {
-      stopCloudHeartbeat?.()
+      stopCloudHeartbeat()
       closing ??= closeServerResources(resources)
       return closing
     },

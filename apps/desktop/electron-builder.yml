@@ -1,0 +1,26 @@
+# Cotta for Mac (stage 4, E7): Apple Silicon dmg, signed with the maintainer's self-signed code-signing certificate
+# for self-use (a stable identity keeps the Keychain item usable across rebuilds). Developer ID signing,
+# notarization and auto-update come with distribution to others (stage 8).
+appId: io.github.imleon.cotta.desktop
+productName: Cotta
+directories:
+  output: release
+  buildResources: build
+files:
+  - out/**
+  - package.json
+extraResources:
+  # The daemon build for this Mac and its installer, installed by the app on first run.
+  - from: build/daemon
+    to: daemon
+mac:
+  target:
+    - target: dmg
+      arch: [arm64]
+  category: public.app-category.developer-tools
+  # CSC_NAME selects the identity (default below); notarization needs a Developer ID and is off.
+  identity: Cotta Local Signing
+  hardenedRuntime: false
+  notarize: false
+dmg:
+  sign: false

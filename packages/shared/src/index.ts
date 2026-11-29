@@ -1797,8 +1797,19 @@ export type AuthUser = z.infer<typeof authUserSchema>
 
 export const authSessionResponseSchema = z.object({
   authenticated: z.boolean(),
+  /** The GitHub user of a Web sign-in; null for a trusted client. */
   user: authUserSchema.nullable(),
+  /** The trusted client (Desktop) signed in with its key. */
+  client: z.object({ clientId: z.string(), name: z.string() }).optional(),
 })
+
+/**
+ * What a trusted client signs to prove it holds its key, bound to one machine (its fingerprint) and one nonce, with a
+ * domain prefix so the signature means nothing anywhere else.
+ */
+export function clientAuthMessageText(machineFingerprint: string, clientId: string, nonce: string): string {
+  return `cotta-client-auth:v1\n${machineFingerprint}\n${clientId}\n${nonce}`
+}
 export type AuthSessionResponse = z.infer<typeof authSessionResponseSchema>
 
 /**

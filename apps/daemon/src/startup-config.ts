@@ -50,6 +50,14 @@ export async function ensureGithubConfig(store: SettingsStore, opts: { force?: b
   const validUser = isSingleUser(existing.allowedUsers) ? existing.allowedUsers : null
   if (!opts.force && validUser) return
   const isTTY = opts.isTTY ?? stdin.isTTY
+  // GitHub sign-in serves only the legacy same-origin Web. A server started without a terminal (a service, Desktop's
+  // own install) runs without it; trusted clients sign in with their keys regardless.
+  if (!opts.prompt && !isTTY && !opts.force && !existing.allowedUsers) {
+    console.log(
+      'Web sign-in (GitHub) is not configured, so the browser UI served by this server accepts no logins; trusted clients such as Desktop are unaffected. Run `cotta start` in a terminal to set it up.',
+    )
+    return
+  }
   if (!opts.prompt && !isTTY) {
     console.error(
       opts.force

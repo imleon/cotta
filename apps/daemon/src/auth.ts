@@ -114,7 +114,8 @@ export function createAuth(input: { github?: GitHubAuthConfig; settingsStore?: S
   }
 
   const startupConfig = currentGithubConfig()
-  if (!isSingleUser(startupConfig.allowedUser)) throw new Error('GitHub login requires exactly one allowed user')
+  // No allowed user means Web sign-in is off (every GitHub login is refused below); more than one is a misconfiguration.
+  if (startupConfig.allowedUser !== null && !isSingleUser(startupConfig.allowedUser)) throw new Error('GitHub login requires exactly one allowed user')
   const resolvedSecret = input.github?.sessionSecret ?? (input.settingsStore ? loadSessionSecret(input.settingsStore) : undefined)
   if (!resolvedSecret) throw new Error('session secret unavailable: provide settingsStore or github.sessionSecret')
   const sessionSecret: string = resolvedSecret
@@ -305,6 +306,9 @@ export function createAuth(input: { github?: GitHubAuthConfig; settingsStore?: S
 
   function registerRoutes(app: Hono): void {
     app.get('/api/auth/session', (c) => {
+      const token = bearerToken(c.req.header('Authorization'))
+      const client = token ? input.clientAuthenticator?.authenticate(token) : null
+      if (client) return c.json({ authenticated: true, user: null, client: { clientId: client.clientId, name: client.name } })
       const user = currentUser(c)
       return c.json({
         authenticated: Boolean(user),

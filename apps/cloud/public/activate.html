@@ -45,8 +45,8 @@
 
       <section id="approve" hidden>
         <h2>Register a machine</h2>
-        <p class="muted">Enter the code printed by <code>cotta register</code> on the machine.</p>
-        <div class="row">
+        <p class="muted" id="code-hint">Enter the code printed by <code>cotta register</code> on the machine.</p>
+        <div class="row" id="code-entry">
           <input id="code-input" autocomplete="off" placeholder="XXXX-XXXX" maxlength="9" />
           <button id="lookup" type="button">Continue</button>
         </div>
@@ -111,12 +111,16 @@
         $('confirm-platform').textContent = registration.platform
         $('confirm-fingerprint').textContent = registration.fingerprint
         $('confirm').hidden = registration.status !== 'pending'
+        // Arrived with the code in the link and found it: only the confirmation is left to do.
+        const fromLink = new URLSearchParams(location.search).get('code') === code
+        $('code-entry').hidden = $('code-hint').hidden = fromLink && registration.status === 'pending'
         if (registration.status !== 'pending') $('approve-message').textContent = 'This machine is already registered.'
       }
 
       async function approve() {
         const response = await post('/v1/machines/registrations/approve', { userCode: $('code-input').value.trim() })
         $('confirm').hidden = true
+        $('code-entry').hidden = $('code-hint').hidden = false
         $('approve-message').className = response.ok ? '' : 'error'
         $('approve-message').textContent = response.ok ? 'Registered. The machine finishes setup on its own.' : 'Registration failed. Start again with cotta register.'
         await listMachines()

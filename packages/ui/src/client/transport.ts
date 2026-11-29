@@ -31,3 +31,20 @@ export function createSameOriginTransport(): CottaTransport {
 
 /** The backend that served this page. Immutable: binding to another target means creating another transport. */
 export const sameOriginTransport: CottaTransport = createSameOriginTransport()
+
+/**
+ * A backend reached under a path prefix of this page's own origin, e.g. `cotta://app/machines/<id>` in Desktop, whose
+ * host process forwards those requests to the machine with its credentials. The page never holds them, and every
+ * request stays same-origin. WebSockets need the host's own channel and are not offered here.
+ */
+export function createPrefixedTransport(prefix: string): CottaTransport {
+  const base = prefix.replace(/\/+$/, '')
+  return {
+    fetch: (path, init) => (init === undefined ? fetch(`${base}${path}`) : fetch(`${base}${path}`, init)),
+    eventSource: (path) => new EventSource(`${base}${path}`),
+    webSocket: () => {
+      throw new Error('WebSockets are not available on this transport')
+    },
+    resolveUrl: (path) => `${base}${path}`,
+  }
+}

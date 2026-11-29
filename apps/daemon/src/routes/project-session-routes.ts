@@ -1,3 +1,4 @@
+import { ClaudeCliUnavailableError } from '../claude-cli/readiness.js'
 import { rm } from 'node:fs/promises'
 import {
   askUserQuestionDecisionRequestSchema,
@@ -79,6 +80,7 @@ export function registerProjectSessionRoutes(app: Hono, input: ProjectRoutesInpu
       if (error instanceof SessionTurnInProgressError) return c.json({ error: 'session_turn_in_progress' }, 409)
       if (error instanceof SessionDeletingError) return c.json({ error: 'session_deleting' }, 409)
       if (error instanceof RequestIdConflictError) return c.json({ error: 'request_id_conflict' }, 409)
+      if (error instanceof ClaudeCliUnavailableError) return c.json({ error: error.code, message: error.message }, 503)
       console.error('sessions:create failed', error)
       return c.json({ error: 'session_create_failed' }, 500)
     }
@@ -100,6 +102,7 @@ export function registerProjectSessionRoutes(app: Hono, input: ProjectRoutesInpu
       if (error instanceof SessionTurnInProgressError) return c.json({ error: 'session_turn_in_progress' }, 409)
       if (error instanceof SessionDeletingError) return c.json({ error: 'session_deleting' }, 409)
       if (error instanceof RequestIdConflictError) return c.json({ error: 'request_id_conflict' }, 409)
+      if (error instanceof ClaudeCliUnavailableError) return c.json({ error: error.code, message: error.message }, 503)
       console.error('turns:create failed', error)
       return c.json({ error: 'turn_create_failed' }, 500)
     }

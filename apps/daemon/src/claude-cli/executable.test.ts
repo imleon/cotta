@@ -25,20 +25,15 @@ describe('Claude CLI executable', () => {
     expect(input).toEqual(original)
   })
 
-  it('resolves the installed executable and caches version probes', async () => {
+  it('resolves the first installed executable on PATH', async () => {
     vi.stubEnv('PATH', '/missing:/installed')
     access.mockImplementation((path) => {
       if (path === '/missing/claude') throw Object.assign(new Error('missing'), { code: 'ENOENT' })
     })
     realpath.mockReturnValue('/installed/claude-real')
     stat.mockReturnValue({ isFile: () => true })
-    exec.mockImplementation((_path, _args, _options, callback) => callback(null, '2.1.322 (Claude Code)\n'))
-    const { getClaudeCliRuntimeInfo } = await import('./executable.js')
-    const first = getClaudeCliRuntimeInfo()
-    expect(getClaudeCliRuntimeInfo()).toBe(first)
-    await expect(first).resolves.toEqual({ path: '/installed/claude-real', version: '2.1.322' })
-    expect(exec).toHaveBeenCalledOnce()
-    expect(exec.mock.calls[0]?.[1]).toEqual(['--version'])
+    const { resolveClaudeExecutable } = await import('./executable.js')
+    expect(resolveClaudeExecutable()).toBe('/installed/claude-real')
   })
 
   it('skips a directory named claude on PATH and continues searching', async () => {
@@ -49,24 +44,12 @@ describe('Claude CLI executable', () => {
     expect(resolveClaudeExecutable()).toBe('/installed/claude-real')
   })
 
-  it('caches an explicit missing executable error instead of falling back', async () => {
+  it('reports a missing executable instead of falling back', async () => {
     vi.stubEnv('PATH', '/missing')
     access.mockImplementation(() => {
       throw Object.assign(new Error('missing'), { code: 'ENOENT' })
     })
-    const { getClaudeCliRuntimeInfo } = await import('./executable.js')
-    const first = getClaudeCliRuntimeInfo()
-    await expect(first).rejects.toThrow('not found on the server PATH')
-    expect(getClaudeCliRuntimeInfo()).toBe(first)
-    expect(exec).not.toHaveBeenCalled()
-  })
-
-  it('rejects a different executable that happens to have the same name', async () => {
-    vi.stubEnv('PATH', '/installed')
-    realpath.mockReturnValue('/installed/claude')
-    stat.mockReturnValue({ isFile: () => true })
-    exec.mockImplementation((_path, _args, _options, callback) => callback(null, 'another tool 1.2.3'))
-    const { getClaudeCliRuntimeInfo } = await import('./executable.js')
-    await expect(getClaudeCliRuntimeInfo()).rejects.toThrow('recognized Claude Code version')
+    const { resolveClaudeExecutable } = await import('./executable.js')
+    expect(() => resolveClaudeExecutable()).toThrow('not found on the server PATH')
   })
 })

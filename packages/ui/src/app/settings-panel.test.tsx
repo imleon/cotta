@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { fetchAuthSession } from '../api'
@@ -33,26 +33,44 @@ const baseSettings = {
 }
 
 describe('SettingsPanel', () => {
-  it.each<[string | null, string]>([
-    ['2.1.322', 'Claude Code CLI version 2.1.322'],
-    [null, 'Claude Code CLI unavailable'],
-  ])('shows the detected CLI runtime version %s in build info', async (claudeCodeCliVersion, label) => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn((url: string) =>
-        Promise.resolve(
-          new Response(JSON.stringify(url === '/api/build-info' ? { version: '0.1.1', commit: null, claudeCodeCliVersion, uptimeSeconds: 60 } : { providers: [], activeId: null }), { status: 200 }),
-        ),
-      ),
-    )
+  function stubBuildInfo(cliStatuses: unknown[]) {
+    const statuses = [...cliStatuses]
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/api/build-info') return Promise.resolve(new Response(JSON.stringify({ version: '0.1.1', commit: null, claudeCodeCliVersion: null, uptimeSeconds: 60 }), { status: 200 }))
+      if (url.startsWith('/api/machine/claude-cli')) return Promise.resolve(new Response(JSON.stringify(statuses.length > 1 ? statuses.shift() : statuses[0]), { status: 200 }))
+      return Promise.resolve(new Response(JSON.stringify({ providers: [], activeId: null }), { status: 200 }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
     render(
       <QueryClientProvider client={new QueryClient()}>
         <SettingsPanel settings={baseSettings} authSession={authedSession} onLogout={vi.fn()} />
       </QueryClientProvider>,
     )
+    return fetchMock
+  }
+
+  it.each<[unknown, string]>([
+    [{ state: 'ready', path: '/bin/claude', version: '2.1.322', minimumVersion: '2.0.0', verified: true }, 'Claude Code CLI version 2.1.322'],
+    [{ state: 'ready', path: '/bin/claude', version: '9.0.0', minimumVersion: '2.0.0', verified: false }, 'Claude Code CLI version 9.0.0 (newer than this Cotta release was tested with)'],
+  ])('shows the machine CLI in build info (%#)', async (status, label) => {
+    stubBuildInfo([status])
     const version = await screen.findByText(label)
     expect(version.closest('footer')?.className).toBe('settings-build-info')
     expect(screen.queryByText(/Claude Agent SDK/)).toBeNull()
+  })
+
+  it('says how to fix a missing or outdated CLI, and rechecks without a restart', async () => {
+    const fetchMock = stubBuildInfo([
+      { state: 'unsupported', path: '/bin/claude', version: '1.0.0', minimumVersion: '2.0.0', installDocsUrl: 'https://docs.example/setup' },
+      { state: 'ready', path: '/bin/claude', version: '2.1.0', minimumVersion: '2.0.0', verified: true },
+    ])
+    const problem = await screen.findByRole('alert')
+    expect(problem.textContent).toContain('older than 2.0.0')
+    expect(screen.getByRole('link', { name: 'Install guide' }).getAttribute('href')).toBe('https://docs.example/setup')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Recheck' }))
+    expect(await screen.findByText('Claude Code CLI version 2.1.0')).toBeTruthy()
+    expect(fetchMock).toHaveBeenCalledWith('/api/machine/claude-cli/recheck', expect.objectContaining({ method: 'POST' }))
   })
 
   it('always shows the model backend dropdown with Claude Code CLI when no providers are advertised', async () => {

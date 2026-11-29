@@ -5,10 +5,10 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildInfoResponseSchema, healthResponseSchema } from '@cotta/shared'
+import { buildInfoResponseSchema, claudeCliStatusSchema, healthResponseSchema } from '@cotta/shared'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAuth, saveGithubConfig } from './auth.js'
-import { getClaudeCliRuntimeInfo } from './claude-cli/executable.js'
+import { ClaudeCliReadiness } from './claude-cli/readiness.js'
 import { forceCloseOwnedClaudeProcesses } from './claude-cli/query.js'
 import { type ClaudeSessionRegistryChange, type CliSessionMetadata, createClaudeSessionRegistry } from './claude-session-registry.js'
 import { createCottaDatabase } from './database.js'
@@ -16,10 +16,6 @@ import { closeServerResources, createApp, shutdownServer, subscribeCliSessionOwn
 import { SqliteSettingsStore } from './settings-store.js'
 import type { TranscriptIndexStore } from './transcript-index-store.js'
 import { TurnOptionsStore } from './turn-options-store.js'
-
-vi.mock('./claude-cli/executable.js', () => ({
-  getClaudeCliRuntimeInfo: vi.fn().mockResolvedValue({ path: '/usr/local/bin/claude', version: '2.1.322' }),
-}))
 
 vi.mock('./claude-cli/query.js', () => ({ forceCloseOwnedClaudeProcesses: vi.fn() }))
 
@@ -497,7 +493,8 @@ describe('server routes', () => {
   })
 
   it('serves build info including the system Claude Code CLI version', async () => {
-    const response = await createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing' }).request('/api/build-info')
+    const claudeCli = new ClaudeCliReadiness(async () => ({ path: '/usr/local/bin/claude', output: '2.1.322 (Claude Code)' }))
+    const response = await createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing', claudeCli }).request('/api/build-info')
     expect(response.status).toBe(200)
     const payload = await response.json()
     const info = buildInfoResponseSchema.parse(payload)
@@ -507,11 +504,20 @@ describe('server routes', () => {
   })
 
   it('reports an unavailable CLI without inventing a runtime version', async () => {
-    vi.mocked(getClaudeCliRuntimeInfo).mockRejectedValueOnce(new Error('Claude Code CLI not found on PATH'))
-    const response = await createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing' }).request('/api/build-info')
+    const claudeCli = new ClaudeCliReadiness(async () => null)
+    const response = await createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing', claudeCli }).request('/api/build-info')
     expect(response.status).toBe(200)
     const info = buildInfoResponseSchema.parse(await response.json())
     expect(info.claudeCodeCliVersion).toBeNull()
+  })
+
+  it('reports the machine CLI and rechecks it on request', async () => {
+    const probe = vi.fn<() => Promise<{ path: string; output: string } | null>>().mockResolvedValue(null)
+    const app = createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing', claudeCli: new ClaudeCliReadiness(probe) })
+    expect(claudeCliStatusSchema.parse(await (await app.request('/api/machine/claude-cli')).json()).state).toBe('not_found')
+    probe.mockResolvedValue({ path: '/bin/claude', output: '2.1.0 (Claude Code)' })
+    const rechecked = await app.request('/api/machine/claude-cli/recheck', { method: 'POST' })
+    expect(claudeCliStatusSchema.parse(await rechecked.json())).toMatchObject({ state: 'ready', version: '2.1.0' })
   })
 
   it('keeps build info behind auth while health stays public', async () => {

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { SessionRunState } from '@cotta/shared'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ClaudeCliReadiness } from '../claude-cli/readiness.js'
 import { createCottaDatabase } from '../database.js'
 import { SessionTurnInProgressError } from '../live-turn-manager.js'
 import { RequestLedger } from '../request-ledger.js'
@@ -37,13 +38,14 @@ type LiveTurnManagerOverrides = {
   interrupt?: (sessionId: string, userMessageUuid?: string) => Promise<boolean>
 }
 
-async function writeApp(overrides: LiveTurnManagerOverrides = {}, options: { now?: () => number } = {}) {
+async function writeApp(overrides: LiveTurnManagerOverrides = {}, options: { now?: () => number; claudeCli?: ClaudeCliReadiness } = {}) {
   const db = await database()
   const requestLedger = new RequestLedger(db, { now: options.now })
   const startTurn = vi.fn(overrides.startTurn ?? (async (input: { sessionId: string; userMessageUuid: string }) => ({ sessionId: input.sessionId, userMessageUuid: input.userMessageUuid })))
   const interrupt = vi.fn(overrides.interrupt ?? (async () => true))
   const app = createTestApp({}, undefined, {
     requestLedger,
+    claudeCli: options.claudeCli,
     settingsStore: memorySettingsStore({ modelCatalog }),
     liveTurnManager: {
       ensureRuntime: () => {},
@@ -74,6 +76,24 @@ function post(app: Awaited<ReturnType<typeof writeApp>>['app'], path: string, bo
 }
 
 describe('write request contract: turn submission', () => {
+  it('refuses a new turn while the CLI is missing, with a code and a fix, and replays an accepted one', async () => {
+    const probe = vi.fn<() => Promise<{ path: string; output: string } | null>>().mockResolvedValue({ path: '/bin/claude', output: '2.1.0 (Claude Code)' })
+    const { app, startTurn } = await writeApp({}, { claudeCli: new ClaudeCliReadiness(probe) })
+    expect((await createSession(app)).status).toBe(202)
+
+    const missing = await writeApp({}, { claudeCli: new ClaudeCliReadiness(async () => null) })
+    const refused = await createSession(missing.app, otherSessionId)
+    expect(refused.status).toBe(503)
+    expect(await refused.json()).toEqual({ error: 'claude_cli_not_found', message: expect.stringContaining('Install it') })
+    expect(missing.startTurn).not.toHaveBeenCalled()
+
+    // A retry of a submission the daemon already accepted is answered from its receipt, CLI or not.
+    probe.mockResolvedValue(null)
+    const retry = await createSession(app)
+    expect(retry.status).toBe(202)
+    expect(startTurn).toHaveBeenCalledOnce()
+  })
+
   it('returns the original result for a retried submission without running it again', async () => {
     const { app, startTurn } = await writeApp()
 

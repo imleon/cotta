@@ -6,6 +6,8 @@ import {
   authSessionResponseSchema,
   type BuildInfoResponse,
   buildInfoResponseSchema,
+  type ClaudeCliStatus,
+  claudeCliStatusSchema,
   type ComposerImage,
   type CreateRemoteBotRequest,
   type CreateShareResponse,
@@ -151,6 +153,15 @@ async function throwProjectFileError(response: Response): Promise<never> {
 
 export class CreateTurnHttpError extends Error {}
 
+/** A submit the machine cannot run (`claude_cli_*`) carries a message saying how to fix it; other failures show their code. */
+async function createTurnErrorMessage(response: Response): Promise<string> {
+  try {
+    const body = (await response.clone().json()) as { error?: unknown; message?: unknown }
+    if (typeof body.error === 'string' && body.error.startsWith('claude_cli_') && typeof body.message === 'string' && body.message) return body.message
+  } catch {}
+  return responseErrorMessage(response)
+}
+
 async function responseErrorMessage(response: Response): Promise<string> {
   try {
     const body = (await response.clone().json()) as { error?: unknown }
@@ -169,6 +180,13 @@ export class ShareUnavailableError extends Error {}
  * same-origin default exported below; a later machine-scoped container creates its own instance.
  */
 export function createCottaApi(transport: CottaTransport) {
+  /** This machine's Claude Code CLI; `recheck` probes again after the user installed or updated it. */
+  async function fetchClaudeCliStatus(recheck = false): Promise<ClaudeCliStatus> {
+    const response = await transport.fetch(recheck ? '/api/machine/claude-cli/recheck' : '/api/machine/claude-cli', recheck ? { method: 'POST' } : undefined)
+    if (!response.ok) throw new Error(`Claude Code CLI status request failed: ${response.status}`)
+    return claudeCliStatusSchema.parse(await response.json())
+  }
+
   async function fetchBuildInfo(): Promise<BuildInfoResponse> {
     const response = await transport.fetch('/api/build-info')
     if (!response.ok) throw new Error(`Build info request failed: ${response.status}`)
@@ -645,7 +663,7 @@ export function createCottaApi(transport: CottaTransport) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sessionId, ...(text ? { text } : {}), ...(images.length ? { images } : {}), userMessageUuid }),
     })
-    if (!response.ok) throw new CreateTurnHttpError(await responseErrorMessage(response))
+    if (!response.ok) throw new CreateTurnHttpError(await createTurnErrorMessage(response))
     return createTurnResponseSchema.parse(await response.json())
   }
 
@@ -716,6 +734,7 @@ export function createCottaApi(transport: CottaTransport) {
     anonymousAssetPath,
     fetchAnonymousAsset,
     fetchBuildInfo,
+    fetchClaudeCliStatus,
     fetchUsage,
     fetchDailyUsage,
     refreshUsage,
@@ -792,6 +811,7 @@ export const {
   anonymousAssetPath,
   fetchAnonymousAsset,
   fetchBuildInfo,
+  fetchClaudeCliStatus,
   fetchUsage,
   fetchDailyUsage,
   refreshUsage,

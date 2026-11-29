@@ -218,6 +218,48 @@ function ProvidersSection({ children }: { children: ReactNode }) {
   )
 }
 
+/**
+ * This machine's Claude Code CLI. Cotta does not install or update it; when it is missing or too old this says how
+ * to fix it, and Recheck picks up the change without restarting the daemon.
+ */
+function ClaudeCliStatusLine() {
+  const api = useMachineApi()
+  const queryClient = useQueryClient()
+  const status = useQuery({ queryKey: ['claude-cli-status'], queryFn: () => api.fetchClaudeCliStatus(), retry: false })
+  const [rechecking, setRechecking] = useState(false)
+  async function recheck() {
+    setRechecking(true)
+    try {
+      queryClient.setQueryData(['claude-cli-status'], await api.fetchClaudeCliStatus(true))
+      await queryClient.invalidateQueries({ queryKey: ['build-info'] })
+    } catch {
+      await status.refetch()
+    } finally {
+      setRechecking(false)
+    }
+  }
+  const data = status.data
+  if (!data) return <span>{status.isError ? 'Claude Code CLI status unavailable' : 'Checking Claude Code CLI…'}</span>
+  if (data.state === 'ready') return <span>{`Claude Code CLI version ${data.version}${data.verified ? '' : ' (newer than this Cotta release was tested with)'}`}</span>
+  const problem =
+    data.state === 'not_found'
+      ? 'Claude Code CLI is not installed on this machine.'
+      : data.state === 'unsupported'
+        ? `Claude Code CLI ${data.version} is older than ${data.minimumVersion}; run \`claude update\`.`
+        : `${data.path} is not a recognized Claude Code CLI.`
+  return (
+    <span className="settings-cli-problem" role="alert">
+      {problem}{' '}
+      <a href={data.installDocsUrl} target="_blank" rel="noreferrer noopener">
+        Install guide
+      </a>{' '}
+      <button type="button" className="settings-inline-button" onClick={() => void recheck()} disabled={rechecking}>
+        {rechecking ? 'Rechecking…' : 'Recheck'}
+      </button>
+    </span>
+  )
+}
+
 export function SettingsPanel({ settings, authSession, onLogout }: { settings: AppSettings; authSession: AuthSessionResponse | undefined; onLogout: () => Promise<void> }) {
   const api = useMachineApi()
   const { origin } = useWorkbenchHost()
@@ -840,7 +882,7 @@ export function SettingsPanel({ settings, authSession, onLogout }: { settings: A
               </>
             ) : null}
           </span>
-          <span>{buildInfo.data.claudeCodeCliVersion ? `Claude Code CLI version ${buildInfo.data.claudeCodeCliVersion}` : 'Claude Code CLI unavailable'}</span>
+          <ClaudeCliStatusLine />
           <span>
             Started {formatStartedAt(buildInfo.data.uptimeSeconds, settings.timeZone)} ({formatUptime(buildInfo.data.uptimeSeconds)})
           </span>

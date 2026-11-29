@@ -73,6 +73,7 @@ async function submitTurnUnchecked(input: ProjectRoutesInput, request: SubmitTur
   const options = resolveTurnOptions({ sessionId: request.sessionId, settingsStore: input.settingsStore, turnOptionsStore: input.turnOptionsStore })
   const validation = validateTurnOptions(options, input.settingsStore)
   if (!validation.ok) throw new SubmitTurnError(validation.error)
+  await input.claudeCli?.require()
   const result = await input.liveTurnManager.startTurn({
     projectId,
     sessionId: request.sessionId,

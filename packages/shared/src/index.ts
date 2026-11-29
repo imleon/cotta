@@ -94,6 +94,16 @@ export const buildInfoResponseSchema = z.object({
 
 export type BuildInfoResponse = z.infer<typeof buildInfoResponseSchema>
 
+/** Whether this machine's Claude Code CLI can run turns. Cotta never installs or updates it; it only checks. */
+export const claudeCliStatusSchema = z.discriminatedUnion('state', [
+  z.object({ state: z.literal('ready'), path: z.string(), version: z.string(), minimumVersion: z.string(), verified: z.boolean() }),
+  z.object({ state: z.literal('not_found'), minimumVersion: z.string(), installDocsUrl: z.string() }),
+  z.object({ state: z.literal('unsupported'), path: z.string(), version: z.string(), minimumVersion: z.string(), installDocsUrl: z.string() }),
+  z.object({ state: z.literal('unrecognized'), path: z.string(), minimumVersion: z.string(), installDocsUrl: z.string() }),
+])
+
+export type ClaudeCliStatus = z.infer<typeof claudeCliStatusSchema>
+
 export const projectSummarySchema = z.object({
   id: z.string(),
   name: z.string(),

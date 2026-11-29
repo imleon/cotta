@@ -1,3 +1,4 @@
+import type { ClaudeCliReadiness } from '../claude-cli/readiness.js'
 import type {
   LiveBackgroundTask,
   ProjectSessionSearchRequest,
@@ -122,6 +123,8 @@ export type ProjectRoutesInput = {
   shareStore?: ShareStore
   /** Write-request receipts and in-flight dedupe; absent only in narrow unit tests. */
   requestLedger?: RequestLedger
+  /** Refuses a new turn while this machine's Claude Code CLI is missing or too old; absent in narrow unit tests. */
+  claudeCli?: Pick<ClaudeCliReadiness, 'require'>
 }
 
 export function locateSession(input: ProjectRoutesInput, sessionId: string): IndexedSession | null {

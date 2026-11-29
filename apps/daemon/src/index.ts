@@ -20,6 +20,7 @@ import { type ModelProvider, registerProviderRoutes } from './model-provider.js'
 import { ProjectFilesWatcherRegistry } from './project-files-watcher-registry.js'
 import type { RequestLedger } from './request-ledger.js'
 import { registerHealthRoute } from './routes/health.js'
+import { type ClaudeCliReadiness, claudeCliReadiness } from './claude-cli/readiness.js'
 import { registerProjectFileRoutes } from './routes/project-files.js'
 import {
   type ProjectRoutesLiveTurnManager,
@@ -86,6 +87,8 @@ type CreateAppOptions = {
   detailTokenKey?: Buffer
   shareStore?: ShareStore
   requestLedger?: RequestLedger
+  /** Gate on this machine's Claude Code CLI before starting a turn; absent in tests that do not exercise it. */
+  claudeCli?: ClaudeCliReadiness
   /** Trusted-client pairing and challenge routes; absent in tests that do not exercise client trust. */
   clientAuthenticator?: ClientAuthenticator
   webRoot?: string
@@ -159,7 +162,7 @@ export function createApp(input: CreateAppInput): Hono {
     )
     return c.json({ error: 'internal_server_error', requestId }, 500)
   })
-  registerHealthRoute(app)
+  registerHealthRoute(app, input.claudeCli ?? claudeCliReadiness)
   auth.registerRoutes(app)
   input.clientAuthenticator?.registerRoutes(app)
   if (input.providerAllowlist?.size) registerProviderRoutes(app, { allowlist: input.providerAllowlist, settingsStore })
@@ -202,6 +205,7 @@ export function createApp(input: CreateAppInput): Hono {
     detailTokenKey: input.detailTokenKey,
     shareStore: input.shareStore,
     requestLedger: input.requestLedger,
+    claudeCli: input.claudeCli,
   }
   registerProjectRoutes(app, projectRoutesInput)
   registerShareRoutes(app, projectRoutesInput, auth)
@@ -246,7 +250,7 @@ export async function runServer(opts: { reconfigureGithub: boolean }): Promise<b
   })
   // Hosting concerns stay here: authentication and the bundled web UI are not part of the core.
   const auth = createAuth({ settingsStore: core.settingsStore, clientAuthenticator: core.clientAuthenticator })
-  const app = createApp({ ...core.appInput, auth, webRoot: resolveWebRoot() })
+  const app = createApp({ ...core.appInput, auth, webRoot: resolveWebRoot(), claudeCli: claudeCliReadiness })
 
   const server = createAdaptorServer({ fetch: app.fetch })
   attachTerminalWebSocket({ server: server as import('node:http').Server, auth, registry: core.terminalRegistry })

@@ -12,8 +12,11 @@ export type MachineState =
   | { phase: 'checking' }
   /** SSH: the host's key is not known yet. Connecting needs the user to confirm these fingerprints first. */
   | { phase: 'host_unknown'; fingerprints: string[] }
-  /** No daemon installed (and none bundled to install, in development). */
-  | { phase: 'not_installed'; canInstall: boolean }
+  /**
+   * No daemon installed. `canInstall`: this app can install it (not in development). `command`: the line to run on
+   * the machine to install it by hand (SSH machines).
+   */
+  | { phase: 'not_installed'; canInstall: boolean; command?: string }
   | { phase: 'installing' }
   /** Installed but not answering; starting runs it as a login service. */
   | { phase: 'not_running' }

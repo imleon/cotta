@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
-import { Ssh, shellQuote, sshFailure, validDestination } from './ssh.js'
+import { manualInstallCommand, Ssh, shellQuote, sshFailure, validDestination } from './ssh.js'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -151,7 +151,10 @@ describe('Ssh', () => {
     expect(command).toMatch(/^sh -c '/)
     expect(command).toContain('https://raw.githubusercontent.com/imleon/cotta/v0.2.0-alpha.1/apps/daemon/install.sh')
     // No lookup of the latest release (GitHub API: rate limited, not always reachable).
-    expect(command).toContain('sh -s -- --version 0.2.0-alpha.1 --no-service')
+    // Over SSH it also starts the service, like the command shown to run by hand.
+    expect(command).toMatch(/sh -s -- --version 0\.2\.0-alpha\.1'$/)
+    expect(command).not.toContain('--no-service')
+    expect(manualInstallCommand('0.2.0-alpha.1')).toBe('curl -fsSL https://raw.githubusercontent.com/imleon/cotta/v0.2.0-alpha.1/apps/daemon/install.sh | sh -s -- --version 0.2.0-alpha.1')
     // wget when curl fails, for install.sh as for the release itself.
     expect(command).toContain('|| wget -qO- https://raw.githubusercontent.com/imleon/cotta/v0.2.0-alpha.1/apps/daemon/install.sh')
     await expect(ssh.install('1; rm -rf ~')).rejects.toThrow('Not a release version')

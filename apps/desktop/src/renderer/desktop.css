@@ -238,3 +238,26 @@
   word-break: break-all;
   user-select: text;
 }
+
+.desktop-setup-card .command {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border-default, #ddd5cc);
+  border-radius: 6px;
+}
+
+.desktop-setup-card .command code {
+  flex: 1;
+  font:
+    11px / 1.5 ui-monospace,
+    monospace;
+  word-break: break-all;
+  user-select: text;
+}
+
+.desktop-setup-card .command button {
+  padding: 2px 10px;
+}

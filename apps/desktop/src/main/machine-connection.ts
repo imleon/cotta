@@ -92,6 +92,8 @@ export type MachineConnectionOptions = {
   startArgs: string[]
   /** Installs the daemon; absent when there is nothing to install (development). */
   install?: () => Promise<CliResult>
+  /** The line to run on the machine to install the daemon by hand, shown beside Install. */
+  manualInstallCommand?: string
   /** The name the machine registers with; absent lets the daemon use its own hostname. */
   registerName?: string
   /**
@@ -204,7 +206,8 @@ export class MachineConnection {
     try {
       const stop = this.options.preflight ? await this.options.preflight() : null
       if (stop) return this.set(stop)
-      if (!(await this.options.cli.available())) return this.set({ phase: 'not_installed', canInstall: Boolean(this.options.install) })
+      if (!(await this.options.cli.available()))
+        return this.set({ phase: 'not_installed', canInstall: Boolean(this.options.install), ...(this.options.manualInstallCommand ? { command: this.options.manualInstallCommand } : {}) })
       const status = await this.status()
       if (!status.running || !status.url) {
         this.session = null

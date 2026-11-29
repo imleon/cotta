@@ -17,4 +17,4 @@ run('node', [join(repo, 'apps/daemon/scripts/build-dist.mjs'), '--out', daemonDi
 rmSync(join(daemonDir, '.sha256'), { force: true })
 copyFileSync(join(repo, 'apps/daemon/install.sh'), join(daemonDir, 'install.sh'))
 run('npm', ['run', 'build'])
-run('npx', ['electron-builder', '--mac', '--arm64', ...(process.env.CSC_NAME ? ['-c.mac.identity=' + process.env.CSC_NAME] : [])])
+run('npx', ['electron-builder', '--mac', '--arm64', ...(process.env.CSC_NAME ? [`-c.mac.identity=${process.env.CSC_NAME}`] : [])])

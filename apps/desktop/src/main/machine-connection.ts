@@ -315,7 +315,10 @@ export class MachineConnection {
     update(null, null)
     let state = { userCode: null as string | null, verificationUrl: null as string | null }
     const name = this.options.registerName
+    const output: string[] = []
     const run = this.options.cli.spawn(['register', ...(name ? ['--name', name] : [])], (line) => {
+      output.push(line)
+      if (output.length > 60) output.shift()
       const url = line.match(/https?:\/\/\S+\/activate\?code=([A-Z0-9-]+)/)
       if (url && !opened) {
         opened = true
@@ -329,7 +332,9 @@ export class MachineConnection {
     if (this.registration !== run) return
     this.registration = null
     if (code !== 0) {
-      this.set({ phase: 'error', message: 'Registration did not finish (the code expired or was not approved). Try again.' })
+      // Without a link the CLI never reached the cloud (network, proxy); with one, the code expired or was declined.
+      const message = opened ? 'Registration did not finish (the code expired or was not approved). Try again.' : `Registering ${this.options.label} failed before it could reach your Cotta account.`
+      this.set({ phase: 'error', message, details: output.join('\n').trim() || undefined })
       return
     }
     await this.refresh()

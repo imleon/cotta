@@ -2,7 +2,17 @@ import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { applyDetectedEnvironment, carriedVariable, detectEnvironment, loadEnvironmentAtStart, mergePath, probeShellEnvironment, probeShellPath, readDetectedEnvironment } from './environment.js'
+import {
+  applyDetectedEnvironment,
+  carriedVariable,
+  detectEnvironment,
+  loadEnvironmentAtStart,
+  mergePath,
+  probeShellEnvironment,
+  probeShellPath,
+  readDetectedEnvironment,
+  useEnvironmentProxy,
+} from './environment.js'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -75,6 +85,38 @@ describe('detected environment', () => {
       env.PATH = before.PATH
       if (before.HTTP_PROXY === undefined) delete env.HTTP_PROXY
       else env.HTTP_PROXY = before.HTTP_PROXY
+    }
+  })
+
+  it('routes this process’s own requests through the user’s proxy once applied, and survives a malformed one', async () => {
+    const { createServer } = await import('node:net')
+    const requests: string[] = []
+    const proxy = createServer((socket) =>
+      socket.once('data', (data) => {
+        requests.push(String(data).split('\r\n')[0] ?? '')
+        socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n')
+      }),
+    )
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve))
+    const port = (proxy.address() as import('node:net').AddressInfo).port
+    const names = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy']
+    const before = Object.fromEntries(names.map((name) => [name, process.env[name]]))
+    try {
+      for (const name of names) delete process.env[name]
+      applyDetectedEnvironment({ version: 2, shell: '/bin/sh', path: process.env.PATH ?? '', env: { https_proxy: `http://127.0.0.1:${port}` }, detectedAt: 'x' })
+      expect(useEnvironmentProxy()).toBe(true)
+      await expect(fetch('https://cotta-proxy-test.invalid/')).rejects.toThrow()
+      expect(requests).toEqual(['CONNECT cotta-proxy-test.invalid:443 HTTP/1.1'])
+
+      process.env.https_proxy = 'not a url'
+      expect(useEnvironmentProxy()).toBe(false)
+    } finally {
+      for (const name of names) {
+        if (before[name] === undefined) delete process.env[name]
+        else process.env[name] = before[name]
+      }
+      useEnvironmentProxy()
+      await new Promise((resolve) => proxy.close(resolve))
     }
   })
 

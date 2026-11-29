@@ -182,6 +182,23 @@ describe('local machine', () => {
     })
   })
 
+  it('shows what register printed when it could not reach the cloud', async () => {
+    const fake = fakeDaemon({ machineId: null })
+    fake.cli.spawn = (_args, onLine) => {
+      onLine('Could not reach https://cloud.test: fetch failed (ETIMEDOUT)')
+      return { done: Promise.resolve(1), cancel: () => {} }
+    }
+    const { machine, opened } = await machineFor(fake)
+    await machine.refresh()
+    await machine.act('register')
+    expect(opened).toEqual([])
+    expect(machine.current()).toEqual({
+      phase: 'error',
+      message: 'Registering This Mac failed before it could reach your Cotta account.',
+      details: 'Could not reach https://cloud.test: fetch failed (ETIMEDOUT)',
+    })
+  })
+
   it('refuses a daemon whose key differs from the one first seen locally', async () => {
     const fake = fakeDaemon()
     const { machine, root } = await machineFor(fake)

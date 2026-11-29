@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import * as http from 'node:http'
 import { userInfo } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { z } from 'zod'
@@ -186,10 +187,29 @@ export function applyDetectedEnvironment(environment: DetectedEnvironment | null
   env.PATH = mergePath(environment.path, env.PATH)
 }
 
+/**
+ * Makes this process's own requests (fetch, https: the cloud) honour the proxy variables now in its environment
+ * (HTTPS_PROXY, HTTP_PROXY, NO_PROXY, either case). Node ignores them unless told, and reads NODE_USE_ENV_PROXY only
+ * at startup, before the user's environment is applied. False on a Node without it.
+ */
+export function useEnvironmentProxy(): boolean {
+  const setGlobalProxyFromEnv = (http as unknown as { setGlobalProxyFromEnv?: () => void }).setGlobalProxyFromEnv
+  if (!setGlobalProxyFromEnv) return false
+  try {
+    setGlobalProxyFromEnv()
+    return true
+  } catch (error) {
+    // A malformed proxy variable must not stop the daemon; its requests go direct, as before.
+    console.error(`Ignoring the proxy settings in your environment: ${error instanceof Error ? error.message : String(error)}`)
+    return false
+  }
+}
+
 /** Detects again and applies it to this process; keeps the current environment when detection fails. */
 export async function redetectEnvironment(): Promise<DetectedEnvironment | null> {
   const environment = await detectEnvironment().catch(() => null)
   applyDetectedEnvironment(environment)
+  useEnvironmentProxy()
   return environment
 }
 
@@ -201,5 +221,6 @@ export async function loadEnvironmentAtStart(options: { detect?: typeof detectEn
   const fresh = await (options.detect ?? detectEnvironment)({ timeoutMs: START_DETECT_TIMEOUT_MS, ...(options.file ? { file: options.file } : {}) }).catch(() => null)
   const environment = fresh ?? readDetectedEnvironment(options.file)
   applyDetectedEnvironment(environment)
+  useEnvironmentProxy()
   return { environment, fresh: Boolean(fresh) }
 }

@@ -12,7 +12,7 @@ import { type CliResult, createProcessCli, type DaemonCli } from './machine-conn
  * its fingerprints; a changed key is refused.
  */
 
-const INSTALL_SCRIPT_URL = 'https://raw.githubusercontent.com/imleon/cotta/main/apps/daemon/install.sh'
+const REPOSITORY = 'imleon/cotta'
 /** The daemon's command on the host, as install.sh lays it out; not looked up on PATH, which SSH commands rarely get. */
 const REMOTE_COTTA = '"$HOME/.cotta/current/bin/cotta"'
 
@@ -194,17 +194,20 @@ export class Ssh {
   }
 
   /**
-   * Installs the daemon on the host from the latest release with install.sh (needs curl or wget, and tar); the
+   * Installs `version` of the daemon on the host with that release's install.sh (needs curl or wget, and tar). The
+   * version is given rather than looked up, which needs the GitHub API (rate limited, not always reachable). The
    * service is set up by the Start step, as on this Mac.
    */
-  async install(): Promise<CliResult> {
+  async install(version: string): Promise<CliResult> {
+    if (!/^[0-9A-Za-z.+-]+$/.test(version)) throw new Error(`Not a release version: ${version}`)
+    const installScript = `https://raw.githubusercontent.com/${REPOSITORY}/v${version}/apps/daemon/install.sh`
     const script = [
       'set -e',
-      `if command -v curl >/dev/null 2>&1; then fetch="curl -fsSL ${INSTALL_SCRIPT_URL}"`,
-      `elif command -v wget >/dev/null 2>&1; then fetch="wget -qO- ${INSTALL_SCRIPT_URL}"`,
+      `if command -v curl >/dev/null 2>&1; then fetch="curl -fsSL ${installScript}"`,
+      `elif command -v wget >/dev/null 2>&1; then fetch="wget -qO- ${installScript}"`,
       'else echo "Installing Cotta needs curl or wget on this machine." >&2; exit 1; fi',
       'command -v tar >/dev/null 2>&1 || { echo "Installing Cotta needs tar on this machine." >&2; exit 1; }',
-      '$fetch | sh -s -- --no-service',
+      `$fetch | sh -s -- --version ${version} --no-service`,
     ].join('\n')
     const result = await this.run(this.commandArgs(`sh -c ${shellQuote(script)}`))
     if (result.code === 255) return { ...result, stderr: sshFailure(result.stderr, this.destination).message }
@@ -253,7 +256,7 @@ export class Tunnel {
         '-o',
         'ExitOnForwardFailure=yes',
         '-o',
-        'ServerAliveInterval=15',
+        'ServerAliveInterval=5',
         '-o',
         'ServerAliveCountMax=3',
         '-L',

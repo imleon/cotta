@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { extname, join, normalize, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -38,6 +38,13 @@ function bundledDaemon(): { installer: string; archive: string } | null {
   return archive ? { installer: join(dir, 'install.sh'), archive: join(dir, archive) } : null
 }
 
+/** The daemon release this app goes with: the bundled build's version, or this checkout's while developing. */
+function daemonVersion(): string {
+  const bundledVersion = bundledDaemon()?.archive.match(/cotta-(.+)-(darwin|linux)-[^-]+\.tar\.gz$/)?.[1]
+  if (bundledVersion) return bundledVersion
+  return (JSON.parse(readFileSync(join(app.getAppPath(), '../daemon/package.json'), 'utf8')) as { version: string }).version
+}
+
 let identity: Promise<ClientIdentity> | null = null
 const clientIdentity = () => {
   if (!app.isPackaged) console.warn('[desktop] development build: the client key is stored unencrypted in client-key.dev.pem')
@@ -69,7 +76,7 @@ const localMachine = new MachineConnection({
   install: bundled ? () => createDaemonCli('/bin/sh').run([bundled.installer, '--archive', bundled.archive, '--no-service']) : undefined,
   openExternal,
 })
-const machines = new MachineDirectory({ dataDir: app.getPath('userData'), local: localMachine, shared: { identity: clientIdentity, openExternal } })
+const machines = new MachineDirectory({ dataDir: app.getPath('userData'), daemonVersion: daemonVersion(), local: localMachine, shared: { identity: clientIdentity, openExternal } })
 const forwardToMachine = createMachineProxy((id) => machines.get(id))
 
 const CONTENT_TYPES: Record<string, string> = {

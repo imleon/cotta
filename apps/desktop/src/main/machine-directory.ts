@@ -14,6 +14,8 @@ export type MachineDirectoryOptions = {
   local: MachineConnection
   /** What every connection shares: this app's identity, the browser, fetch, timings. */
   shared: Pick<MachineConnectionOptions, 'identity' | 'openExternal' | 'fetch' | 'now' | 'clientName' | 'pollIntervalMs' | 'reconnectDelaysMs'>
+  /** The daemon release SSH machines install: the one this app bundles, so every machine runs the same version. */
+  daemonVersion: string
   /** For tests: how SSH runs. */
   ssh?: Partial<Pick<SshOptions, 'sshCommand' | 'sshKeygenCommand' | 'spawn' | 'userKnownHostsFile'>>
 }
@@ -69,7 +71,9 @@ export class MachineDirectory {
       label: saved.destination,
       knownMachineFile: join(this.options.dataDir, 'machines', `${saved.id}.json`),
       startArgs: ['service', 'install'],
-      install: () => ssh.install(),
+      install: () => ssh.install(this.options.daemonVersion),
+      probe: { intervalMs: 5000, timeoutMs: 4000 },
+      onLost: () => tunnel.close(),
       preflight: async () => {
         if (hostTrusted) return null
         const check = await ssh.checkHost()

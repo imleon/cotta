@@ -142,14 +142,17 @@ describe('Ssh', () => {
     expect(await cli.run(['status', '--json'])).toMatchObject({ code: 255, stderr: expect.stringContaining('Operation timed out') })
   })
 
-  it('installs with install.sh from the release, checking for curl or wget and tar', async () => {
+  it('installs the given release with its install.sh, checking for curl or wget and tar', async () => {
     const root = await tempDir()
     const { spawn, calls } = fakeSpawn(() => ({ code: 0 }))
-    await new Ssh({ destination: 'devbox', knownHostsFile: join(root, 'kh'), spawn }).install()
+    const ssh = new Ssh({ destination: 'devbox', knownHostsFile: join(root, 'kh'), spawn })
+    await ssh.install('0.2.0-alpha.1')
     const command = calls[0]?.args.at(-1) ?? ''
     expect(command).toMatch(/^sh -c '/)
-    expect(command).toContain('https://raw.githubusercontent.com/imleon/cotta/main/apps/daemon/install.sh')
-    expect(command).toContain('sh -s -- --no-service')
+    expect(command).toContain('https://raw.githubusercontent.com/imleon/cotta/v0.2.0-alpha.1/apps/daemon/install.sh')
+    // No lookup of the latest release (GitHub API: rate limited, not always reachable).
+    expect(command).toContain('sh -s -- --version 0.2.0-alpha.1 --no-service')
+    await expect(ssh.install('1; rm -rf ~')).rejects.toThrow('Not a release version')
   })
 
   it('forwards a local port to the daemon, and reports when the connection drops', async () => {
@@ -168,7 +171,7 @@ describe('Ssh', () => {
 
     const url = await tunnel.open(3000)
     expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
-    expect(calls[0]?.args).toEqual(expect.arrayContaining(['-N', 'ExitOnForwardFailure=yes', 'ServerAliveInterval=15', `127.0.0.1:${new URL(url).port}:127.0.0.1:3000`]))
+    expect(calls[0]?.args).toEqual(expect.arrayContaining(['-N', 'ExitOnForwardFailure=yes', 'ServerAliveInterval=5', `127.0.0.1:${new URL(url).port}:127.0.0.1:3000`]))
     expect(await tunnel.open(3000)).toBe(url)
     expect(calls).toHaveLength(1)
 

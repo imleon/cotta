@@ -113,6 +113,13 @@ export type MachineConnectionOptions = {
   pollIntervalMs?: number
   /** Waits between attempts to reconnect after a lost connection; the last repeats. */
   reconnectDelaysMs?: number[]
+  /**
+   * While connected, checks the daemon answers (`/api/health`) this often, within `timeoutMs`. A tunnel whose network
+   * went away keeps accepting connections that never answer, so a dropped SSH link only shows this way.
+   */
+  probe?: { intervalMs: number; timeoutMs: number }
+  /** Called when the connection is found lost, before reconnecting (SSH: closes the stale tunnel). */
+  onLost?: () => void
 }
 
 /**
@@ -130,6 +137,7 @@ export class MachineConnection {
   /** Set while reconnecting after a lost connection: failures then wait and retry instead of stopping in error. */
   private reconnectAttempt: number | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private probeTimer: ReturnType<typeof setInterval> | null = null
   private disposed = false
   private readonly fetch: typeof fetch
   private readonly now: () => number
@@ -151,7 +159,35 @@ export class MachineConnection {
   private set(state: MachineState): void {
     if (this.disposed) return
     this.state = state
+    if (state.phase === 'ready') this.startProbe(state.machine.daemonUrl)
+    else this.stopProbe()
     for (const listener of this.listeners) listener(state)
+  }
+
+  private startProbe(daemonUrl: string): void {
+    const probe = this.options.probe
+    if (!probe || this.probeTimer) return
+    let inFlight = false
+    this.probeTimer = setInterval(async () => {
+      if (inFlight) return
+      inFlight = true
+      try {
+        const response = await this.fetch(`${daemonUrl}/api/health`, { signal: AbortSignal.timeout(probe.timeoutMs) })
+        if (!response.ok) throw new Error(`status ${response.status}`)
+      } catch (error) {
+        if (this.state.phase === 'ready' && this.state.machine.daemonUrl === daemonUrl) {
+          const timedOut = error instanceof Error && error.name === 'TimeoutError'
+          this.connectionLost(timedOut ? `${this.options.label} stopped answering.` : `${this.options.label} could not be reached.`)
+        }
+      } finally {
+        inFlight = false
+      }
+    }, probe.intervalMs)
+  }
+
+  private stopProbe(): void {
+    if (this.probeTimer) clearInterval(this.probeTimer)
+    this.probeTimer = null
   }
 
   /** Works out the current step and takes the automatic ones (pairing, signing in). */
@@ -197,6 +233,7 @@ export class MachineConnection {
   connectionLost(message: string): void {
     if (this.state.phase !== 'ready' && this.state.phase !== 'reconnecting') return
     this.session = null
+    this.options.onLost?.()
     this.reconnectAttempt ??= 0
     this.scheduleReconnect(message)
   }
@@ -217,6 +254,7 @@ export class MachineConnection {
 
   /** Stops reconnecting and any registration in progress; the machine is being removed. */
   dispose(): void {
+    this.stopProbe()
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
     this.registration?.cancel()
     this.disposed = true

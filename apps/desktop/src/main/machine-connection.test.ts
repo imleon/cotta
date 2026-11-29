@@ -246,6 +246,31 @@ describe('remote machine', () => {
   })
 })
 
+describe('connection probe', () => {
+  it('notices a daemon that stopped answering (dead tunnel) and reconnects', async () => {
+    const fake = fakeDaemon()
+    let hung = false
+    const lost = vi.fn()
+    const probing = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith('/api/health')) {
+        if (!hung) return Response.json({ ok: true })
+        return new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal?.reason)))
+      }
+      return fake.fetch(input, init)
+    }) as unknown as typeof fetch
+    const { machine } = await machineFor(fake, undefined, { label: 'devbox', fetch: probing, probe: { intervalMs: 5, timeoutMs: 20 }, onLost: lost, reconnectDelaysMs: [60_000] })
+    await machine.refresh()
+    expect(machine.current().phase).toBe('ready')
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    expect(lost).not.toHaveBeenCalled()
+
+    hung = true
+    await vi.waitFor(() => expect(machine.current()).toMatchObject({ phase: 'reconnecting', message: 'devbox stopped answering.' }))
+    expect(lost).toHaveBeenCalledTimes(1)
+    machine.dispose()
+  })
+})
+
 describe('machine proxy', () => {
   it('forwards with the session, drops page credentials, and signs in again when the daemon restarted', async () => {
     const fake = fakeDaemon()

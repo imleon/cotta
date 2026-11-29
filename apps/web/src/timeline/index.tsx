@@ -16,6 +16,7 @@ import ReactMarkdown from 'react-markdown'
 import { type CottaApi, TimelineSnapshotStaleError } from '../api'
 import { sessionQueryKeys } from '../app/session-query-refresh'
 import { useMachineApi } from '../client/machine-scope'
+import { type WorkbenchHost, useWorkbenchHost } from '../host/workbench-host'
 import {
   AssistantResponseFrameView,
   CliStaticSparkIcon,
@@ -132,16 +133,18 @@ export {
   turnPhase,
 } from './core'
 
-/** Creates (or reuses) a share for a turn and opens it in a new tab; opens the tab synchronously to dodge popup blockers. */
-async function openShareInNewTab(api: Pick<CottaApi, 'createShare'>, projectId: string, sessionId: string, turnId: string, onNotify?: (toast: ToastNotification) => void): Promise<void> {
-  const tab = window.open('about:blank', '_blank')
+/** Creates (or reuses) a share for a turn and opens its page through the host. */
+async function openShare(
+  host: Pick<WorkbenchHost, 'openShare'>,
+  api: Pick<CottaApi, 'createShare'>,
+  projectId: string,
+  sessionId: string,
+  turnId: string,
+  onNotify?: (toast: ToastNotification) => void,
+): Promise<void> {
   try {
-    const { token } = await api.createShare({ projectId, sessionId, turnId })
-    const url = `${window.location.origin}/share/${token}`
-    if (tab) tab.location.href = url
-    else window.open(url, '_blank')
+    await host.openShare(api.createShare({ projectId, sessionId, turnId }).then(({ token }) => token))
   } catch (error) {
-    tab?.close()
     onNotify?.({ message: error instanceof Error ? error.message : 'Share failed', tone: 'error' })
   }
 }
@@ -948,6 +951,7 @@ export function SessionTimeline({
   sharingEnabled?: boolean
 }) {
   const api = useMachineApi()
+  const host = useWorkbenchHost()
   const timelinePanelRef = useRef<HTMLElement | null>(null)
   const programmaticScrollRef = useRef<{ scrollTop: number; scrollHeight: number } | null>(null)
   const olderScrollAnchorRef = useRef<{ scrollTop: number; scrollHeight: number } | null>(null)
@@ -1381,7 +1385,7 @@ export function SessionTimeline({
                       onForkSession={item.id === lastAssistantFrameId ? onForkSession : undefined}
                       onShare={
                         item.id === lastAssistantFrameId && sharingEnabled && turn.shareEligible && projectId && sessionId
-                          ? () => void openShareInNewTab(api, projectId, sessionId, turn.primaryUserUuid, onNotify)
+                          ? () => void openShare(host, api, projectId, sessionId, turn.primaryUserUuid, onNotify)
                           : undefined
                       }
                       highlightedMessage={highlightedMessage}

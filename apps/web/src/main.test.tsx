@@ -5,6 +5,7 @@ import type { QueryClient } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { ReactElement } from 'react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { browserHost, memoryNavigation, type WorkbenchHost, WorkbenchHostProvider } from './host/workbench-host'
 
 const mocks = vi.hoisted(() => ({
   mount: vi.fn(),
@@ -189,6 +190,67 @@ describe('terminal visibility', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Terminal' }))
 
     expect(await screen.findByText('Terminal connected')).toBeTruthy()
+  })
+})
+
+describe('workbench host', () => {
+  function memoryHost(initialUrl: string, terminal: boolean) {
+    const navigation = memoryNavigation(initialUrl)
+    const host: WorkbenchHost = { ...browserHost({ terminal }), navigation, setTitle: vi.fn(), setStatusIcon: vi.fn() }
+    return { host, navigation }
+  }
+
+  it('drives its own history and title, leaving the page URL alone', async () => {
+    window.history.replaceState(null, '', '/page-url')
+    const { host, navigation } = memoryHost('/', true)
+    render(<WorkbenchHostProvider host={host}>{app}</WorkbenchHostProvider>)
+    await screen.findByRole('button', { name: 'Submit rename' })
+
+    fireEvent.click(screen.getByRole('link', { name: 'Settings' }))
+    await screen.findByRole('heading', { name: 'Settings' })
+    expect(navigation.location().pathname).toBe('/settings')
+    await waitFor(() => expect(host.setTitle).toHaveBeenLastCalledWith('Settings · Cotta'))
+    expect(host.setStatusIcon).toHaveBeenCalledWith(null)
+
+    act(() => navigation.back())
+    expect(await screen.findByRole('button', { name: 'Submit rename' })).toBeTruthy()
+    expect(navigation.location().pathname).toBe('/')
+    expect(window.location.pathname).toBe('/page-url')
+  })
+
+  it('offers no terminal when the host has none, even when asked for one or remembered', async () => {
+    window.sessionStorage.setItem(
+      'cotta.workbench-layout',
+      JSON.stringify({
+        tools: {
+          kind: 'tools',
+          focusedPaneId: 'p',
+          root: {
+            type: 'pane',
+            id: 'p',
+            activeTabId: 't',
+            tabs: [
+              { kind: 'terminal', id: 't', machineId: 'same-origin', cwd: null },
+              { kind: 'files', id: 'f' },
+            ],
+          },
+        },
+        toolsOpen: true,
+      }),
+    )
+    // The remembered layout does restore its terminal tab where terminals exist.
+    render(<WorkbenchHostProvider host={memoryHost('/', true).host}>{app}</WorkbenchHostProvider>)
+    expect(await screen.findByRole('tab', { name: 'Terminal' })).toBeTruthy()
+    cleanup()
+
+    const { host } = memoryHost('/?terminal=1', false)
+    render(<WorkbenchHostProvider host={host}>{app}</WorkbenchHostProvider>)
+    await screen.findByRole('button', { name: 'Submit rename' })
+
+    expect(screen.queryByRole('button', { name: 'Terminal' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: 'Terminal' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Close terminal' })).toBeNull()
+    expect(screen.getByRole('tab', { name: 'Files' })).toBeTruthy()
   })
 })
 

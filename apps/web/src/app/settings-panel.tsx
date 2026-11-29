@@ -15,6 +15,7 @@ import {
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from 'react'
 import { useMachineApi } from '../client/machine-scope'
+import { useWorkbenchHost } from '../host/workbench-host'
 import { DEFAULT_TURN_OPTION, effortLabel, ModelIcon, PERMISSION_MODE_OPTIONS } from './turn-option-controls'
 
 const SETTINGS_MODEL_CATALOG_QUERY_KEY = ['settings-model-catalog'] as const
@@ -219,6 +220,7 @@ function ProvidersSection({ children }: { children: ReactNode }) {
 
 export function SettingsPanel({ settings, authSession, onLogout }: { settings: AppSettings; authSession: AuthSessionResponse | undefined; onLogout: () => Promise<void> }) {
   const api = useMachineApi()
+  const { origin } = useWorkbenchHost()
   const queryClient = useQueryClient()
   const buildInfo = useQuery({ queryKey: ['build-info'], queryFn: api.fetchBuildInfo, retry: false })
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(settings.defaultPermissionMode)
@@ -710,17 +712,19 @@ export function SettingsPanel({ settings, authSession, onLogout }: { settings: A
                     if (event.key === 'Enter') event.currentTarget.blur()
                   }}
                 />
-                <button
-                  type="button"
-                  className="settings-origin-pill"
-                  disabled={saving}
-                  // Keep focus on the input so its blur (which would flip the switch off on an empty field) never fires before this fills it.
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => void savePublicBaseUrl(window.location.origin)}
-                  title={`Use ${window.location.origin}`}
-                >
-                  Use {window.location.origin}
-                </button>
+                {origin ? (
+                  <button
+                    type="button"
+                    className="settings-origin-pill"
+                    disabled={saving}
+                    // Keep focus on the input so its blur (which would flip the switch off on an empty field) never fires before this fills it.
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => void savePublicBaseUrl(origin)}
+                    title={`Use ${origin}`}
+                  >
+                    Use {origin}
+                  </button>
+                ) : null}
               </div>
               {publicBaseUrlError ? <p className="settings-input-error">Enter a canonical http(s) origin, e.g. https://cotta.example.com — no path, query, or trailing slash.</p> : null}
             </div>

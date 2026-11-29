@@ -51,11 +51,12 @@ import {
 import { SessionSearchDialog } from './app/session-search-dialog'
 import { SettingsPanel } from './app/settings-panel'
 import { ShareManagementPanel } from './app/share-management-panel'
-import { faviconHref, mostUrgentTabStatus } from './app/tab-status'
+import { mostUrgentTabStatus } from './app/tab-status'
 import { TOOLS_TAB_LABEL, ToolsArea, ToolsTabIcon } from './app/tools-area'
 import type { ToastState } from './app/turn-composer'
 import { WorkspacePaneToggleIcon } from './app/workspace-panel'
 import { SAME_ORIGIN_MACHINE_ID, useMachineApi } from './client/machine-scope'
+import { useWorkbenchHost } from './host/workbench-host'
 import { AreaView } from './layout/area-view'
 import {
   AREA_MAX_PANES,
@@ -64,6 +65,7 @@ import {
   activeTab,
   addTab,
   closePane,
+  closeTab,
   createArea,
   defaultIdFactory,
   focusedPane,
@@ -95,9 +97,9 @@ function PlaceholderPage({ title }: { title: string }) {
   )
 }
 
-/** Project recorded on the current `/` history entry by the URL sync; null means home (no Project). */
-function historyProjectId(): string | null {
-  const projectId = (history.state as { projectId?: unknown } | null)?.projectId
+/** Project recorded on a `/` history entry by the URL sync; null means home (no Project). */
+function historyProjectId(state: unknown): string | null {
+  const projectId = (state as { projectId?: unknown } | null)?.projectId
   return typeof projectId === 'string' ? projectId : null
 }
 
@@ -111,12 +113,19 @@ function sessionTab(projectId: string | null, sessionId: string | null): Session
 
 const MACHINE_TERMINAL_TAB_ID = 'machine-terminal'
 
+/** A tools area with its terminal tabs closed, for a host without terminals; null when nothing else is left. */
+function withoutTerminals(area: Area): Area | null {
+  let next: Area | null = area
+  for (const pane of panes(area.root)) for (const tab of pane.tabs) if (tab.kind === 'terminal' && next) next = closeTab(next, pane.id, tab.id)
+  return next
+}
+
 /**
  * The tab's remembered tools area, or Files and Changes. Opening the page with `?terminal=1` also shows the machine
  * terminal, added to the focused tools pane when the remembered layout has none.
  */
-function initialToolsArea(stored: Area | null, withTerminal: boolean): Area {
-  let area = stored
+function initialToolsArea(stored: Area | null, withTerminal: boolean, terminalAvailable: boolean): Area {
+  let area = stored && !terminalAvailable ? withoutTerminals(stored) : stored
   if (!area) {
     const files = createArea('tools', { kind: 'files', id: 'files' })
     const withChanges = addTab(files, files.focusedPaneId, { kind: 'changes', id: 'changes' }) ?? files
@@ -133,8 +142,10 @@ function initialToolsArea(stored: Area | null, withTerminal: boolean): Area {
 
 function WorkspaceShell() {
   const api = useMachineApi()
+  const host = useWorkbenchHost()
+  const navigation = host.navigation
   const queryClient = useQueryClient()
-  const [activeAppNav, setActiveAppNav] = useState<AppNavKey>(appNavKeyFromPath)
+  const [activeAppNav, setActiveAppNav] = useState<AppNavKey>(() => appNavKeyFromPath(navigation.location()))
   const [terminalConnected, setTerminalConnected] = useState(false)
   const settingsQuery = useQuery({
     queryKey: ['settings'],
@@ -155,8 +166,9 @@ function WorkspaceShell() {
   // This browser tab's remembered layout, read once; every part that does not validate falls back to its default.
   const [storedLayout] = useState(readWorkbenchLayout)
   // Tools area (Files, Changes, the machine terminal). It collapses rather than unmounts, so its tabs keep their state.
-  const [toolsOpen, setToolsOpen] = useState(() => terminalOpenFromLocation() || (storedLayout.toolsOpen ?? false))
-  const [toolsArea, setToolsArea] = useState<Area>(() => initialToolsArea(storedLayout.tools, terminalOpenFromLocation()))
+  const [terminalRequested] = useState(() => host.terminal && terminalOpenFromLocation(navigation.location()))
+  const [toolsOpen, setToolsOpen] = useState(() => terminalRequested || (storedLayout.toolsOpen ?? false))
+  const [toolsArea, setToolsArea] = useState<Area>(() => initialToolsArea(storedLayout.tools, terminalRequested, host.terminal))
   const toolsPanelRef = usePanelRef()
   // On a narrow screen the open tools area is an icon bar; the area itself shows as an overlay while this is set.
   const [toolsOverlayOpen, setToolsOverlayOpen] = useState(false)
@@ -225,7 +237,7 @@ function WorkspaceShell() {
   mainAreaRef.current = mainArea
   // A restored layout waits for the URL's session to resolve before the selection drives the focused pane, so the
   // empty selection of the first render does not wipe the restored pane. Ends with the first resolution or selection.
-  const restoringFocusedPaneRef = useRef(storedLayout.main !== null && sessionLocationFromPath() !== null)
+  const restoringFocusedPaneRef = useRef(storedLayout.main !== null && sessionLocationFromPath(navigation.location().pathname) !== null)
   // Last known summaries, so a pane that is not focused can still title itself when its session is not in the rail cache.
   const knownSessionsRef = useRef(new Map<string, SessionSummary>())
   const knownProjectsRef = useRef(new Map<string, ProjectSummary>())
@@ -266,15 +278,14 @@ function WorkspaceShell() {
   const openSessionsKey = openSessions.map(({ projectId, sessionId }) => `${projectId}\0${sessionId}`).join('\n')
   const currentChatPath = chatPath(selectedSessionId ? { sessionId: selectedSessionId, turnId: urlTurnId } : null)
   useEffect(() => {
-    void applyLocationSessionRef.current(sessionLocationFromPath())
-    function syncLocation() {
-      const nav = appNavKeyFromPath()
+    void applyLocationSessionRef.current(sessionLocationFromPath(navigation.location().pathname))
+    return navigation.onPop(() => {
+      const location = navigation.location()
+      const nav = appNavKeyFromPath(location)
       setActiveAppNav(nav)
-      if (nav === 'chat') void applyLocationSessionRef.current(sessionLocationFromPath())
-    }
-    window.addEventListener('popstate', syncLocation)
-    return () => window.removeEventListener('popstate', syncLocation)
-  }, [])
+      if (nav === 'chat') void applyLocationSessionRef.current(sessionLocationFromPath(location.pathname))
+    })
+  }, [navigation])
   // Runs after every render: user navigation pushes, derived selection changes (reconcile, jump to latest,
   // failed or superseded URL resolution) replace so history only holds places the user navigated to.
   // `/` entries record the selected Project so back/forward tells home apart from a pending new session.
@@ -284,19 +295,20 @@ function WorkspaceShell() {
     const push = pushNextUrlRef.current
     pushNextUrlRef.current = false
     const state = currentChatPath === '/' ? { projectId: selectedProjectId } : null
-    if (window.location.pathname === currentChatPath) {
-      if (state && historyProjectId() !== state.projectId) history.replaceState(state, '', window.location.href)
+    const location = navigation.location()
+    if (location.pathname === currentChatPath) {
+      if (state && historyProjectId(location.state) !== state.projectId) navigation.replace(`${location.pathname}${location.search}${location.hash}`, state)
       return
     }
-    history[push ? 'pushState' : 'replaceState'](state, '', `${currentChatPath}${window.location.search}`)
+    navigation[push ? 'push' : 'replace'](`${currentChatPath}${location.search}`, state)
   })
   useEffect(() => {
-    if (activeAppNav !== 'settings' || window.location.hash !== '#settings-account-heading') return
+    if (activeAppNav !== 'settings' || navigation.location().hash !== '#settings-account-heading') return
     requestAnimationFrame(() => document.getElementById('settings-account-heading')?.scrollIntoView({ block: 'start' }))
-  }, [activeAppNav])
+  }, [activeAppNav, navigation])
   function navigateAppNav(nextNav: AppNavKey) {
     if (nextNav === 'chat') beginNewConversation()
-    history.pushState(null, '', appNavPath(nextNav))
+    navigation.push(appNavPath(nextNav))
     setActiveAppNav(nextNav)
   }
 
@@ -325,6 +337,7 @@ function WorkspaceShell() {
 
   /** The machine terminal is a single tools tab; opening it again just shows it. */
   function openTerminal() {
+    if (!host.terminal) return
     setActiveAppNav('chat')
     setToolsArea((current) => {
       const existing = panes(current.root)
@@ -625,12 +638,11 @@ function WorkspaceShell() {
   useEffect(() => {
     // Keep the previous tab title while the selection is still resolving.
     if (pageTitleLoading) return
-    document.title = pageTitle ? `${pageTitle} · Cotta` : 'Cotta'
-  }, [pageTitle, pageTitleLoading])
+    host.setTitle(pageTitle ? `${pageTitle} · Cotta` : 'Cotta')
+  }, [host, pageTitle, pageTitleLoading])
   useEffect(() => {
-    const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
-    if (icon) icon.href = faviconHref(selectedTabStatus)
-  }, [selectedTabStatus])
+    host.setStatusIcon(selectedTabStatus)
+  }, [host, selectedTabStatus])
   // When the focused session becomes available a new selection intent begins, superseding in-flight selection
   // resolutions and clearing the just-created guard. (The runtime itself is ensured by the session pane.)
   useEffect(() => {
@@ -798,7 +810,7 @@ function WorkspaceShell() {
   applyLocationSessionRef.current = async (location) => {
     if (!location) {
       // Back/forward to `/` restores the Project recorded on that entry: none is home, otherwise a pending new session.
-      const projectId = historyProjectId()
+      const projectId = historyProjectId(navigation.location().state)
       if (currentChatPath === '/' && projectId === selectedProjectId) return
       beginSelectionIntent()
       setSelectedRailContext(null)
@@ -1057,7 +1069,7 @@ function WorkspaceShell() {
   }
 
   function handleOpenAccount() {
-    history.pushState(null, '', `${appNavPath('settings')}#settings-account-heading`)
+    navigation.push(`${appNavPath('settings')}#settings-account-heading`)
     setActiveAppNav('settings')
     requestAnimationFrame(() => document.getElementById('settings-account-heading')?.scrollIntoView({ block: 'start' }))
   }
@@ -1332,7 +1344,7 @@ function WorkspaceShell() {
           }
           projectsContent={<RailPanesProvider value={railPanes}>{projectsContent}</RailPanesProvider>}
           onNavigate={navigateAppNav}
-          onOpenTerminal={toggleTerminal}
+          onOpenTerminal={host.terminal ? toggleTerminal : undefined}
           onExpandSidebar={expandAppSidebar}
           onOpenAccount={handleOpenAccount}
           onOpenSearch={() => setSearchOpen(true)}

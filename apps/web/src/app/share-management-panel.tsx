@@ -2,11 +2,8 @@ import type { ShareSummary } from '@cotta/shared'
 import { useQuery } from '@tanstack/react-query'
 import { useRef, useState } from 'react'
 import { useMachineApi } from '../client/machine-scope'
+import { useWorkbenchHost } from '../host/workbench-host'
 import { ProjectFolderIcon } from './session-history'
-
-function shareUrl(token: string): string {
-  return `${window.location.origin}/share/${token}`
-}
 
 /** Coarse relative age ("just now", "5m ago", "3d ago"); hover shows the absolute time. */
 function relativeAge(ms: number): string {
@@ -23,6 +20,7 @@ type OpenTurn = (sessionId: string, turnId: string) => void
 
 function ShareRow({ share, onRevoked, onOpenTurn }: { share: ShareSummary; onRevoked: (token: string) => void; onOpenTurn: OpenTurn }) {
   const api = useMachineApi()
+  const host = useWorkbenchHost()
   const dialogRef = useRef<HTMLDialogElement | null>(null)
   const [revoking, setRevoking] = useState(false)
 
@@ -71,7 +69,7 @@ function ShareRow({ share, onRevoked, onOpenTurn }: { share: ShareSummary; onRev
           shared {relativeAge(share.createdAtMs)}
         </span>
         {/* biome-ignore lint/a11y/useAnchorContent: icon-only link; aria-label="Open share page" is the accessible name */}
-        <a className="timeline-action-button" href={shareUrl(share.token)} target="_blank" rel="noreferrer noopener" aria-label="Open share page" data-tooltip="Open share page">
+        <a className="timeline-action-button" href={host.shareUrl(share.token)} target="_blank" rel="noreferrer noopener" aria-label="Open share page" data-tooltip="Open share page">
           <svg viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
             <circle cx="15" cy="4.5" r="2.2" />
             <circle cx="5" cy="10" r="2.2" />

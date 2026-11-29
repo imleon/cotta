@@ -22,17 +22,19 @@ export function appNavPath(key: AppNavKey): string {
   return APP_NAV_ITEMS.find((item) => item.key === key)?.path ?? '/'
 }
 
-export function appNavKeyFromPath(): AppNavKey {
-  if (sessionLocationFromPath()) return 'chat'
-  const pathKey = APP_NAV_ITEMS.find((item) => item.path === window.location.pathname)?.key
+type PathLocation = { pathname: string; search: string; hash: string }
+
+export function appNavKeyFromPath(location: PathLocation): AppNavKey {
+  if (sessionLocationFromPath(location.pathname)) return 'chat'
+  const pathKey = APP_NAV_ITEMS.find((item) => item.path === location.pathname)?.key
   if (pathKey) return pathKey
-  const hashKey = window.location.pathname === '/' ? window.location.hash.slice(1) : ''
+  const hashKey = location.pathname === '/' ? location.hash.slice(1) : ''
   return APP_NAV_ITEMS.some((item) => item.key === hashKey) ? (hashKey as AppNavKey) : 'chat'
 }
 
 export type SessionLocation = { sessionId: string; turnId: string | null }
 
-export function sessionLocationFromPath(pathname = window.location.pathname): SessionLocation | null {
+export function sessionLocationFromPath(pathname: string): SessionLocation | null {
   const match = /^\/s\/([^/]+)(?:\/([^/]+))?\/?$/.exec(pathname)
   if (!match) return null
   try {
@@ -47,8 +49,8 @@ export function chatPath(location: SessionLocation | null): string {
   return `/s/${encodeURIComponent(location.sessionId)}${location.turnId ? `/${encodeURIComponent(location.turnId)}` : ''}`
 }
 
-export function terminalOpenFromLocation(): boolean {
-  return (window.location.pathname === '/' || sessionLocationFromPath() !== null) && new URLSearchParams(window.location.search).get('terminal') === '1'
+export function terminalOpenFromLocation(location: PathLocation): boolean {
+  return (location.pathname === '/' || sessionLocationFromPath(location.pathname) !== null) && new URLSearchParams(location.search).get('terminal') === '1'
 }
 
 function AppNavIcon({ itemKey }: { itemKey: AppNavKey | 'terminal' }) {
@@ -149,7 +151,8 @@ type AppSidebarProps = {
   createMenu: ReactNode
   projectsContent: ReactNode
   onNavigate: (nav: AppNavKey) => void
-  onOpenTerminal: () => void
+  /** Absent when the host has no terminal; the Terminal entry is then not shown. */
+  onOpenTerminal?: () => void
   onExpandSidebar: () => void
   onOpenAccount: () => void
   onOpenSearch: () => void
@@ -229,25 +232,27 @@ export function AppSidebar({
               </a>
             )
           })}
-          <button
-            className={`app-sidebar-quick-nav-link ${terminalOpen ? 'active' : ''}`}
-            type="button"
-            onClick={onOpenTerminal}
-            aria-pressed={terminalOpen}
-            aria-controls="terminal-panel"
-            aria-label="Terminal"
-            title="Terminal"
-          >
-            <span className="app-nav-icon" aria-hidden="true">
-              <AppNavIcon itemKey="terminal" />
-            </span>
-            {terminalConnected ? (
-              <span className="app-sidebar-terminal-badge" role="img" aria-label="1 connected terminal">
-                1
+          {onOpenTerminal ? (
+            <button
+              className={`app-sidebar-quick-nav-link ${terminalOpen ? 'active' : ''}`}
+              type="button"
+              onClick={onOpenTerminal}
+              aria-pressed={terminalOpen}
+              aria-controls="terminal-panel"
+              aria-label="Terminal"
+              title="Terminal"
+            >
+              <span className="app-nav-icon" aria-hidden="true">
+                <AppNavIcon itemKey="terminal" />
               </span>
-            ) : null}
-            <span className="app-sidebar-quick-nav-label">Terminal</span>
-          </button>
+              {terminalConnected ? (
+                <span className="app-sidebar-terminal-badge" role="img" aria-label="1 connected terminal">
+                  1
+                </span>
+              ) : null}
+              <span className="app-sidebar-quick-nav-label">Terminal</span>
+            </button>
+          ) : null}
           <button className="app-sidebar-quick-nav-link" type="button" onClick={onOpenStats} aria-label="Stats" title="Stats">
             <span className="app-nav-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" data-icon="InsertChartOutlined" aria-hidden="true">

@@ -52,7 +52,8 @@ export function machineSessionKey(machineId: string, sessionId: string): string 
 export type MachineStatus = 'online' | 'connecting' | 'offline' | 'attention'
 
 /** A machine the workbench lists. Only a machine with a scope (it has connected) has projects and panes. */
-export type WorkbenchMachine = { id: string; label: string; status: MachineStatus; scope: MachineScope | null }
+/** `detail`: more about it, shown on hover (a direct machine's address). */
+export type WorkbenchMachine = { id: string; label: string; detail?: string; status: MachineStatus; scope: MachineScope | null }
 
 export type MachineDirectory = {
   machines: readonly WorkbenchMachine[]

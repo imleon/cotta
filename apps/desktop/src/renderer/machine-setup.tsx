@@ -1,5 +1,5 @@
-import { type FormEvent, useState } from 'react'
-import type { MachineAction, MachineState, MachineSummary } from '../shared/machines'
+import { type FormEvent, useEffect, useState } from 'react'
+import type { CloudAccountState, CottaDesktopBridge, MachineAction, MachineState, MachineSummary } from '../shared/machines'
 
 type Props = {
   machine: MachineSummary
@@ -18,6 +18,14 @@ export function MachineSetup({ machine, act, remove, openExternal, connectWithou
       <section className="desktop-setup-card" aria-live="polite">
         <h1>Cotta on {machine.kind === 'local' ? 'this Mac' : <span className="mono-title">{machine.label}</span>}</h1>
         <Step state={machine.state} name={name} remote={machine.kind === 'ssh'} act={act} openExternal={openExternal} />
+        {machine.kind === 'direct' && machine.address && machine.state.phase !== 'awaiting_connect' ? (
+          <>
+            <p className="muted">
+              Reached directly at <span className="mono">{machine.address}</span>.
+            </p>
+            <CloudAccountPanel purpose="follow" />
+          </>
+        ) : null}
         {machine.kind === 'ssh' && machine.state.phase === 'error' && connectWithoutSsh ? (
           <>
             <p className="muted">
@@ -249,8 +257,60 @@ export function AddMachine({
             Connect without SSH
           </button>
         </div>
+        <CloudAccountPanel purpose="add" />
       </form>
     </main>
+  )
+}
+
+declare global {
+  interface Window {
+    cottaDesktop: CottaDesktopBridge
+  }
+}
+
+const desktop = window.cottaDesktop
+
+/** The Cotta account sign-in, which lets machines added without SSH follow their address when it changes. */
+export function CloudAccountPanel({ purpose }: { purpose: 'follow' | 'add' }) {
+  const [account, setAccount] = useState<CloudAccountState | null>(null)
+  useEffect(() => {
+    const unsubscribe = desktop.onCloudAccount(setAccount)
+    void desktop.cloudAccount().then(setAccount)
+    return unsubscribe
+  }, [])
+  if (!account) return null
+  if (account.status === 'signed_in')
+    return (
+      <p className="muted">
+        Signed in to Cotta as <strong>{account.githubLogin}</strong>
+        {purpose === 'follow' ? ': when the address changes, this Mac follows it.' : '.'}{' '}
+        <button type="button" className="link inline" onClick={() => void desktop.cloudSignOut()}>
+          Sign out
+        </button>
+      </p>
+    )
+  if (account.status === 'signing_in')
+    return (
+      <p className="muted">
+        Finish signing in in your browser…{' '}
+        <button type="button" className="link inline" onClick={() => void desktop.cancelCloudSignIn()}>
+          Cancel
+        </button>
+      </p>
+    )
+  return (
+    <>
+      <p className="muted">
+        {purpose === 'follow'
+          ? 'If its address changes, this Mac can follow it when signed in to your Cotta account (where the machine reports its address).'
+          : 'Machines added without SSH follow their address when it changes once this Mac is signed in to your Cotta account.'}{' '}
+        <button type="button" className="link inline" onClick={() => void desktop.cloudSignIn()}>
+          Sign in
+        </button>
+      </p>
+      {account.error ? <p className="error">{account.error}</p> : null}
+    </>
   )
 }
 

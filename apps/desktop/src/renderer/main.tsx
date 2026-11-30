@@ -14,16 +14,10 @@ import {
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { StrictMode, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { type CottaDesktopBridge, LOCAL_MACHINE_ID, type MachineSummary, machinePrefix } from '../shared/machines'
+import { LOCAL_MACHINE_ID, type MachineSummary, machinePrefix } from '../shared/machines'
 import { AddMachine, MachineSetup, sshHost } from './machine-setup'
 import '@cotta/ui/styles.css'
 import './desktop.css'
-
-declare global {
-  interface Window {
-    cottaDesktop: CottaDesktopBridge
-  }
-}
 
 const desktop = window.cottaDesktop
 const ADD_MACHINE = 'add'
@@ -111,13 +105,17 @@ function App() {
   // A machine opened from the sidebar (its setup or connection state), or adding one.
   const [opened, setOpened] = useState<string | null>(null)
   // A machine that connects while its setup is open goes to the workbench: its projects are in its sidebar section.
+  // One opened while already connected (its details) stays open.
   const openedReady = machines.some((machine) => machine.id === opened && machine.state.phase === 'ready')
+  const openedWasReady = useRef<{ id: string | null; ready: boolean }>({ id: null, ready: false })
   useEffect(() => {
-    if (openedReady) setOpened(null)
-  }, [openedReady])
+    const previous = openedWasReady.current
+    openedWasReady.current = { id: opened, ready: openedReady }
+    if (openedReady && previous.id === opened && !previous.ready) setOpened(null)
+  }, [opened, openedReady])
   const directory = useMemo<MachineDirectory>(
     () => ({
-      machines: machines.map((machine) => ({ id: machine.id, label: machineLabel(machine), status: statusOf(machine), scope: scopes.get(machine.id) ?? null })),
+      machines: machines.map((machine) => ({ id: machine.id, label: machineLabel(machine), detail: machine.address, status: statusOf(machine), scope: scopes.get(machine.id) ?? null })),
       onOpenMachine: setOpened,
       onAddMachine: () => setOpened(ADD_MACHINE),
     }),

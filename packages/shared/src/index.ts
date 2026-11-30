@@ -1833,7 +1833,8 @@ export type DirectPairRequest = z.infer<typeof directPairRequestSchema>
 
 export const directPairResponseSchema = z.object({
   clientId: z.string(),
-  machine: z.object({ machineId: z.string().nullable(), publicKey: z.string(), fingerprint: z.string() }),
+  /** `name`: the machine's host name, what the client calls it until the user's account says otherwise. */
+  machine: z.object({ machineId: z.string().nullable(), publicKey: z.string(), fingerprint: z.string(), name: z.string().max(255).optional() }),
   proof: z.string(),
 })
 export type DirectPairResponse = z.infer<typeof directPairResponseSchema>

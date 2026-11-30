@@ -43,10 +43,15 @@ export type MachineAction = 'retry' | 'trust_host' | 'install' | 'start' | 'regi
 export type MachineSummary = {
   id: string
   kind: 'local' | 'ssh' | 'direct'
-  /** What the user calls it: "This Mac", the SSH destination, or the address (direct) as entered. */
+  /** What the user calls it: "This Mac", the SSH destination; a direct machine's name (or its address until known). */
   label: string
+  /** Direct machines: where this app reaches it now (`host:port`), which follows the machine when it moves. */
+  address?: string
   state: MachineState
 }
+
+/** This app's sign-in to the user's Cotta account, used to follow direct machines to their new addresses. */
+export type CloudAccountState = { status: 'signed_out'; error: string | null } | { status: 'signing_in' } | { status: 'signed_in'; githubLogin: string }
 
 /** What the preload exposes to the page as `window.cottaDesktop`. */
 export type CottaDesktopBridge = {
@@ -58,6 +63,12 @@ export type CottaDesktopBridge = {
   /** Adds a machine reached directly at `address` (`host` or `host:port`), for one this Mac cannot reach over SSH. */
   addDirectMachine(address: string): Promise<{ id: string } | { error: string }>
   removeMachine(machineId: string): Promise<void>
+  cloudAccount(): Promise<CloudAccountState>
+  onCloudAccount(listener: (state: CloudAccountState) => void): () => void
+  /** Signs in through the browser; resolves when done (or cancelled with `cancelCloudSignIn`). */
+  cloudSignIn(): Promise<void>
+  cancelCloudSignIn(): Promise<void>
+  cloudSignOut(): Promise<void>
   /** Opens an http(s) URL in the user's browser. */
   openExternal(url: string): Promise<void>
 }

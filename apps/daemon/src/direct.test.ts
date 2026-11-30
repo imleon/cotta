@@ -219,7 +219,11 @@ describe('DirectListener', () => {
     const app = new Hono()
     app.get('/where', (c) => c.text((c.env as { direct?: boolean }).direct ? 'direct' : 'local'))
     let address: string | null = '127.0.0.1'
+    let changes = 0
     const listener = new DirectListener({
+      onChange: () => {
+        changes += 1
+      },
       app,
       settings,
       certificate: () => certificate,
@@ -256,6 +260,8 @@ describe('DirectListener', () => {
     await listener.reconcile()
     expect(listener.current()).toBeNull()
     expect(readDirectStatus(settings)).toMatchObject({ url: null, error: null })
+    // Listening, paused, listening again, off: each told at once (the heartbeat reports it without waiting).
+    expect(changes).toBe(4)
   })
 
   it('pairs over TLS end to end: the client pins what it saw, the daemon trusts the client', async () => {

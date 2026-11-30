@@ -1,8 +1,9 @@
 import { randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import type { CloudMachine } from '@cotta/shared/cloud-protocol'
 import { LOCAL_MACHINE_ID, type MachineSummary } from '../shared/machines.js'
-import { DirectMachineConnection, parseDirectAddress, type SavedDirectMachine } from './direct-connection.js'
+import { DirectMachineConnection, type DirectPin, directOrigin, parseDirectAddress, type SavedDirectMachine } from './direct-connection.js'
 import { type DaemonStatus, MachineConnection, type MachineConnectionOptions } from './machine-connection.js'
 import { type HostCheck, manualInstallCommand, Ssh, type SshOptions, validDestination } from './ssh.js'
 
@@ -17,12 +18,27 @@ export type MachineDirectoryOptions = {
   shared: Pick<MachineConnectionOptions, 'identity' | 'openExternal' | 'fetch' | 'now' | 'clientName' | 'pollIntervalMs' | 'reconnectDelaysMs'>
   /** The daemon release SSH machines install: the one this app bundles, so every machine runs the same version. */
   daemonVersion: string
+  /** The user's account's machines (null when signed out or unreachable): where direct machines are now, their names. */
+  cloudMachines?: () => Promise<CloudMachine[] | null>
   /** For tests: how SSH runs. */
   ssh?: Partial<Pick<SshOptions, 'sshCommand' | 'sshKeygenCommand' | 'spawn' | 'userKnownHostsFile'>>
 }
 
 type Connection = MachineConnection | DirectMachineConnection
-type Entry = { summary: Omit<MachineSummary, 'state'>; connection: Connection; close(): void }
+type Entry = { summary: () => Omit<MachineSummary, 'state'>; connection: Connection; close(): void }
+
+/** The account's record of a paired machine: same machine key. */
+function cloudRecordFor(machines: readonly CloudMachine[], pin: DirectPin): CloudMachine | undefined {
+  return machines.find((machine) => machine.fingerprint === pin.machineFingerprint)
+}
+
+/** Where the account says a paired machine listens now: an address showing the certificate this app pinned. */
+export function cloudAddressFor(machines: readonly CloudMachine[], pin: DirectPin): { host: string; port: number } | null {
+  const address = cloudRecordFor(machines, pin)?.addresses.find((candidate) => candidate.certificateFingerprint === pin.certificateFingerprint)
+  if (!address) return null
+  const url = new URL(address.url)
+  return { host: url.hostname.replace(/^\[|\]$/g, ''), port: Number(url.port) || 443 }
+}
 
 /**
  * The machines this app connects to: this Mac, and the SSH machines the user added (kept in `machines.json`). Each
@@ -33,7 +49,7 @@ export class MachineDirectory {
   private readonly listeners = new Set<(machines: MachineSummary[]) => void>()
 
   constructor(private readonly options: MachineDirectoryOptions) {
-    this.add({ summary: { id: LOCAL_MACHINE_ID, kind: 'local', label: 'This Mac' }, connection: options.local, close: () => {} })
+    this.add({ summary: () => ({ id: LOCAL_MACHINE_ID, kind: 'local', label: 'This Mac' }), connection: options.local, close: () => {} })
     const saved = this.readList()
     for (const machine of saved.ssh) this.add(this.sshEntry(machine))
     this.direct = new Map(saved.direct.map((machine) => [machine.id, machine]))
@@ -60,21 +76,38 @@ export class MachineDirectory {
   }
 
   private save(): void {
-    const ssh = [...this.entries.values()].filter((entry) => entry.summary.kind === 'ssh').map((entry) => ({ id: entry.summary.id, destination: entry.summary.label }))
+    const ssh = [...this.entries.values()]
+      .map((entry) => entry.summary())
+      .filter((summary) => summary.kind === 'ssh')
+      .map((summary) => ({ id: summary.id, destination: summary.label }))
     const direct = [...this.direct.values()]
     mkdirSync(dirname(this.listFile), { recursive: true, mode: 0o700 })
     writeFileSync(this.listFile, `${JSON.stringify({ ssh, direct }, null, 2)}\n`, { mode: 0o600 })
   }
 
   private directEntry(id: string): Entry {
-    const machine = this.direct.get(id) as SavedDirectMachine
-    const label = machine.port === 3443 ? machine.host : `${machine.host}:${machine.port}`
+    const saved = () => this.direct.get(id) as SavedDirectMachine
+    const address = () => {
+      const machine = saved()
+      return machine.port === 3443 ? machine.host : `${machine.host}:${machine.port}`
+    }
+    const label = () => saved().name ?? address()
+    const cloudMachines = this.options.cloudMachines
     const connection = new DirectMachineConnection({
-      saved: () => this.direct.get(id) as SavedDirectMachine,
+      saved,
       save: (updated) => {
+        const before = this.direct.get(id)
         this.direct.set(id, updated)
         this.save()
+        // A new name or address shows at once; a state change emits on its own.
+        if (before?.name !== updated.name || before?.host !== updated.host || before?.port !== updated.port) this.emit()
       },
+      locate: cloudMachines
+        ? async (pin) => {
+            const machines = await cloudMachines()
+            return machines ? cloudAddressFor(machines, pin) : null
+          }
+        : undefined,
       identity: this.options.shared.identity,
       daemonVersion: this.options.daemonVersion,
       label,
@@ -83,7 +116,11 @@ export class MachineDirectory {
       probe: { intervalMs: 5000, timeoutMs: 4000 },
       reconnectDelaysMs: this.options.shared.reconnectDelaysMs,
     })
-    return { summary: { id, kind: 'direct', label }, connection, close: () => connection.dispose() }
+    return {
+      summary: () => ({ id, kind: 'direct', label: label(), address: directOrigin(saved().host, saved().port).replace(/^https:\/\//, '') }),
+      connection,
+      close: () => connection.dispose(),
+    }
   }
 
   /** Adds a machine reached directly at `host[:port]` and shows the command to run on it. */
@@ -103,7 +140,7 @@ export class MachineDirectory {
   }
 
   private add(entry: Entry): void {
-    this.entries.set(entry.summary.id, entry)
+    this.entries.set(entry.summary().id, entry)
     entry.connection.subscribe(() => this.emit())
   }
 
@@ -146,11 +183,11 @@ export class MachineDirectory {
         return tunnel.open(port)
       },
     })
-    return { summary: { id: saved.id, kind: 'ssh', label: saved.destination }, connection, close: () => tunnel.close() }
+    return { summary: () => ({ id: saved.id, kind: 'ssh', label: saved.destination }), connection, close: () => tunnel.close() }
   }
 
   list(): MachineSummary[] {
-    return [...this.entries.values()].map((entry) => ({ ...entry.summary, state: entry.connection.current() }))
+    return [...this.entries.values()].map((entry) => ({ ...entry.summary(), state: entry.connection.current() }))
   }
 
   get(id: string): Connection | undefined {
@@ -171,8 +208,8 @@ export class MachineDirectory {
   addSsh(destination: string): { id: string } | { error: string } {
     const trimmed = destination.trim()
     if (!validDestination(trimmed)) return { error: 'Enter an SSH host: a ~/.ssh/config alias, user@host, or ssh://user@host:port.' }
-    const existing = [...this.entries.values()].find((entry) => entry.summary.kind === 'ssh' && entry.summary.label === trimmed)
-    if (existing) return { id: existing.summary.id }
+    const existing = [...this.entries.values()].map((entry) => entry.summary()).find((summary) => summary.kind === 'ssh' && summary.label === trimmed)
+    if (existing) return { id: existing.id }
     const id = `ssh-${randomBytes(6).toString('base64url')}`
     const entry = this.sshEntry({ id, destination: trimmed })
     this.add(entry)
@@ -188,12 +225,35 @@ export class MachineDirectory {
    */
   remove(id: string): void {
     const entry = this.entries.get(id)
-    if (entry?.summary.kind !== 'ssh' && entry?.summary.kind !== 'direct') return
+    const kind = entry?.summary().kind
+    if (!entry || (kind !== 'ssh' && kind !== 'direct')) return
     entry.connection.dispose()
     entry.close()
     this.entries.delete(id)
     this.direct.delete(id)
     rmSync(join(this.options.dataDir, 'machines', `${id}.json`), { force: true })
+    this.save()
+    this.emit()
+  }
+
+  /**
+   * Takes the names (and addresses, for machines not connected now) the user's account has for paired direct machines.
+   * A connected machine keeps its address: it moves only when it stops answering there.
+   */
+  async syncFromCloud(): Promise<void> {
+    const machines = await this.options.cloudMachines?.()
+    if (!machines) return
+    for (const [id, machine] of this.direct) {
+      if (!machine.pin) continue
+      const record = cloudRecordFor(machines, machine.pin)
+      if (!record) continue
+      const connected = this.entries.get(id)?.connection.current().phase === 'ready'
+      const moved = connected ? null : cloudAddressFor(machines, machine.pin)
+      const updated = { ...machine, name: record.name, ...(moved ?? {}) }
+      if (updated.name === machine.name && updated.host === machine.host && updated.port === machine.port) continue
+      this.direct.set(id, updated)
+      if (moved && (moved.host !== machine.host || moved.port !== machine.port)) void this.entries.get(id)?.connection.act('retry')
+    }
     this.save()
     this.emit()
   }

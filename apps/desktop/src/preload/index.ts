@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import type { CottaDesktopBridge, MachineSummary } from '../shared/machines.js'
+import type { CloudAccountState, CottaDesktopBridge, MachineSummary } from '../shared/machines.js'
 
 // The page's only way to the host: a few named calls, no Node, no raw IPC.
 const bridge: CottaDesktopBridge = {
@@ -14,6 +14,15 @@ const bridge: CottaDesktopBridge = {
   addDirectMachine: (address) => ipcRenderer.invoke('machines:add-direct', address),
   removeMachine: (machineId) => ipcRenderer.invoke('machines:remove', machineId),
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
+  cloudAccount: () => ipcRenderer.invoke('cloud:state'),
+  onCloudAccount(listener) {
+    const handler = (_event: unknown, state: CloudAccountState) => listener(state)
+    ipcRenderer.on('cloud:changed', handler)
+    return () => ipcRenderer.removeListener('cloud:changed', handler)
+  },
+  cloudSignIn: () => ipcRenderer.invoke('cloud:sign-in'),
+  cancelCloudSignIn: () => ipcRenderer.invoke('cloud:cancel-sign-in'),
+  cloudSignOut: () => ipcRenderer.invoke('cloud:sign-out'),
 }
 
 contextBridge.exposeInMainWorld('cottaDesktop', bridge)

@@ -5,7 +5,17 @@ import { clientAuthMessageText, directPairProofText } from '@cotta/shared'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { MachineState } from '../shared/machines.js'
 import { type ClientIdentity, clientIdForKey } from './client-identity.js'
-import { CertificateMismatchError, DirectMachineConnection, directCommands, pairDirect, parseDirectAddress, peerFingerprint, pinnedFetch, type SavedDirectMachine } from './direct-connection.js'
+import {
+  CertificateMismatchError,
+  DirectMachineConnection,
+  type DirectMachineOptions,
+  directCommands,
+  pairDirect,
+  parseDirectAddress,
+  peerFingerprint,
+  pinnedFetch,
+  type SavedDirectMachine,
+} from './direct-connection.js'
 import { CERT_A, CERT_B } from './test-certificates.js'
 
 const servers: Server[] = []
@@ -139,7 +149,7 @@ describe('pairDirect', () => {
 })
 
 describe('DirectMachineConnection', () => {
-  function connection(port: number, saved: Partial<SavedDirectMachine> = {}) {
+  function connection(port: number, saved: Partial<SavedDirectMachine> = {}, locate?: DirectMachineOptions['locate']) {
     let stored: SavedDirectMachine = { id: 'direct-test', host: '127.0.0.1', port, ...saved }
     const states: MachineState[] = []
     const client = identity()
@@ -153,11 +163,12 @@ describe('DirectMachineConnection', () => {
       label: 'test machine',
       clientName: 'Test',
       pairPollMs: 50,
+      locate,
       reconnectDelaysMs: [60_000],
     })
     created.subscribe((state) => states.push(state))
     connections.push(created)
-    return { created, states, stored: () => stored }
+    return { created, states, client, stored: () => stored }
   }
   const until = async (check: () => boolean) => {
     for (let waited = 0; waited < 5000 && !check(); waited += 20) await new Promise((resolve) => setTimeout(resolve, 20))
@@ -190,6 +201,38 @@ describe('DirectMachineConnection', () => {
     await created.refresh()
     expect(created.current()).toMatchObject({ phase: 'error', message: expect.stringContaining('different certificate') })
     expect(other.requests()).toBe(0)
+  })
+
+  it('moves to where the account says the machine is now, when it stops answering where it was', async () => {
+    const moved = await fakeDaemon(CERT_A, { codes: ['m'.repeat(22)] })
+    const gone = await fakeDaemon(CERT_A)
+    await new Promise((resolve) => servers.pop()?.close(resolve))
+    let asked = 0
+    const { created, client, stored } = connection(gone.port, {}, async () => {
+      asked += 1
+      return { host: '127.0.0.1', port: moved.port }
+    })
+    // Paired (where it is now); saved as last reached at the old port.
+    const paired = await pairDirect({ host: '127.0.0.1', port: moved.port, code: 'm'.repeat(22), identity: client, clientName: 'Test' })
+    if (paired.status !== 'paired') throw new Error('not paired')
+    Object.assign(stored(), { pin: paired.pin })
+    await created.refresh()
+    expect(asked).toBe(1)
+    expect(stored().port).toBe(moved.port)
+    expect(created.current()).toMatchObject({ phase: 'ready', machine: { daemonUrl: `https://127.0.0.1:${moved.port}` } })
+  })
+
+  it('stays where it is when the account knows no other address', async () => {
+    const gone = await fakeDaemon(CERT_A)
+    await new Promise((resolve) => servers.pop()?.close(resolve))
+    const { created, stored } = connection(
+      gone.port,
+      { pin: { certificateFingerprint: CERT_A.fingerprint, machinePublicKey: machine.publicKey, machineFingerprint: machine.fingerprint, machineId: 'm_test' } },
+      async () => null,
+    )
+    await created.refresh()
+    expect(stored().port).toBe(gone.port)
+    expect(created.current().phase).toBe('reconnecting')
   })
 
   it('keeps a pending code across restarts, and makes a new one on request', async () => {

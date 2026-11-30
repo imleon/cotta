@@ -13,6 +13,6 @@ export {
   useMachineApi,
   type WorkbenchMachine,
 } from './client/machine-scope'
-export { createPrefixedTransport, type CottaTransport } from './client/transport'
+export { type CottaTransport, createPrefixedTransport } from './client/transport'
 export { browserHost, browserNavigation, type HostLocation, type HostNavigation, memoryNavigation, useWorkbenchHost, type WorkbenchHost, WorkbenchHostProvider } from './host/workbench-host'
 export { WorkspaceShell } from './workbench'

@@ -63,7 +63,7 @@ export type MachineSectionHandle = {
 }
 
 export type MachineSectionProps = {
-  machine: { id: string; label: string; status: MachineStatus }
+  machine: { id: string; label: string; detail?: string; status: MachineStatus }
   /** Shows the machine as a node above its projects; off when the workbench has one machine. */
   showHeader: boolean
   /** The selection, while it is on this machine. */
@@ -461,14 +461,20 @@ export function MachineSection(props: MachineSectionProps) {
   return (
     <div className="machine-node" data-selected={isSelected ? 'true' : undefined}>
       <div className="machine-node-row">
-        <button type="button" className="machine-node-header" aria-expanded={expanded} onClick={() => setExpanded((open) => !open)} title={`${machine.label} (${STATUS_LABEL[machine.status]})`}>
+        <button
+          type="button"
+          className="machine-node-header"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((open) => !open)}
+          title={`${machine.label}${machine.detail ? ` · ${machine.detail}` : ''} (${STATUS_LABEL[machine.status]})`}
+        >
           <span className="machine-node-chevron" aria-hidden="true" data-open={expanded ? 'true' : 'false'} />
           <span className={`machine-node-status ${machine.status}`} aria-hidden="true" />
           <span className="machine-node-label">{machine.label}</span>
           <span className="sr-only">, {STATUS_LABEL[machine.status]}</span>
         </button>
-        {machine.status !== 'online' && props.onOpenMachine ? (
-          <button type="button" className="machine-node-action" onClick={props.onOpenMachine}>
+        {props.onOpenMachine ? (
+          <button type="button" className="machine-node-action" data-quiet={machine.status === 'online' ? 'true' : undefined} onClick={props.onOpenMachine}>
             Details
           </button>
         ) : null}

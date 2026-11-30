@@ -16,7 +16,7 @@ import ReactMarkdown from 'react-markdown'
 import { type CottaApi, TimelineSnapshotStaleError } from '../api'
 import { sessionQueryKeys } from '../app/session-query-refresh'
 import { useMachineApi } from '../client/machine-scope'
-import { type WorkbenchHost, useWorkbenchHost } from '../host/workbench-host'
+import { useWorkbenchHost, type WorkbenchHost } from '../host/workbench-host'
 import {
   AssistantResponseFrameView,
   CliStaticSparkIcon,

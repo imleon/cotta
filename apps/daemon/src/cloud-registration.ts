@@ -108,8 +108,20 @@ export async function registerMachine(input: { identity: MachineIdentity; cloudU
 }
 
 /** One signed heartbeat. Returns the HTTP status (0 when the cloud could not be reached). */
-export async function sendHeartbeat(input: { identity: MachineIdentity; record: MachineRecord; version: string; fetch?: typeof fetch; now?: () => number }): Promise<number> {
-  const body: MachineHeartbeatRequest = { timestampMs: (input.now ?? Date.now)(), version: input.version, platform: machinePlatform() }
+/** Where clients can reach this daemon directly, with the certificate they pin (see direct-listener). */
+export type DirectAddress = { url: string; certificateFingerprint: string }
+
+export async function sendHeartbeat(input: {
+  identity: MachineIdentity
+  record: MachineRecord
+  version: string
+  addresses?: () => DirectAddress[]
+  fetch?: typeof fetch
+  now?: () => number
+}): Promise<number> {
+  const addresses = input.addresses?.() ?? []
+  // Sent only when there are some, so a machine without direct connections sends what any cloud version accepts.
+  const body: MachineHeartbeatRequest = { timestampMs: (input.now ?? Date.now)(), version: input.version, platform: machinePlatform(), ...(addresses.length ? { addresses } : {}) }
   const text = JSON.stringify(body)
   const signature = input.identity.sign(Buffer.from(machineHeartbeatMessage(input.record.machineId, createHash('sha256').update(text).digest('hex')))).toString('base64url')
   try {
@@ -135,6 +147,7 @@ export function startCloudHeartbeat(input: {
   identity: MachineIdentity
   record: () => MachineRecord | null
   version: string
+  addresses?: () => DirectAddress[]
   fetch?: typeof fetch
   intervalMs?: number
   log?: (message: string) => void

@@ -1,7 +1,8 @@
 import { createClaudeCodeApi, projectIdFromPath, projectPathFromId } from './claude-code-api.js'
 import { createClaudeSessionRegistry } from './claude-session-registry.js'
 import { ClientAuthenticator } from './client-auth.js'
-import { readMachineRecord, startCloudHeartbeat } from './cloud-registration.js'
+import { type DirectAddress, readMachineRecord, startCloudHeartbeat } from './cloud-registration.js'
+import { DirectPairing } from './direct-pairing.js'
 import { assertNoLegacyDatabase, cottaVersion } from './cotta-home.js'
 import { createCottaDatabase } from './database.js'
 import { loadDetailTokenKey } from './detail-token.js'
@@ -210,12 +211,16 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
   const requestLedger = new RequestLedger(cottaDb)
   requestLedger.prune()
   const machineIdentity = loadOrCreateMachineIdentity()
-  const clientAuthenticator = new ClientAuthenticator(new TrustedClientStore(cottaDb), machineIdentity)
+  const trustedClients = new TrustedClientStore(cottaDb)
+  const clientAuthenticator = new ClientAuthenticator(trustedClients, machineIdentity)
+  const directPairing = new DirectPairing(cottaDb, trustedClients)
+  // Where the direct listener is reachable; the host sets it once it runs the listener (see runServer).
+  let directAddresses: () => DirectAddress[] = () => []
   console.log(`Machine identity ${machineIdentity.fingerprint}`)
   // Unregistered machines still run locally; registering (`cotta register`, or from Desktop) turns on cloud presence
   // at the next heartbeat, without a restart.
   if (!readMachineRecord()) console.log('Machine is not registered with the cloud yet; run cotta register.')
-  const stopCloudHeartbeat = startCloudHeartbeat({ identity: machineIdentity, record: () => readMachineRecord(), version: cottaVersion() })
+  const stopCloudHeartbeat = startCloudHeartbeat({ identity: machineIdentity, record: () => readMachineRecord(), version: cottaVersion(), addresses: () => directAddresses() })
   const sessionContextUsageStore = new SessionContextUsageStore(cottaDb)
   const sessionPinStore = new SessionPinStore(cottaDb)
   const turnMetaStore = new TurnMetaTranscriptStore(cottaDb, { settingsStore })
@@ -378,6 +383,11 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     terminalRegistry,
     machineIdentity,
     clientAuthenticator,
+    directPairing,
+    /** Tells the heartbeat where the direct listener is reachable now. */
+    setDirectAddresses(source: () => DirectAddress[]): void {
+      directAddresses = source
+    },
     /** Everything the HTTP routes need, all backed by this core's single set of resources. */
     appInput: {
       ...projectRoutesInput,

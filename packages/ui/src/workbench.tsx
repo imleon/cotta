@@ -1161,7 +1161,7 @@ export function WorkspaceShell() {
     openInSplit: (session: DraggedSession) => openSessionInSplit(session),
   }
   const showMachineHeaders = directory.machines.length > 1
-  const projectsContent = (
+  const machineNodes = (
     <>
       {directory.machines.map((machine) => {
         if (!machine.scope)
@@ -1212,6 +1212,9 @@ export function WorkspaceShell() {
       ) : null}
     </>
   )
+  // With several machines their sections scroll together (and each rail stops scrolling on its own); with one, its
+  // rail is the sidebar's scroller as before.
+  const projectsContent = showMachineHeaders ? <div className="machine-tree">{machineNodes}</div> : machineNodes
 
   return (
     <AppLayout

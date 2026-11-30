@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { LOCAL_MACHINE_ID, type MachineSummary } from '../shared/machines.js'
+import { DirectMachineConnection, parseDirectAddress, type SavedDirectMachine } from './direct-connection.js'
 import { type DaemonStatus, MachineConnection, type MachineConnectionOptions } from './machine-connection.js'
 import { type HostCheck, manualInstallCommand, Ssh, type SshOptions, validDestination } from './ssh.js'
 
@@ -20,7 +21,8 @@ export type MachineDirectoryOptions = {
   ssh?: Partial<Pick<SshOptions, 'sshCommand' | 'sshKeygenCommand' | 'spawn' | 'userKnownHostsFile'>>
 }
 
-type Entry = { summary: Omit<MachineSummary, 'state'>; connection: MachineConnection; close(): void }
+type Connection = MachineConnection | DirectMachineConnection
+type Entry = { summary: Omit<MachineSummary, 'state'>; connection: Connection; close(): void }
 
 /**
  * The machines this app connects to: this Mac, and the SSH machines the user added (kept in `machines.json`). Each
@@ -32,26 +34,72 @@ export class MachineDirectory {
 
   constructor(private readonly options: MachineDirectoryOptions) {
     this.add({ summary: { id: LOCAL_MACHINE_ID, kind: 'local', label: 'This Mac' }, connection: options.local, close: () => {} })
-    for (const saved of this.saved()) this.add(this.sshEntry(saved))
+    const saved = this.readList()
+    for (const machine of saved.ssh) this.add(this.sshEntry(machine))
+    this.direct = new Map(saved.direct.map((machine) => [machine.id, machine]))
+    for (const machine of saved.direct) this.add(this.directEntry(machine.id))
   }
+
+  /** Direct machines as saved (pin, pending code); entries read and update them here. */
+  private direct = new Map<string, SavedDirectMachine>()
 
   private get listFile(): string {
     return join(this.options.dataDir, 'machines.json')
   }
 
-  private saved(): SavedMachine[] {
+  private readList(): { ssh: SavedMachine[]; direct: SavedDirectMachine[] } {
     try {
-      const parsed = JSON.parse(readFileSync(this.listFile, 'utf8')) as { ssh?: SavedMachine[] }
-      return (parsed.ssh ?? []).filter((machine) => typeof machine.id === 'string' && validDestination(machine.destination))
+      const parsed = JSON.parse(readFileSync(this.listFile, 'utf8')) as { ssh?: SavedMachine[]; direct?: SavedDirectMachine[] }
+      return {
+        ssh: (parsed.ssh ?? []).filter((machine) => typeof machine.id === 'string' && validDestination(machine.destination)),
+        direct: (parsed.direct ?? []).filter((machine) => typeof machine.id === 'string' && parseDirectAddress(`${machine.host}:${machine.port}`) !== null),
+      }
     } catch {
-      return []
+      return { ssh: [], direct: [] }
     }
   }
 
   private save(): void {
     const ssh = [...this.entries.values()].filter((entry) => entry.summary.kind === 'ssh').map((entry) => ({ id: entry.summary.id, destination: entry.summary.label }))
+    const direct = [...this.direct.values()]
     mkdirSync(dirname(this.listFile), { recursive: true, mode: 0o700 })
-    writeFileSync(this.listFile, `${JSON.stringify({ ssh }, null, 2)}\n`, { mode: 0o600 })
+    writeFileSync(this.listFile, `${JSON.stringify({ ssh, direct }, null, 2)}\n`, { mode: 0o600 })
+  }
+
+  private directEntry(id: string): Entry {
+    const machine = this.direct.get(id) as SavedDirectMachine
+    const label = machine.port === 3443 ? machine.host : `${machine.host}:${machine.port}`
+    const connection = new DirectMachineConnection({
+      saved: () => this.direct.get(id) as SavedDirectMachine,
+      save: (updated) => {
+        this.direct.set(id, updated)
+        this.save()
+      },
+      identity: this.options.shared.identity,
+      daemonVersion: this.options.daemonVersion,
+      label,
+      clientName: this.options.shared.clientName,
+      now: this.options.shared.now,
+      probe: { intervalMs: 5000, timeoutMs: 4000 },
+      reconnectDelaysMs: this.options.shared.reconnectDelaysMs,
+    })
+    return { summary: { id, kind: 'direct', label }, connection, close: () => connection.dispose() }
+  }
+
+  /** Adds a machine reached directly at `host[:port]` and shows the command to run on it. */
+  addDirect(address: string): { id: string } | { error: string } {
+    const parsed = parseDirectAddress(address)
+    if (!parsed) return { error: 'Enter the address this Mac reaches the machine at: an IP or host name, optionally with :port.' }
+    const existing = [...this.direct.values()].find((machine) => machine.host === parsed.host && machine.port === parsed.port)
+    if (existing) return { id: existing.id }
+    const id = `direct-${randomBytes(6).toString('base64url')}`
+    this.direct.set(id, { id, ...parsed })
+    const entry = this.directEntry(id)
+    this.add(entry)
+    this.save()
+    this.emit()
+    void entry.connection.refresh()
+    return { id }
   }
 
   private add(entry: Entry): void {
@@ -105,7 +153,7 @@ export class MachineDirectory {
     return [...this.entries.values()].map((entry) => ({ ...entry.summary, state: entry.connection.current() }))
   }
 
-  get(id: string): MachineConnection | undefined {
+  get(id: string): Connection | undefined {
     return this.entries.get(id)?.connection
   }
 
@@ -134,13 +182,17 @@ export class MachineDirectory {
     return { id }
   }
 
-  /** Forgets an SSH machine: closes its tunnel and drops its known key. The daemon there keeps running. */
+  /**
+   * Forgets an SSH or direct machine: closes its connection and drops what this app pinned. The daemon there keeps
+   * running (and keeps trusting this app until revoked there with `cotta clients revoke`).
+   */
   remove(id: string): void {
     const entry = this.entries.get(id)
-    if (entry?.summary.kind !== 'ssh') return
+    if (entry?.summary.kind !== 'ssh' && entry?.summary.kind !== 'direct') return
     entry.connection.dispose()
     entry.close()
     this.entries.delete(id)
+    this.direct.delete(id)
     rmSync(join(this.options.dataDir, 'machines', `${id}.json`), { force: true })
     this.save()
     this.emit()

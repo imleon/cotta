@@ -1,4 +1,4 @@
-/** The machine on this Mac; SSH machines get ids of their own (`ssh-…`). */
+/** The machine on this Mac; SSH machines get ids of their own (`ssh-…`), direct ones `direct-…`. */
 export const LOCAL_MACHINE_ID = 'local'
 /** Where the page reaches a machine: the main process forwards `cotta://app/machines/<id>/…` with the client's session. */
 export const MACHINE_PROXY_ORIGIN = 'cotta://app'
@@ -25,6 +25,11 @@ export type MachineState =
   | { phase: 'unregistered'; fingerprint: string }
   /** `cotta register` is waiting for the user to approve the code in the browser. */
   | { phase: 'registering'; fingerprint: string; userCode: string | null; verificationUrl: string | null }
+  /**
+   * Direct connection, not paired yet: the user runs `installCommand` (or `connectCommand`, when Cotta is installed) on
+   * the machine; the app keeps trying `address` and pairs as soon as the machine listens with the code.
+   */
+  | { phase: 'awaiting_connect'; address: string; installCommand: string; connectCommand: string; codeExpiresAtMs: number }
   /** Pairing this app's key with the daemon (approved on the machine itself: locally, or over SSH). */
   | { phase: 'pairing' }
   | { phase: 'ready'; machine: { fingerprint: string; machineId: string | null; daemonUrl: string } }
@@ -33,12 +38,12 @@ export type MachineState =
   /** `details`: what the machine said about it (service status, the daemon's last log lines). */
   | { phase: 'error'; message: string; details?: string }
 
-export type MachineAction = 'retry' | 'trust_host' | 'install' | 'start' | 'register' | 'cancel_register'
+export type MachineAction = 'retry' | 'trust_host' | 'install' | 'start' | 'register' | 'cancel_register' | 'new_code'
 
 export type MachineSummary = {
   id: string
-  kind: 'local' | 'ssh'
-  /** What the user calls it: "This Mac", or the SSH destination as entered. */
+  kind: 'local' | 'ssh' | 'direct'
+  /** What the user calls it: "This Mac", the SSH destination, or the address (direct) as entered. */
   label: string
   state: MachineState
 }
@@ -50,6 +55,8 @@ export type CottaDesktopBridge = {
   machineAction(machineId: string, action: MachineAction): Promise<void>
   /** Adds an SSH machine by its destination (`~/.ssh/config` alias, `user@host`, or `ssh://user@host:port`). */
   addSshMachine(destination: string): Promise<{ id: string } | { error: string }>
+  /** Adds a machine reached directly at `address` (`host` or `host:port`), for one this Mac cannot reach over SSH. */
+  addDirectMachine(address: string): Promise<{ id: string } | { error: string }>
   removeMachine(machineId: string): Promise<void>
   /** Opens an http(s) URL in the user's browser. */
   openExternal(url: string): Promise<void>

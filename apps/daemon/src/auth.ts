@@ -204,7 +204,8 @@ export function createAuth(input: { github?: GitHubAuthConfig; settingsStore?: S
       await next()
       return
     }
-    if (c.req.path === '/api/health' || c.req.path.startsWith('/api/auth/') || (input.clientAuthenticator && isClientAuthPublicPath(c.req.path))) {
+    // `/api/direct/pair` answers only on the direct listener, where its code is the credential (see direct-pairing).
+    if (c.req.path === '/api/health' || c.req.path === '/api/direct/pair' || c.req.path.startsWith('/api/auth/') || (input.clientAuthenticator && isClientAuthPublicPath(c.req.path))) {
       await next()
       return
     }

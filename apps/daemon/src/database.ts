@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { databasePath } from './cotta-home.js'
 
-const SCHEMA_VERSION = 47
+const SCHEMA_VERSION = 48
 
 /** On-disk root for a share's frozen image assets, co-located with the database file. */
 export function shareAssetsRoot(token: string): string {
@@ -389,6 +389,19 @@ function createTrustedClientTables(db: DatabaseSync): void {
   `)
 }
 
+/** One-time codes for direct connections, put there by `cotta connect --pair` and used once by the client that made them. */
+function createDirectPairTables(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE direct_pair_codes (
+      code TEXT PRIMARY KEY,
+      created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
+      expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > created_at_ms),
+      used_at_ms INTEGER CHECK (used_at_ms IS NULL OR used_at_ms >= created_at_ms),
+      client_id TEXT
+    );
+  `)
+}
+
 function initializeSchema(db: DatabaseSync): void {
   const version = Number((db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version ?? 0)
   if (version === SCHEMA_VERSION) return
@@ -407,12 +420,14 @@ function initializeSchema(db: DatabaseSync): void {
       createShareTables(db)
       createRequestReceiptTables(db)
       createTrustedClientTables(db)
+      createDirectPairTables(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`)
-    } else if (version >= 43 && version <= 46) {
+    } else if (version >= 43 && version <= 47) {
       if (version === 43) createShareTables(db)
       if (version <= 44) db.exec('ALTER TABLE session_index ADD COLUMN pre_plan_permission_mode TEXT')
       if (version <= 45) createRequestReceiptTables(db)
-      createTrustedClientTables(db)
+      if (version <= 46) createTrustedClientTables(db)
+      createDirectPairTables(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`)
     } else
       throw new Error(

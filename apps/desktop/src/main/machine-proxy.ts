@@ -1,5 +1,7 @@
 type SessionSource = {
   sessionFor(stale?: string): Promise<{ token: string; daemonUrl: string } | null>
+  /** How to reach this machine, when not plain `fetch` (a direct machine: only its pinned certificate). */
+  transport?(): typeof fetch
   /** The daemon could not be reached with a current session (the tunnel broke): reconnect. */
   connectionLost?(message: string): void
 }
@@ -27,7 +29,7 @@ export function createMachineProxy(machines: (id: string) => SessionSource | und
     const send = async (session: { token: string; daemonUrl: string }) => {
       headers.set('Authorization', `Bearer ${session.token}`)
       try {
-        return await fetchImpl(`${session.daemonUrl}${match[2]}${url.search}`, { method: request.method, headers, body, redirect: 'manual', signal: request.signal })
+        return await (machine.transport?.() ?? fetchImpl)(`${session.daemonUrl}${match[2]}${url.search}`, { method: request.method, headers, body, redirect: 'manual', signal: request.signal })
       } catch (error) {
         if (request.signal?.aborted) throw error
         machine.connectionLost?.(`The daemon could not be reached: ${error instanceof Error ? error.message : String(error)}`)

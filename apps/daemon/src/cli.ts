@@ -32,6 +32,8 @@ Commands:
   identity                                         Show this machine's identity fingerprint
   clients list|approve|revoke                      Manage clients trusted to use this machine
   register [--cloud <url>] [--name <name>]         Register this machine to your Cotta cloud account
+  connect --listen <address> [--pair <code>]       Let a Cotta app reach this machine directly (the app gives the command)
+  listen [status|off]                              Show or stop direct connections
   env [detect|show]                                Detect the PATH the server runs tools with (from your login shell)
   service install|uninstall|status                 Run the server as your login service (LaunchAgent / systemd user unit)
   uninstall [-y|--yes]                             Stop, delete ~/.cotta, and remove the npm package
@@ -193,7 +195,7 @@ async function waitForLockRelease(): Promise<boolean> {
  * is, and whether it is registered. Always exits 0 with one JSON object; `running` says whether it answers.
  */
 async function statusJson(): Promise<number> {
-  const [{ loadOrCreateMachineIdentity }, { readMachineRecord }] = await Promise.all([import('./machine-identity.js'), import('./cloud-registration.js')])
+  const [{ loadOrCreateMachineIdentity }, { readMachineRecord }, direct] = await Promise.all([import('./machine-identity.js'), import('./cloud-registration.js'), directStatus()])
   const identity = loadOrCreateMachineIdentity()
   const registration = readMachineRecord()
   const running = runningServer()
@@ -207,9 +209,25 @@ async function statusJson(): Promise<number> {
       pid: record?.pid ?? null,
       machine: { publicKey: identity.publicKey, fingerprint: identity.fingerprint, machineId: registration?.machineId ?? null, cloudUrl: registration?.cloudUrl ?? null },
       database: databasePath(),
+      direct,
     }),
   )
   return 0
+}
+
+/** Direct connections, for `status --json`: where they listen and the certificate clients pin; null when off. */
+async function directStatus(): Promise<{ address: string; url: string | null; certificateFingerprint: string; error: string | null } | null> {
+  const [{ createCottaDatabase }, { SqliteSettingsStore }, listener] = await Promise.all([import('./database.js'), import('./settings-store.js'), import('./direct-listener.js')])
+  const db = createCottaDatabase()
+  try {
+    const settings = new SqliteSettingsStore(db)
+    const config = listener.readDirectConfig(settings)
+    if (!config) return null
+    const status = listener.readDirectStatus(settings)
+    return { address: config.address, url: status?.url ?? null, certificateFingerprint: listener.loadOrCreateDirectCertificate().fingerprint, error: status?.error ?? null }
+  } finally {
+    db.close()
+  }
 }
 
 async function status(): Promise<number> {
@@ -337,6 +355,9 @@ export async function main(argv: string[]): Promise<number> {
       all: { type: 'boolean', short: 'a' },
       cloud: { type: 'string' },
       name: { type: 'string' },
+      listen: { type: 'string' },
+      pair: { type: 'string' },
+      port: { type: 'string' },
       json: { type: 'boolean' },
       version: { type: 'boolean', short: 'v' },
       help: { type: 'boolean', short: 'h' },
@@ -372,6 +393,13 @@ export async function main(argv: string[]): Promise<number> {
       environment.useEnvironmentProxy()
       return registerMachine({ identity: loadOrCreateMachineIdentity(), cloudUrl: cloudUrl(values.cloud), name: values.name, io: { log: console.log, error: console.error, sleep } })
     }
+    case 'connect':
+      return (await import('./cli-direct.js')).connectCommand(
+        { listen: values.listen, pair: values.pair, port: values.port },
+        { log: console.log, error: console.error, sleep, running: () => runningServer() !== null },
+      )
+    case 'listen':
+      return (await import('./cli-direct.js')).listenCommand(positionals.slice(1), { log: console.log, error: console.error })
     case 'env':
       return (await import('./cli-env.js')).envCommand(positionals.slice(1), { log: console.log, error: console.error })
     case 'service':

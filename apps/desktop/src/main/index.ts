@@ -138,6 +138,7 @@ app.whenReady().then(() => {
   ipcMain.handle('machines:list', () => machines.list())
   ipcMain.handle('machines:action', (_event, id: string, action: MachineAction) => machines.get(String(id))?.act(action))
   ipcMain.handle('machines:add-ssh', (_event, destination: string) => machines.addSsh(String(destination)))
+  ipcMain.handle('machines:add-direct', (_event, address: string) => machines.addDirect(String(address)))
   ipcMain.handle('machines:remove', (_event, id: string) => machines.remove(String(id)))
   ipcMain.handle('open-external', (_event, url: string) => {
     if (typeof url === 'string' && /^https?:\/\//.test(url)) return shell.openExternal(url)

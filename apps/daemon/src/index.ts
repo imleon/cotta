@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createAdaptorServer } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
+import type { DirectPairResponse } from '@cotta/shared'
 import { Hono } from 'hono'
 import { requestId } from 'hono/request-id'
 import { EnvHttpProxyAgent, setGlobalDispatcher } from 'undici'
@@ -12,7 +13,10 @@ import { type ClaudeCliReadiness, claudeCliReadiness } from './claude-cli/readin
 import { type ClaudeCodeApi, createClaudeCodeApi } from './claude-code-api.js'
 import type { createClaudeSessionRegistry } from './claude-session-registry.js'
 import type { ClientAuthenticator } from './client-auth.js'
+import { readMachineRecord } from './cloud-registration.js'
 import { createCottaCore, createSessionMutationTarget } from './core.js'
+import { DirectListener, directGuard, isDirectRequest, loadOrCreateDirectCertificate } from './direct-listener.js'
+import { type DirectPairing, registerDirectPairRoute } from './direct-pairing.js'
 import { acquireServerLock, serverUrl, writePidRecord } from './cotta-home.js'
 import { loadEnvironmentAtStart } from './environment.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
@@ -92,6 +96,8 @@ type CreateAppOptions = {
   claudeCli?: ClaudeCliReadiness
   /** Trusted-client pairing and challenge routes; absent in tests that do not exercise client trust. */
   clientAuthenticator?: ClientAuthenticator
+  /** Direct connections: pairing over the direct listener (see direct-listener). */
+  direct?: { pairing: DirectPairing; certificateFingerprint: () => string; machine: () => DirectPairResponse['machine'] }
   webRoot?: string
   providerAllowlist?: Map<string, ModelProvider>
 }
@@ -129,6 +135,8 @@ export function createApp(input: CreateAppInput): Hono {
   const settingsStore = input.settingsStore
   const auth = input.auth ?? (process.env.NODE_ENV === 'test' ? noopAuth() : createAuth({ settingsStore }))
   app.use('*', requestId())
+  // First, before the web app and the cookie login: the direct listener serves only trusted clients.
+  app.use('*', directGuard(input.clientAuthenticator ?? { authenticate: () => null }))
   // Serve the bundled web app before auth: static assets and the SPA shell must load for an
   // unauthenticated visitor (otherwise the login page itself 401s). Only /api is a backend prefix;
   // /share and /detail are client-side SPA routes (backend lives under /api/share, /api/detail), so
@@ -166,6 +174,7 @@ export function createApp(input: CreateAppInput): Hono {
   registerHealthRoute(app, input.claudeCli ?? claudeCliReadiness)
   auth.registerRoutes(app)
   input.clientAuthenticator?.registerRoutes(app)
+  if (input.direct) registerDirectPairRoute(app, { ...input.direct, isDirect: isDirectRequest })
   if (input.providerAllowlist?.size) registerProviderRoutes(app, { allowlist: input.providerAllowlist, settingsStore })
   registerShareAdminRoutes(app, input.shareStore, auth, input.transcriptIndex)
   registerProjectFileRoutes(app, { claudeCodeApi, watcherRegistry: projectFilesWatcherRegistry })
@@ -294,14 +303,32 @@ export async function runServer(opts: { reconfigureGithub: boolean }): Promise<b
   })
   // Hosting concerns stay here: authentication and the bundled web UI are not part of the core.
   const auth = createAuth({ settingsStore: core.settingsStore, clientAuthenticator: core.clientAuthenticator })
-  const app = createApp({ ...core.appInput, auth, webRoot: resolveWebRoot(), claudeCli: claudeCliReadiness })
+  const directCertificate = () => loadOrCreateDirectCertificate()
+  const app = createApp({
+    ...core.appInput,
+    auth,
+    webRoot: resolveWebRoot(),
+    claudeCli: claudeCliReadiness,
+    direct: {
+      pairing: core.directPairing,
+      certificateFingerprint: () => directCertificate().fingerprint,
+      machine: () => ({ machineId: readMachineRecord()?.machineId ?? null, publicKey: core.machineIdentity.publicKey, fingerprint: core.machineIdentity.fingerprint }),
+    },
+  })
+  // Direct connections (`cotta connect`): a TLS listener on the interface the user connects to, reported in heartbeats.
+  const directListener = new DirectListener({ app, settings: core.settingsStore, certificate: directCertificate })
+  directListener.start()
+  core.setDirectAddresses(() => {
+    const current = directListener.current()
+    return current ? [current] : []
+  })
   const rememberedPort = Number(core.settingsStore.getAll(SERVER_SETTINGS_SCOPE).port)
   if (explicitPort === null && Number.isInteger(rememberedPort) && rememberedPort > 0) port = rememberedPort
 
   const server = createAdaptorServer({ fetch: app.fetch })
   attachTerminalWebSocket({ server: server as import('node:http').Server, auth, registry: core.terminalRegistry })
 
-  const shutdown = () => shutdownServer(server, () => core.close())
+  const shutdown = () => shutdownServer(server, () => directListener.close().then(() => core.close()))
   process.once('SIGINT', shutdown)
   process.once('SIGTERM', shutdown)
 

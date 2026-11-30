@@ -2,6 +2,7 @@ import {
   CLOUD_SIGNATURE_MAX_SKEW_MS,
   type CloudMachine,
   MACHINE_HEARTBEAT_SIGNATURE_HEADER,
+  machineAddressSchema,
   MACHINE_ONLINE_WINDOW_MS,
   machineHeartbeatMessage,
   machineHeartbeatRequestSchema,
@@ -304,7 +305,11 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     if (!parsed.success) return c.json({ error: 'invalid_heartbeat' }, 400)
     const current = now()
     if (Math.abs(current - parsed.data.timestampMs) > CLOUD_SIGNATURE_MAX_SKEW_MS) return c.json({ error: 'stale_signature' }, 400)
-    await db.prepare('UPDATE machines SET last_seen_at_ms = ?, version = ?, platform = ? WHERE machine_id = ?').bind(current, parsed.data.version, parsed.data.platform, machineId).run()
+    // A heartbeat without addresses means the machine has no direct listener (now): its old addresses are cleared.
+    await db
+      .prepare('UPDATE machines SET last_seen_at_ms = ?, version = ?, platform = ?, addresses_json = ? WHERE machine_id = ?')
+      .bind(current, parsed.data.version, parsed.data.platform, parsed.data.addresses?.length ? JSON.stringify(parsed.data.addresses) : null, machineId)
+      .run()
     return c.json({ ok: true, serverTimeMs: current })
   })
 
@@ -313,9 +318,18 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
   app.get('/v1/machines', requireAccount, async (c) => {
     const current = now()
     const { results } = await db
-      .prepare('SELECT machine_id, name, platform, public_key, version, registered_at_ms, last_seen_at_ms FROM machines WHERE account_id = ? ORDER BY registered_at_ms')
+      .prepare('SELECT machine_id, name, platform, public_key, version, registered_at_ms, last_seen_at_ms, addresses_json FROM machines WHERE account_id = ? ORDER BY registered_at_ms')
       .bind(c.get('account').accountId)
-      .all<{ machine_id: string; name: string; platform: 'darwin' | 'linux'; public_key: string; version: string | null; registered_at_ms: number; last_seen_at_ms: number | null }>()
+      .all<{
+        machine_id: string
+        name: string
+        platform: 'darwin' | 'linux'
+        public_key: string
+        version: string | null
+        registered_at_ms: number
+        last_seen_at_ms: number | null
+        addresses_json: string | null
+      }>()
     const machines: CloudMachine[] = await Promise.all(
       results.map(async (row) => ({
         machineId: row.machine_id,
@@ -326,6 +340,7 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
         registeredAtMs: row.registered_at_ms,
         lastSeenAtMs: row.last_seen_at_ms,
         online: row.last_seen_at_ms !== null && current - row.last_seen_at_ms < MACHINE_ONLINE_WINDOW_MS,
+        addresses: row.addresses_json ? z.array(machineAddressSchema).catch([]).parse(JSON.parse(row.addresses_json)) : [],
       })),
     )
     return c.json({ machines })

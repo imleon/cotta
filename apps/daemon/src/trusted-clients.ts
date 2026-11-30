@@ -168,6 +168,29 @@ export class TrustedClientStore {
     return client
   }
 
+  /**
+   * Trusts a client key directly, without a pairing request: for a direct connection, where the user approved it on this
+   * machine by running the command that carried its one-time code (so the approval is still local).
+   */
+  approveKey(input: { publicKey: string; name: string }, capabilities: readonly ClientCapability[] = CLIENT_CAPABILITIES): TrustedClient {
+    try {
+      ed25519PublicKey(input.publicKey)
+    } catch {
+      throw new PairingError('invalid_public_key')
+    }
+    const name = input.name.trim()
+    if (!name || name.length > MAX_CLIENT_NAME_LENGTH || /[\p{Cc}]/u.test(name)) throw new PairingError('invalid_client_name')
+    const clientId = keyId(input.publicKey)
+    if (this.client(clientId)?.revokedAtMs != null) throw new PairingError('client_revoked')
+    this.db
+      .prepare(
+        `INSERT INTO trusted_clients (${clientColumns}) VALUES (?, ?, ?, ?, 'local', ?, NULL)
+         ON CONFLICT (client_id) DO UPDATE SET name = excluded.name, capabilities_json = excluded.capabilities_json WHERE trusted_clients.revoked_at_ms IS NULL`,
+      )
+      .run(clientId, input.publicKey, name, JSON.stringify([...capabilities]), this.now())
+    return this.client(clientId) as TrustedClient
+  }
+
   client(clientId: string): TrustedClient | null {
     const row = this.db.prepare(`SELECT ${clientColumns} FROM trusted_clients WHERE client_id = ?`).get(clientId) as ClientRow | undefined
     return row ? clientRecord(row) : null

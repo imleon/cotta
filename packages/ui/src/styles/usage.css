@@ -405,3 +405,9 @@
     gap: 8px;
   }
 }
+
+/* Machines whose usage is not in the totals (offline, or failed to answer). */
+.usage-missing {
+  color: var(--usage-text-muted);
+  font-size: 12px;
+}

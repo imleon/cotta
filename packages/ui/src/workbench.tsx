@@ -1,8 +1,8 @@
-import { type AppSettings, appSettingsSchema, type ListVersionsEvent, type ProjectSessionSearchMatch, type ProjectSessionSearchResult, type ProjectSummary, type SessionSummary } from '@cotta/shared'
+import { type AppSettings, appSettingsSchema, type ProjectSessionSearchMatch, type ProjectSessionSearchResult, type ProjectSummary, type SessionPin, type SessionSummary } from '@cotta/shared'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Group, Panel, Separator, usePanelRef } from 'react-resizable-panels'
-import { PaginationCursorStaleError, TimelineSnapshotStaleError } from './api'
+import { TimelineSnapshotStaleError } from './api'
 import { AgentsPage } from './app/agents-page'
 import {
   APP_NAV_ITEMS,
@@ -25,25 +25,11 @@ import {
   terminalOpenFromLocation,
 } from './app/app-layout'
 import { appsLayout, MAIN_AREA_MIN_WIDTH, mainAreaMinWidth, TOOLS_AREA_MIN_WIDTH } from './app/apps-layout'
-import { paneSessionQueryKeys, usePaneSessionInfo } from './app/pane-sessions'
-import { ProjectListSkeleton, ProjectSessionRail, useProjectSessionSelection, WorktreeBadge } from './app/session-history'
-import { SessionPane } from './app/session-pane'
-import {
-  acknowledgeListRefresh,
-  createListVersionState,
-  markSessionSearchCacheStale,
-  type ProjectRefreshResult,
-  planListVersionEvent,
-  refreshProjectsWindow,
-  refreshVisibleProjectSessions,
-  relocatedSelectedSession,
-  removeProjectSessionFromCache,
-  removeSessionFromSearchCache,
-  resetSessionSearchCache,
-  selectedSessionFromRailCache,
-  sessionQueryKeys,
-  shouldClearMissingSelection,
-} from './app/session-query-refresh'
+import { MachineNode, MachineSection, type MachineSectionHandle, type MachineSectionProps, type MachineSelectionView, type OpenSession, type SelectionIntents } from './app/machine-section'
+import { type PaneSessionRef, paneSessionQueryKeys, usePaneSessionInfo } from './app/pane-sessions'
+import { WorktreeBadge } from './app/session-history'
+import { SessionPane, type SessionPaneProps } from './app/session-pane'
+import { resetSessionSearchCache, selectedSessionFromRailCache, type SessionSignals, sessionQueryKeys } from './app/session-query-refresh'
 import { SessionSearchDialog } from './app/session-search-dialog'
 import { SettingsPanel } from './app/settings-panel'
 import { ShareManagementPanel } from './app/share-management-panel'
@@ -51,7 +37,7 @@ import { mostUrgentTabStatus } from './app/tab-status'
 import { TOOLS_TAB_LABEL, ToolsArea, ToolsTabIcon } from './app/tools-area'
 import type { ToastState } from './app/turn-composer'
 import { WorkspacePaneToggleIcon } from './app/workspace-panel'
-import { SAME_ORIGIN_MACHINE_ID, useMachineApi } from './client/machine-scope'
+import { MachineScopeProvider, machineSessionKey, useMachineApi, useMachineDirectory, useMachineScope, useMachineScopes } from './client/machine-scope'
 import { useWorkbenchHost } from './host/workbench-host'
 import { AreaView } from './layout/area-view'
 import {
@@ -76,9 +62,41 @@ import {
   splitPane,
 } from './layout/layout-model'
 import { readWorkbenchLayout, writeWorkbenchLayout } from './layout/layout-storage'
-import { type DraggedSession, type DropZone, PaneDropTarget, type RailPanes, RailPanesProvider } from './layout/session-drag'
+import { type DraggedSession, type DropZone, PaneDropTarget } from './layout/session-drag'
 import { HostSlot, StablePortals, useStableHosts } from './layout/stable-host'
 import type { TimelineControlSignal, TranscriptSignal } from './timeline'
+
+const DEFAULT_SETTINGS: AppSettings = appSettingsSchema.parse({})
+const NO_OPEN_SESSIONS: OpenSession[] = []
+
+type SectionCallbacks = Pick<MachineSectionProps, 'actions' | 'onSignals' | 'onRestarted' | 'onView' | 'handleRef'>
+
+/** Summaries compare by value: a section may report an equal summary as a new object, and must not loop. */
+function sameSummary(left: object | undefined, right: object | undefined): boolean {
+  return left === right || (left !== undefined && right !== undefined && JSON.stringify(left) === JSON.stringify(right))
+}
+
+function sameSelectionView(left: MachineSelectionView, right: MachineSelectionView): boolean {
+  return (
+    left.machineId === right.machineId &&
+    sameSummary(left.project, right.project) &&
+    sameSummary(left.session, right.session) &&
+    left.loading === right.loading &&
+    left.error === right.error &&
+    left.refreshingLists === right.refreshingLists
+  )
+}
+
+/**
+ * A session pane with its own machine's settings (models, defaults) and signed-in user. Mount it inside that machine's
+ * scope; for the shell's machine these are the shell's own queries.
+ */
+function MachineSessionPane(props: Omit<SessionPaneProps, 'settings' | 'githubLogin'>) {
+  const api = useMachineApi()
+  const settings = useQuery({ queryKey: ['settings'], queryFn: api.fetchSettings, retry: false })
+  const authSession = useQuery({ queryKey: ['auth-session'], queryFn: api.fetchAuthSession, retry: false })
+  return <SessionPane {...props} settings={settings.data?.settings ?? DEFAULT_SETTINGS} githubLogin={authSession.data?.authenticated ? (authSession.data.user?.login ?? null) : null} />
+}
 
 function PlaceholderPage({ title }: { title: string }) {
   return (
@@ -97,12 +115,23 @@ function historyProjectId(state: unknown): string | null {
   return typeof projectId === 'string' ? projectId : null
 }
 
+/** Machine recorded on a history entry by the URL sync (paths name sessions, not machines); null on older entries. */
+function historyMachineId(state: unknown): string | null {
+  const machineId = (state as { machineId?: unknown } | null)?.machineId
+  return typeof machineId === 'string' ? machineId : null
+}
+
 type SearchSelection = { kind: 'metadata'; result: ProjectSessionSearchResult } | { kind: 'message'; result: ProjectSessionSearchResult; match: ProjectSessionSearchMatch }
 
 type SearchTarget = { kind: 'message'; turnId: string; messageUuid: string; blockIndex?: number; queryNonce: number } | { kind: 'jump-latest'; queryNonce: number }
 
-function sessionTab(projectId: string | null, sessionId: string | null): SessionTab {
-  return { kind: 'session', id: defaultIdFactory(), machineId: SAME_ORIGIN_MACHINE_ID, projectId, sessionId }
+function sessionTab(machineId: string, projectId: string | null, sessionId: string | null): SessionTab {
+  return { kind: 'session', id: defaultIdFactory(), machineId, projectId, sessionId }
+}
+
+/** A project on one machine, as a key: two machines can hold the same project id. */
+function machineProjectKey(machineId: string, projectId: string): string {
+  return `${machineId}\0${projectId}`
 }
 
 const MACHINE_TERMINAL_TAB_ID = 'machine-terminal'
@@ -118,7 +147,7 @@ function withoutTerminals(area: Area): Area | null {
  * The tab's remembered tools area, or Files and Changes. Opening the page with `?terminal=1` also shows the machine
  * terminal, added to the focused tools pane when the remembered layout has none.
  */
-function initialToolsArea(stored: Area | null, withTerminal: boolean, terminalAvailable: boolean): Area {
+function initialToolsArea(stored: Area | null, withTerminal: boolean, terminalAvailable: boolean, machineId: string): Area {
   let area = stored && !terminalAvailable ? withoutTerminals(stored) : stored
   if (!area) {
     const files = createArea('tools', { kind: 'files', id: 'files' })
@@ -131,12 +160,16 @@ function initialToolsArea(stored: Area | null, withTerminal: boolean, terminalAv
     const terminalTab = terminalPane.tabs.find((tab) => tab.kind === 'terminal')
     return terminalTab ? activateTab(focusPane(area, terminalPane.id), terminalPane.id, terminalTab.id) : area
   }
-  return addTab(area, area.focusedPaneId, { kind: 'terminal', id: MACHINE_TERMINAL_TAB_ID, machineId: SAME_ORIGIN_MACHINE_ID, cwd: null }) ?? area
+  return addTab(area, area.focusedPaneId, { kind: 'terminal', id: MACHINE_TERMINAL_TAB_ID, machineId, cwd: null }) ?? area
 }
 
 /** The workbench: Sidebar, main area with session panes, tools area, and the full-page views. Host-neutral (see `WorkbenchHost`). */
 export function WorkspaceShell() {
-  const api = useMachineApi()
+  // The workbench's own machine: the account, settings and app pages. Every listed machine has a sidebar section, and
+  // the selection — and so the focused pane — can be on any of them.
+  const { machineId: ownMachineId, api } = useMachineScope()
+  const machineScopes = useMachineScopes()
+  const directory = useMachineDirectory()
   const host = useWorkbenchHost()
   const navigation = host.navigation
   const queryClient = useQueryClient()
@@ -148,13 +181,26 @@ export function WorkspaceShell() {
     retry: false,
   })
   const authSession = useQuery({ queryKey: ['auth-session'], queryFn: api.fetchAuthSession, retry: false })
-  const sessionPins = useQuery({ queryKey: sessionQueryKeys.sessionPins, queryFn: api.fetchSessionPins, retry: false })
   const settings: AppSettings = settingsQuery.data?.settings ?? appSettingsSchema.parse({})
   const catalogMissing = settingsQuery.isSuccess && !settings.modelCatalog
   const authed = Boolean(authSession.data?.authenticated)
   const workspaceActive = activeAppNav === 'chat'
-  const selection = useProjectSessionSelection({ selectInitialProject: false })
-  const { selectedProjectId, selectedSessionId, clearSelection, selectProject, selectSession: selectSessionOwner, setSelectedSessionId } = selection
+  // The selection names its machine; that machine's section resolves it against its lists and reports the result.
+  const [selection, setSelection] = useState<{ machineId: string; projectId: string | null; sessionId: string | null }>(() => ({ machineId: ownMachineId, projectId: null, sessionId: null }))
+  const { machineId, projectId: selectedProjectId, sessionId: selectedSessionId } = selection
+  const selectSessionOwner = useCallback((onMachineId: string, projectId: string, sessionId: string) => setSelection({ machineId: onMachineId, projectId, sessionId }), [])
+  const selectProject = useCallback((onMachineId: string, projectId: string) => setSelection({ machineId: onMachineId, projectId, sessionId: null }), [])
+  const clearSelection = useCallback(() => setSelection((current) => ({ machineId: current.machineId, projectId: null, sessionId: null })), [])
+  const setSelectedSessionId = useCallback((sessionId: string | null) => setSelection((current) => ({ ...current, sessionId })), [])
+  // Each section reports the selection while it is on that machine.
+  const [selectionViews, setSelectionViews] = useState<Record<string, MachineSelectionView>>({})
+  const selectedView = selectionViews[machineId]
+  const selectedScope = machineScopes.get(machineId)
+  // A machine that goes away (removed from Desktop) takes the selection back to the workbench's own machine.
+  useEffect(() => {
+    if (!selectedScope) setSelection({ machineId: ownMachineId, projectId: null, sessionId: null })
+  }, [selectedScope, ownMachineId])
+  const sectionHandles = useRef(new Map<string, MachineSectionHandle>())
   const [sidebarWidth, setSidebarWidth] = useState(APP_SIDEBAR_DEFAULT_WIDTH)
   const [sidebarResizing, setSidebarResizing] = useState(false)
   const [shellSize, setShellSize] = useState({ width: 0, height: 0 })
@@ -163,7 +209,7 @@ export function WorkspaceShell() {
   // Tools area (Files, Changes, the machine terminal). It collapses rather than unmounts, so its tabs keep their state.
   const [terminalRequested] = useState(() => host.terminal && terminalOpenFromLocation(navigation.location()))
   const [toolsOpen, setToolsOpen] = useState(() => terminalRequested || (storedLayout.toolsOpen ?? false))
-  const [toolsArea, setToolsArea] = useState<Area>(() => initialToolsArea(storedLayout.tools, terminalRequested, host.terminal))
+  const [toolsArea, setToolsArea] = useState<Area>(() => initialToolsArea(storedLayout.tools, terminalRequested, host.terminal, ownMachineId))
   const toolsPanelRef = usePanelRef()
   // On a narrow screen the open tools area is an icon bar; the area itself shows as an overlay while this is set.
   const [toolsOverlayOpen, setToolsOverlayOpen] = useState(false)
@@ -171,8 +217,6 @@ export function WorkspaceShell() {
   const toolsHosts = useStableHosts()
   const toolsOverlayRef = useRef<HTMLDivElement | null>(null)
   const [projectChoiceOpen, setProjectChoiceOpen] = useState(false)
-  const [refreshingLists, setRefreshingLists] = useState(false)
-  const [listUpdatesReconnecting, setListUpdatesReconnecting] = useState(false)
   // Latest Timeline signals per open session (every pane gets its own, focused or not).
   const [transcriptSignals, setTranscriptSignals] = useState<Record<string, TranscriptSignal>>({})
   const [timelineControlSignals, setTimelineControlSignals] = useState<Record<string, TimelineControlSignal>>({})
@@ -202,19 +246,14 @@ export function WorkspaceShell() {
   }, [authed, catalogMissing, queryClient, api.refreshModelCatalog])
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchNavigation, setSearchNavigation] = useState<{ sessionId: string; anchorTurnId: string | null; target: SearchTarget | null } | null>(null)
-  const [highlightedRailSession, setHighlightedRailSession] = useState<{ projectId: string; sessionId: string } | null>(null)
-  const [selectedRailContext, setSelectedRailContext] = useState<{ project: ProjectSessionSearchResult['project']; session: ProjectSessionSearchResult['session'] } | null>(null)
+  const [highlightedRailSession, setHighlightedRailSession] = useState<{ machineId: string; projectId: string; sessionId: string } | null>(null)
+  const [selectedRailContext, setSelectedRailContext] = useState<{ machineId: string; project: ProjectSessionSearchResult['project']; session: ProjectSessionSearchResult['session'] } | null>(null)
   const [highlightedRailSeen, setHighlightedRailSeen] = useState(false)
-  const [visibleSessionStates, setVisibleSessionStates] = useState<Record<string, { generation: number; loading: boolean; error: boolean }>>({})
-  const [visibleProjectIds, setVisibleProjectIds] = useState<string[]>([])
   const sidebarWidthRef = useRef(APP_SIDEBAR_DEFAULT_WIDTH)
   const appLayoutRef = useRef<HTMLDivElement | null>(null)
   const lastExpandedSidebarWidthRef = useRef(APP_SIDEBAR_DEFAULT_WIDTH)
   const pendingSessionRequestRef = useRef(0)
   const pendingCreatedSelectionRef = useRef<{ projectId: string; sessionId: string } | null>(null)
-  const listVersionStateRef = useRef(createListVersionState())
-  const visibleSessionGenerationsRef = useRef(new Map<string, number>())
-  const projectLoadMoreInFlightRef = useRef(false)
   const searchTriggerRef = useRef<HTMLButtonElement | null>(null)
   const searchQueryNonceRef = useRef(0)
   // Intent id of an in-flight URL → selection resolution; selection → URL sync waits while it is current.
@@ -225,7 +264,7 @@ export function WorkspaceShell() {
   const applyLocationSessionRef = useRef<(location: SessionLocation | null) => Promise<void>>(async () => {})
   const urlTurnId = searchNavigation?.sessionId === selectedSessionId ? searchNavigation.anchorTurnId : null
   // The main area's panes. The focused pane always shows the shell's selection; other panes keep their own session.
-  const [mainArea, setMainArea] = useState<Area>(() => storedLayout.main ?? createArea('main', sessionTab(null, null)))
+  const [mainArea, setMainArea] = useState<Area>(() => storedLayout.main ?? createArea('main', sessionTab(machineId, null, null)))
   const mainPanes = panes(mainArea.root)
   // The latest layout, for callbacks that complete after the render that created them (a session created by a pane).
   const mainAreaRef = useRef(mainArea)
@@ -244,33 +283,58 @@ export function WorkspaceShell() {
     }
     setMainArea((area) => {
       const current = activeTab(focusedPane(area))
-      if (current.kind === 'session' && current.projectId === selectedProjectId && current.sessionId === selectedSessionId) return area
-      const elsewhere = selectedSessionId ? paneForSession(area, SAME_ORIGIN_MACHINE_ID, selectedSessionId) : null
+      if (current.kind === 'session' && current.machineId === machineId && current.projectId === selectedProjectId && current.sessionId === selectedSessionId) return area
+      const elsewhere = selectedSessionId ? paneForSession(area, machineId, selectedSessionId) : null
       if (elsewhere && elsewhere.id !== area.focusedPaneId) return focusPane(area, elsewhere.id)
-      return replaceActiveTab(area, area.focusedPaneId, sessionTab(selectedProjectId, selectedSessionId)) ?? area
+      return replaceActiveTab(area, area.focusedPaneId, sessionTab(machineId, selectedProjectId, selectedSessionId)) ?? area
     })
-  }, [selectedProjectId, selectedSessionId, urlResolvedTick])
+  }, [machineId, selectedProjectId, selectedSessionId, urlResolvedTick])
   useEffect(() => {
     writeWorkbenchLayout({ main: mainArea, tools: toolsArea, toolsOpen })
   }, [mainArea, toolsArea, toolsOpen])
-  // Every pane's session, focused first: the list-version stream watches each and delivers each its signals.
-  const openSessions = useMemo(() => {
+  // Every pane's session by machine, the focused pane's first: each machine's section watches its own in its list
+  // stream and delivers each its signals.
+  const openSessionsByMachine = useMemo(() => {
     const focused = mainArea.focusedPaneId
-    return panes(mainArea.root)
-      .sort((left, right) => (left.id === focused ? -1 : right.id === focused ? 1 : 0))
-      .flatMap((pane) => pane.tabs.flatMap((tab) => (tab.kind === 'session' && tab.projectId && tab.sessionId ? [{ projectId: tab.projectId, sessionId: tab.sessionId }] : [])))
+    const byMachine = new Map<string, OpenSession[]>()
+    for (const pane of panes(mainArea.root).sort((left, right) => (left.id === focused ? -1 : right.id === focused ? 1 : 0))) {
+      for (const tab of pane.tabs) {
+        if (tab.kind !== 'session' || !tab.projectId || !tab.sessionId) continue
+        byMachine.set(tab.machineId, [...(byMachine.get(tab.machineId) ?? []), { projectId: tab.projectId, sessionId: tab.sessionId }])
+      }
+    }
+    return byMachine
   }, [mainArea])
-  // Sessions in panes other than the focused one: each asks for its own summary (title, status).
+  // Sessions in panes other than the focused one: each asks its machine for its own summary (title, status).
   const backgroundPaneSessions = useMemo(
     () =>
-      panes(mainArea.root).flatMap((pane) => {
+      panes(mainArea.root).flatMap((pane): PaneSessionRef[] => {
         const tab = activeTab(pane)
-        return pane.id !== mainArea.focusedPaneId && tab.kind === 'session' && tab.projectId && tab.sessionId ? [{ projectId: tab.projectId, sessionId: tab.sessionId }] : []
+        return pane.id !== mainArea.focusedPaneId && tab.kind === 'session' && tab.projectId && tab.sessionId ? [{ machineId: tab.machineId, projectId: tab.projectId, sessionId: tab.sessionId }] : []
       }),
     [mainArea],
   )
   const backgroundPaneInfo = usePaneSessionInfo(backgroundPaneSessions)
-  const openSessionsKey = openSessions.map(({ projectId, sessionId }) => `${projectId}\0${sessionId}`).join('\n')
+  /** Timeline signals for open sessions, from any machine's stream. */
+  const applySessionSignals = useCallback((signalMachineId: string, signals: readonly SessionSignals[]) => {
+    for (const { sessionId, transcriptSignal, controlSignal } of signals) {
+      const key = machineSessionKey(signalMachineId, sessionId)
+      if (transcriptSignal) setTranscriptSignals((current) => ({ ...current, [key]: transcriptSignal }))
+      if (controlSignal) setTimelineControlSignals((current) => ({ ...current, [key]: controlSignal }))
+    }
+  }, [])
+  const backgroundPaneSessionsRef = useRef(backgroundPaneSessions)
+  backgroundPaneSessionsRef.current = backgroundPaneSessions
+  /** Background panes on `paneMachineId` whose project changed ask again for their summaries. */
+  const refreshBackgroundPanes = useCallback(
+    (paneMachineId: string, changedProjectIds: readonly string[]) => {
+      const shown = new Set(backgroundPaneSessionsRef.current.flatMap((session) => (session.machineId === paneMachineId ? [session.projectId] : [])))
+      for (const projectId of new Set(changedProjectIds)) {
+        if (shown.has(projectId)) void queryClient.invalidateQueries({ queryKey: paneSessionQueryKeys.project(paneMachineId, projectId) })
+      }
+    },
+    [queryClient],
+  )
   const currentChatPath = chatPath(selectedSessionId ? { sessionId: selectedSessionId, turnId: urlTurnId } : null)
   useEffect(() => {
     void applyLocationSessionRef.current(sessionLocationFromPath(navigation.location().pathname))
@@ -289,10 +353,12 @@ export function WorkspaceShell() {
     if (urlResolvingIntentRef.current !== null && urlResolvingIntentRef.current === pendingSessionRequestRef.current) return
     const push = pushNextUrlRef.current
     pushNextUrlRef.current = false
-    const state = currentChatPath === '/' ? { projectId: selectedProjectId } : null
+    // Entries record the selection's machine: two machines can hold the same session id.
+    const state = currentChatPath === '/' ? { machineId, projectId: selectedProjectId } : { machineId }
     const location = navigation.location()
     if (location.pathname === currentChatPath) {
-      if (state && historyProjectId(location.state) !== state.projectId) navigation.replace(`${location.pathname}${location.search}${location.hash}`, state)
+      const machineChanged = (historyMachineId(location.state) ?? ownMachineId) !== machineId
+      if (machineChanged || (currentChatPath === '/' && historyProjectId(location.state) !== selectedProjectId)) navigation.replace(`${location.pathname}${location.search}${location.hash}`, state)
       return
     }
     navigation[push ? 'push' : 'replace'](`${currentChatPath}${location.search}`, state)
@@ -318,11 +384,64 @@ export function WorkspaceShell() {
     pendingSessionRequestRef.current = requestId
     return requestId
   }, [])
+  const selectionIntents = useMemo<SelectionIntents>(() => ({ current: pendingSessionRequestRef, begin: beginSelectionIntent, pendingCreated: pendingCreatedSelectionRef }), [beginSelectionIntent])
+  // Each machine's section gets callbacks that keep their identity, so its refreshes and stream are not rebuilt.
+  const sectionCallbackCache = useRef(new Map<string, SectionCallbacks>())
+  function sectionCallbacks(onMachineId: string): SectionCallbacks {
+    const cached = sectionCallbackCache.current.get(onMachineId)
+    if (cached) return cached
+    const callbacks: SectionCallbacks = {
+      actions: {
+        selectSession: (projectId, sessionId) => setSelection({ machineId: onMachineId, projectId, sessionId }),
+        selectProject: (projectId) => setSelection({ machineId: onMachineId, projectId, sessionId: null }),
+        clearSelection: () => setSelection((current) => (current.machineId === onMachineId ? { ...current, projectId: null, sessionId: null } : current)),
+        setSelectedSessionId: (sessionId) => setSelection((current) => (current.machineId === onMachineId ? { ...current, sessionId } : current)),
+      },
+      onSignals: (signals, changedProjectIds) => {
+        applySessionSignals(onMachineId, signals)
+        refreshBackgroundPanes(onMachineId, changedProjectIds)
+      },
+      onRestarted: (sessionId) => {
+        const key = machineSessionKey(onMachineId, sessionId)
+        setRestartNonces((current) => ({ ...current, [key]: (current[key] ?? 0) + 1 }))
+      },
+      onView: (view) =>
+        setSelectionViews((current) => {
+          const previous = current[onMachineId]
+          if (!view) {
+            if (!previous) return current
+            const { [onMachineId]: _removed, ...rest } = current
+            return rest
+          }
+          return previous && sameSelectionView(previous, view) ? current : { ...current, [onMachineId]: view }
+        }),
+      handleRef: (handle) => {
+        if (handle) sectionHandles.current.set(onMachineId, handle)
+        else sectionHandles.current.delete(onMachineId)
+      },
+    }
+    sectionCallbackCache.current.set(onMachineId, callbacks)
+    return callbacks
+  }
 
   function beginNewConversation() {
     beginSelectionIntent()
     setSelectedRailContext(null)
-    selection.clearSelection()
+    clearSelection()
+  }
+
+  /** A machine's query cache: its scope's own, or the workbench's for the page's own machine. */
+  function clientFor(onMachineId: string) {
+    return machineScopes.get(onMachineId)?.queryClient ?? queryClient
+  }
+
+  /** A machine's loaded projects, from its cache. */
+  function cachedProjects(onMachineId: string): ProjectSummary[] {
+    return (
+      clientFor(onMachineId)
+        .getQueryData<{ pages: Array<{ projects: ProjectSummary[] }> }>(sessionQueryKeys.projects)
+        ?.pages.flatMap((page) => page.projects) ?? []
+    )
   }
 
   function showChat() {
@@ -339,7 +458,7 @@ export function WorkspaceShell() {
         .flatMap((pane) => pane.tabs.map((tab) => ({ pane, tab })))
         .find(({ tab }) => tab.kind === 'terminal')
       if (existing) return activateTab({ ...current, focusedPaneId: existing.pane.id }, existing.pane.id, existing.tab.id)
-      return addTab(current, current.focusedPaneId, { kind: 'terminal', id: 'machine-terminal', machineId: SAME_ORIGIN_MACHINE_ID, cwd: null }) ?? current
+      return addTab(current, current.focusedPaneId, { kind: 'terminal', id: 'machine-terminal', machineId: ownMachineId, cwd: null }) ?? current
     })
     setToolsOpen(true)
     setToolsOverlayOpen(true)
@@ -385,11 +504,11 @@ export function WorkspaceShell() {
     setSelectedSessionId(null)
   }
 
-  function startPendingProject(projectId: string) {
+  function startPendingProject(onMachineId: string, projectId: string) {
     beginSelectionIntent()
     setSelectedRailContext(null)
     setProjectChoiceOpen(false)
-    selection.selectProject(projectId)
+    selectProject(onMachineId, projectId)
   }
 
   /**
@@ -401,11 +520,14 @@ export function WorkspaceShell() {
       handleSessionCreated(projectId, sessionId)
       return
     }
+    // A pane that is not focused keeps its machine.
+    const paneTab = panes(mainAreaRef.current.root).find((candidate) => candidate.id === paneId)
+    const paneMachineId = paneTab ? (activeTab(paneTab) as SessionTab).machineId : machineId
     setMainArea((area) => {
-      const next = replaceActiveTab(area, paneId, sessionTab(projectId, sessionId))
+      const next = replaceActiveTab(area, paneId, sessionTab(paneMachineId, projectId, sessionId))
       return next ? { ...next, focusedPaneId: area.focusedPaneId } : area
     })
-    void refreshVisibleWindows([projectId])
+    void sectionHandles.current.get(paneMachineId)?.refreshVisibleWindows([projectId])
   }
 
   function handleSessionCreated(projectId: string, sessionId: string) {
@@ -413,29 +535,20 @@ export function WorkspaceShell() {
     pushNextUrlRef.current = true
     setSelectedRailContext(null)
     pendingCreatedSelectionRef.current = { projectId, sessionId }
-    selection.selectSession(projectId, sessionId)
+    selectSessionOwner(machineId, projectId, sessionId)
   }
 
-  function revealRailSession(projectId: string, sessionId: string) {
+  function revealRailSession(onMachineId: string, projectId: string, sessionId: string) {
     if (sidebarCollapsed) expandAppSidebar()
-    setHighlightedRailSession({ projectId, sessionId })
+    setHighlightedRailSession({ machineId: onMachineId, projectId, sessionId })
     setHighlightedRailSeen(false)
   }
 
-  async function handleForkSession(projectId: string, sessionId: string, upToMessageId?: string) {
-    try {
-      const fork = await api.forkSession(projectId, sessionId, upToMessageId)
-      setHighlightedRailSession(fork)
-      setHighlightedRailSeen(false)
-      await refreshProjectsOnly()
-      await refreshVisibleWindows([projectId])
-      setToast({ message: 'Fork created', tone: 'success' })
-      return fork
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      setToast({ message: `Failed to fork session: ${message}`, tone: 'error' })
-      throw error
-    }
+  /** Fork from a pane: its machine's section creates it, refreshes its lists and highlights it in the rail. */
+  function handlePaneFork(paneMachineId: string, projectId: string, sessionId: string, upToMessageId: string) {
+    const section = sectionHandles.current.get(paneMachineId)
+    if (!section) return Promise.reject(new Error('That machine is not connected'))
+    return section.forkSession(projectId, sessionId, upToMessageId)
   }
 
   useEffect(() => {
@@ -600,35 +713,31 @@ export function WorkspaceShell() {
   const toolsActiveTab = focusedPane(toolsArea).tabs.find((tab) => tab.id === focusedPane(toolsArea).activeTabId)
   const terminalShown = toolsShown && toolsActiveTab?.kind === 'terminal'
   const sidebarCollapsed = effectiveSidebarWidth <= APP_SIDEBAR_COLLAPSE_WIDTH
-  const detail = selection.selectedProjectSessionsQuery.data
-  // Derive loaded projects live so renames / worktree changes reach the header immediately; detail
-  // remains the selected-project context when that project is outside the normal project pages.
-  const selectedProject = selection.projectList.find((project) => project.id === selectedProjectId) ?? detail?.project
-  const selectedSession =
-    detail?.sessions.find((session) => session.id === selectedSessionId) ??
-    detail?.selectedSessionDetail ??
-    selectedSessionFromRailCache(queryClient, selectedProjectId, selectedSessionId) ??
-    sessionPins.data?.pins.find((pin) => pin.project.id === selectedProjectId && pin.session.id === selectedSessionId)?.session
+  // The selected machine's section resolves the selection; until it reports, nothing is shown for it.
+  const selectedProject = selectedView?.project
+  const selectedSession = selectedView?.session
   useEffect(() => {
-    if (selectedSession) knownSessionsRef.current.set(selectedSession.id, selectedSession)
-    if (selectedProject) knownProjectsRef.current.set(selectedProject.id, selectedProject)
-  }, [selectedProject, selectedSession])
-  const workspaceTitle = selectedProject?.name ?? (selection.selectedProjectSessionsQuery.isLoading ? 'Loading project…' : selectedProjectId ? 'Project' : '')
+    if (selectedSession) knownSessionsRef.current.set(machineSessionKey(machineId, selectedSession.id), selectedSession)
+    if (selectedProject) knownProjectsRef.current.set(machineProjectKey(machineId, selectedProject.id), selectedProject)
+  }, [machineId, selectedProject, selectedSession])
+  const workspaceTitle = selectedProject?.name ?? (selectedView?.loading ? 'Loading project…' : selectedProjectId ? 'Project' : '')
   const selectedSessionAvailable = Boolean(selectedSession)
   const pageTitle = activeAppNav === 'chat' ? (selectedSession?.title ?? selectedProject?.name) : APP_NAV_ITEMS.find((item) => item.key === activeAppNav)?.label
   const pageTitleLoading = activeAppNav === 'chat' && ((selectedSessionId && !selectedSession) || (selectedProjectId && !selectedProject))
-  function backgroundPaneSession(projectId: string | null, sessionId: string): SessionSummary | undefined {
+  function backgroundPaneSession(paneMachineId: string, projectId: string | null, sessionId: string): SessionSummary | undefined {
+    // The pane's machine's rail cache and pins, then its own summary query.
+    const client = clientFor(paneMachineId)
     return (
-      selectedSessionFromRailCache(queryClient, projectId, sessionId) ??
-      backgroundPaneInfo.get(sessionId)?.session ??
-      sessionPins.data?.pins.find((pin) => pin.session.id === sessionId)?.session ??
-      knownSessionsRef.current.get(sessionId)
+      selectedSessionFromRailCache(client, projectId, sessionId) ??
+      backgroundPaneInfo.get(machineSessionKey(paneMachineId, sessionId))?.session ??
+      client.getQueryData<{ pins: SessionPin[] }>(sessionQueryKeys.sessionPins)?.pins.find((pin) => pin.session.id === sessionId)?.session ??
+      knownSessionsRef.current.get(machineSessionKey(paneMachineId, sessionId))
     )
   }
   // The favicon shows the most urgent of every open pane, not just the focused one.
   const selectedTabStatus = mostUrgentTabStatus([
     selectedSession?.occupiedStatus,
-    ...backgroundPaneSessions.map(({ projectId, sessionId }) => backgroundPaneSession(projectId, sessionId)?.occupiedStatus),
+    ...backgroundPaneSessions.map(({ machineId: paneMachineId, projectId, sessionId }) => backgroundPaneSession(paneMachineId, projectId, sessionId)?.occupiedStatus),
   ])
   useEffect(() => {
     // Keep the previous tab title while the selection is still resolving.
@@ -683,112 +792,20 @@ export function WorkspaceShell() {
       document.removeEventListener('keydown', onKeyDown)
     }
   }, [toolsOverlayOpen])
-  const reconcileSelection = useCallback(
-    (selectionSnapshot: { intentId: number; projectId: string | null; sessionId: string | null }, outcomes: Map<string, ProjectRefreshResult>) => {
-      if (pendingSessionRequestRef.current !== selectionSnapshot.intentId || selectedProjectId !== selectionSnapshot.projectId || selectedSessionId !== selectionSnapshot.sessionId) return
-      if (!selectionSnapshot.projectId) return
-      const selectedProjectOutcome = outcomes.get(selectionSnapshot.projectId)
-      if (selectedProjectOutcome?.outcome === 'missing') {
-        const projects = queryClient.getQueryData<{ pages: Array<{ projects: Array<{ id: string }> }> }>(sessionQueryKeys.projects)
-        const nextProjectId = projects?.pages.flatMap((page) => page.projects).find((project) => project.id !== selectionSnapshot.projectId)?.id
-        if (nextProjectId) selectProject(nextProjectId)
-        else clearSelection()
-        return
-      }
-      if (selectionSnapshot.sessionId) {
-        if (selectedSessionFromRailCache(queryClient, selectionSnapshot.projectId, selectionSnapshot.sessionId)) pendingCreatedSelectionRef.current = null
-        if (shouldClearMissingSelection({ projectId: selectionSnapshot.projectId, sessionId: selectionSnapshot.sessionId }, selectedProjectOutcome, pendingCreatedSelectionRef.current)) {
-          beginSelectionIntent()
-          setSelectedSessionId(null)
-        }
-      }
-    },
-    [clearSelection, queryClient, selectProject, selectedProjectId, selectedSessionId, setSelectedSessionId, beginSelectionIntent],
-  )
-
-  const refreshVisibleWindows = useCallback(
-    async (projectIds = visibleProjectIds, sessionIdOverride?: string | null, selectedSessionProjectIds: string[] = []) => {
-      const targetProjectIds = [...new Set([...projectIds, selectedProjectId, ...selectedSessionProjectIds].filter((projectId): projectId is string => Boolean(projectId)))]
-      if (targetProjectIds.length === 0) return new Map<string, ProjectRefreshResult>()
-      const selectionSnapshot = {
-        intentId: pendingSessionRequestRef.current,
-        projectId: selectedProjectId,
-        sessionId: sessionIdOverride ?? selectedSessionId,
-      }
-      const generations: Record<string, number> = Object.fromEntries(
-        targetProjectIds.map((projectId) => {
-          const generation = (visibleSessionGenerationsRef.current.get(projectId) ?? 0) + 1
-          visibleSessionGenerationsRef.current.set(projectId, generation)
-          return [projectId, generation]
-        }),
-      )
-      setVisibleSessionStates((current) => ({
-        ...current,
-        ...Object.fromEntries(targetProjectIds.map((projectId) => [projectId, { generation: generations[projectId], loading: true, error: false }])),
-      }))
-      try {
-        const outcomes = await refreshVisibleProjectSessions(queryClient, api, {
-          selectedProjectId: selectionSnapshot.projectId,
-          selectedSessionId: selectionSnapshot.sessionId,
-          selectedSessionProjectIds,
-          visibleProjectIds: targetProjectIds,
-        })
-        const selectionStillCurrent =
-          pendingSessionRequestRef.current === selectionSnapshot.intentId && selectedProjectId === selectionSnapshot.projectId && selectedSessionId === selectionSnapshot.sessionId
-        const relocatedSession =
-          selectionStillCurrent && selectionSnapshot.projectId && selectionSnapshot.sessionId ? relocatedSelectedSession(outcomes, selectionSnapshot.projectId, selectionSnapshot.sessionId) : null
-        if (relocatedSession) {
-          beginSelectionIntent()
-          selectSessionOwner(relocatedSession.projectId, relocatedSession.id)
-        } else {
-          reconcileSelection(selectionSnapshot, outcomes)
-        }
-        setVisibleSessionStates((current) => {
-          const next = { ...current }
-          for (const projectId of targetProjectIds) {
-            if (next[projectId]?.generation !== generations[projectId]) continue
-            next[projectId] = { generation: generations[projectId], loading: false, error: false }
-          }
-          return next
-        })
-        return outcomes
-      } catch (error) {
-        console.error('visible-sessions:refresh failed', error)
-        setVisibleSessionStates((current) => {
-          const next = { ...current }
-          for (const projectId of targetProjectIds) {
-            if (next[projectId]?.generation !== generations[projectId]) continue
-            next[projectId] = { generation: generations[projectId], loading: false, error: true }
-          }
-          return next
-        })
-        return new Map<string, ProjectRefreshResult>()
-      }
-    },
-    [queryClient, reconcileSelection, selectSessionOwner, selectedProjectId, selectedSessionId, visibleProjectIds, beginSelectionIntent, api],
-  )
-
-  const refreshProjectsOnly = useCallback(async () => {
-    const attempted = listVersionStateRef.current
-    const outcome = await refreshProjectsWindow(queryClient, api)
-    acknowledgeListRefresh(listVersionStateRef.current, attempted, { projects: outcome })
-    return outcome
-  }, [queryClient, api])
-
-  function handleSelectSession(projectId: string, sessionId: string) {
+  function handleSelectSession(onMachineId: string, projectId: string, sessionId: string) {
     beginSelectionIntent()
     setSearchNavigation(null)
-    if (projectId !== selectedProjectId || sessionId !== selectedSessionId) {
-      selection.selectSession(projectId, sessionId)
+    if (onMachineId !== machineId || projectId !== selectedProjectId || sessionId !== selectedSessionId) {
+      selectSessionOwner(onMachineId, projectId, sessionId)
     }
     showChat()
   }
 
-  function openSessionTurn(projectId: string, location: SessionLocation) {
-    if (projectId !== selectedProjectId || location.sessionId !== selectedSessionId) {
+  function openSessionTurn(onMachineId: string, projectId: string, location: SessionLocation) {
+    if (onMachineId !== machineId || projectId !== selectedProjectId || location.sessionId !== selectedSessionId) {
       setSelectedRailContext(null)
-      selectSessionOwner(projectId, location.sessionId)
-      revealRailSession(projectId, location.sessionId)
+      selectSessionOwner(onMachineId, projectId, location.sessionId)
+      revealRailSession(onMachineId, projectId, location.sessionId)
     }
     const queryNonce = searchQueryNonceRef.current + 1
     searchQueryNonceRef.current = queryNonce
@@ -799,40 +816,48 @@ export function WorkspaceShell() {
 
   function handleOpenSharedTurn(sessionId: string, turnId: string) {
     showChat()
-    void openSessionLocation({ sessionId, turnId })
+    void openSessionLocation({ sessionId, turnId }, ownMachineId)
   }
 
   applyLocationSessionRef.current = async (location) => {
     if (!location) {
       // Back/forward to `/` restores the Project recorded on that entry: none is home, otherwise a pending new session.
-      const projectId = historyProjectId(navigation.location().state)
-      if (currentChatPath === '/' && projectId === selectedProjectId) return
+      const state = navigation.location().state
+      const projectId = historyProjectId(state)
+      const onMachineId = historyMachineId(state) ?? machineId
+      if (currentChatPath === '/' && projectId === selectedProjectId && onMachineId === machineId) return
       beginSelectionIntent()
       setSelectedRailContext(null)
       setSearchNavigation(null)
-      if (projectId) selectProject(projectId)
+      if (projectId) selectProject(onMachineId, projectId)
       else clearSelection()
       return
     }
-    if (chatPath(location) !== currentChatPath) await openSessionLocation(location)
+    const onMachineId = historyMachineId(navigation.location().state) ?? machineId
+    if (chatPath(location) !== currentChatPath || onMachineId !== machineId) await openSessionLocation(location, onMachineId)
   }
 
   // The session's current Project is resolved by the server (a share or URL may predate a relocation).
-  async function openSessionLocation(location: SessionLocation) {
+  async function openSessionLocation(location: SessionLocation, onMachineId: string) {
     const intentId = beginSelectionIntent()
-    if (location.sessionId === selectedSessionId && selectedProjectId) {
-      openSessionTurn(selectedProjectId, location)
+    if (onMachineId === machineId && location.sessionId === selectedSessionId && selectedProjectId) {
+      openSessionTurn(machineId, selectedProjectId, location)
       return
     }
     urlResolvingIntentRef.current = intentId
     try {
-      const resolved = await api.fetchSessionProject(location.sessionId)
+      const machineApi = machineScopes.get(onMachineId)?.api
+      if (!machineApi) {
+        setToast({ message: 'That machine is not connected.', tone: 'error' })
+        return
+      }
+      const resolved = await machineApi.fetchSessionProject(location.sessionId)
       if (pendingSessionRequestRef.current !== intentId) return
       if (!resolved) {
         setToast({ message: 'Session is no longer available.', tone: 'error' })
         return
       }
-      openSessionTurn(resolved.projectId, location)
+      openSessionTurn(onMachineId, resolved.projectId, location)
     } catch (error) {
       if (pendingSessionRequestRef.current === intentId) setToast({ message: error instanceof Error ? error.message : String(error), tone: 'error' })
     } finally {
@@ -842,35 +867,43 @@ export function WorkspaceShell() {
     }
   }
 
+  // Search covers the selected machine (the dialog runs in its scope); a result opens on that machine.
   async function resolveSearchSelection(searchSelection: SearchSelection) {
     const intentId = beginSelectionIntent()
+    const searchMachineId = machineId
+    const searchApi = machineScopes.get(searchMachineId)?.api ?? api
+    const searchClient = clientFor(searchMachineId)
     const sessionId = searchSelection.result.session.id
     let detail: ProjectSessionSearchResult['session'] | undefined
     try {
-      const detailResponse = await api.queryProjectSessions([{ projectId: searchSelection.result.project.id, limit: 1, selectedSessionId: sessionId }])
+      const detailResponse = await searchApi.queryProjectSessions([{ projectId: searchSelection.result.project.id, limit: 1, selectedSessionId: sessionId }])
       if (pendingSessionRequestRef.current !== intentId) return
       const selectedWindow = Object.values(detailResponse.sessionsByProject).find((window) => window.selectedSessionDetail?.id === sessionId)
       detail = selectedWindow?.selectedSessionDetail ?? undefined
       if (!detail) {
-        await resetSessionSearchCache(queryClient)
+        await resetSessionSearchCache(searchClient)
         if (pendingSessionRequestRef.current !== intentId) return
         setToast({ message: 'Session is no longer available.', tone: 'error' })
         return
       }
-      setSelectedRailContext({ project: selectedWindow?.project ?? searchSelection.result.project, session: selectedWindow?.selectedSessionDetail ?? searchSelection.result.session })
+      setSelectedRailContext({
+        machineId: searchMachineId,
+        project: selectedWindow?.project ?? searchSelection.result.project,
+        session: selectedWindow?.selectedSessionDetail ?? searchSelection.result.session,
+      })
       if (searchSelection.kind === 'metadata') {
         setSearchNavigation(null)
-        selectSessionOwner(detail.projectId, sessionId)
-        revealRailSession(detail.projectId, sessionId)
+        selectSessionOwner(searchMachineId, detail.projectId, sessionId)
+        revealRailSession(searchMachineId, detail.projectId, sessionId)
         showChat()
         closeSearch(false)
         return
       }
       const { locator } = searchSelection.match
       if (!locator) return
-      const page = await api.fetchSessionTimeline(sessionId, { anchorTurnId: locator.turnId })
+      const page = await searchApi.fetchSessionTimeline(sessionId, { anchorTurnId: locator.turnId })
       if (pendingSessionRequestRef.current !== intentId) return
-      queryClient.setQueryData(sessionQueryKeys.sessionTimeline(sessionId, locator.turnId), page)
+      searchClient.setQueryData(sessionQueryKeys.sessionTimeline(sessionId, locator.turnId), page)
       const turn = page.turns.find((item) => item.primaryUserUuid === locator.turnId)
       const targetExists =
         turn?.messages.some((message) => {
@@ -880,8 +913,8 @@ export function WorkspaceShell() {
           const block = Array.isArray(payload) ? payload[locator.blockIndex] : undefined
           return typeof block === 'object' && block !== null && 'type' in block && block.type === 'text' && 'text' in block && typeof block.text === 'string'
         }) ?? false
-      selectSessionOwner(detail.projectId, sessionId)
-      revealRailSession(detail.projectId, sessionId)
+      selectSessionOwner(searchMachineId, detail.projectId, sessionId)
+      revealRailSession(searchMachineId, detail.projectId, sessionId)
       const queryNonce = searchQueryNonceRef.current + 1
       searchQueryNonceRef.current = queryNonce
       setSearchNavigation({
@@ -895,8 +928,8 @@ export function WorkspaceShell() {
     } catch (error) {
       if (pendingSessionRequestRef.current !== intentId) return
       if (error instanceof TimelineSnapshotStaleError && detail) {
-        selectSessionOwner(detail.projectId, sessionId)
-        revealRailSession(detail.projectId, sessionId)
+        selectSessionOwner(searchMachineId, detail.projectId, sessionId)
+        revealRailSession(searchMachineId, detail.projectId, sessionId)
         const queryNonce = searchQueryNonceRef.current + 1
         searchQueryNonceRef.current = queryNonce
         setSearchNavigation({ sessionId, anchorTurnId: null, target: { kind: 'jump-latest', queryNonce } })
@@ -909,174 +942,23 @@ export function WorkspaceShell() {
     }
   }
 
-  async function handlePinSession(sessionId: string, pinned: boolean) {
-    try {
-      await api.setSessionPinned(sessionId, pinned)
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      setToast({ message: `Failed to ${pinned ? 'pin' : 'unpin'} session: ${message}`, tone: 'error' })
-      throw error
-    }
-    setToast({ message: pinned ? 'Session pinned' : 'Session unpinned', tone: 'success' })
-    void sessionPins.refetch()
-  }
-
-  async function handleRestartSession(sessionId: string) {
-    const intentId = beginSelectionIntent()
-    const projectId = selectedProjectId
-    try {
-      const result = await api.restartSessionRuntime(sessionId)
-      if (pendingSessionRequestRef.current !== intentId || selectedSessionId !== sessionId) return
-      setRestartNonces((current) => ({ ...current, [sessionId]: (current[sessionId] ?? 0) + 1 }))
-      await refreshVisibleWindows(projectId ? [projectId] : [])
-      if (pendingSessionRequestRef.current !== intentId || selectedSessionId !== sessionId) return
-      setToast({ message: result.restarted ? 'Runtime restarted' : 'Runtime closed for CLI', tone: 'success' })
-    } catch (error) {
-      if (pendingSessionRequestRef.current !== intentId) throw error
-      const message = error instanceof Error ? error.message : String(error)
-      setToast({ message: `Failed to restart runtime: ${message}`, tone: 'error' })
-      throw error
-    }
-  }
-
-  async function handleDeleteSession(projectId: string, sessionId: string, confirmationSessionId: string) {
-    try {
-      await api.deleteSession(projectId, sessionId, confirmationSessionId)
-      removeProjectSessionFromCache(queryClient, projectId, sessionId)
-      await resetSessionSearchCache(queryClient)
-      if (selectedSessionId === sessionId) {
-        beginSelectionIntent()
-        setSelectedSessionId(null)
-      }
-      await refreshProjectsOnly()
-      await refreshVisibleWindows([projectId])
-      await sessionPins.refetch()
-      setToast({ message: 'Session deleted', tone: 'success' })
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      setToast({ message: `Failed to delete session: ${message}`, tone: 'error' })
-      throw error
-    }
-  }
-
-  async function handleRenameSession(projectId: string, sessionId: string, title: string) {
-    try {
-      await api.renameSession(projectId, sessionId, title)
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      setToast({ message: `Failed to rename session: ${message}`, tone: 'error' })
-      throw error
-    }
-    try {
-      const outcomes = await refreshVisibleWindows([projectId])
-      const pins = await sessionPins.refetch()
-      const refreshed = outcomes.get(projectId)
-      if (!refreshed || refreshed.outcome === 'missing' || pins.isError) {
-        setToast({ message: 'Session renamed, but lists could not be refreshed.', tone: 'error' })
-        return
-      }
-      setToast({ message: 'Session renamed', tone: 'success' })
-    } catch (error) {
-      console.error('session:rename refresh failed', error)
-      setToast({ message: 'Session renamed, but lists could not be refreshed.', tone: 'error' })
-    }
-  }
-
-  // The stream reconnects only when the set of open sessions changes, which openSessionsKey stands for.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: openSessions and backgroundPaneSessions are represented by openSessionsKey
-  useEffect(() => {
-    const events = api.connectListVersions(
-      (event: ListVersionsEvent) => {
-        setListUpdatesReconnecting(false)
-        const plan = planListVersionEvent(listVersionStateRef.current, event, {
-          selectedProjectId,
-          selectedSessionId,
-          visibleProjectIds,
-          openSessionIds: openSessions.map(({ sessionId }) => sessionId),
-        })
-        listVersionStateRef.current = plan.state
-        if (plan.refreshProjects) void refreshProjectsOnly()
-        if (plan.refreshProjects || event.sessionChanges.length > 0) markSessionSearchCacheStale(queryClient)
-        for (const change of plan.removedSessions) {
-          removeProjectSessionFromCache(queryClient, change.projectId, change.sessionId)
-          removeSessionFromSearchCache(queryClient, change.sessionId)
-        }
-        if (plan.refreshPins) void sessionPins.refetch()
-        for (const { sessionId, transcriptSignal, controlSignal, invalidateSubagents } of plan.sessionSignals) {
-          if (transcriptSignal) setTranscriptSignals((current) => ({ ...current, [sessionId]: transcriptSignal }))
-          if (controlSignal) setTimelineControlSignals((current) => ({ ...current, [sessionId]: controlSignal }))
-          if (invalidateSubagents) void queryClient.invalidateQueries({ queryKey: ['turn-subagents-tree', sessionId] })
-        }
-        // Panes outside the focus refresh their own summaries when their project or session changes.
-        const backgroundProjects = new Set(backgroundPaneSessions.map(({ projectId }) => projectId))
-        const changedProjects = new Set([...event.projectVersions, ...event.sessionVersions, ...event.sessionChanges].map(({ projectId }) => projectId))
-        for (const projectId of changedProjects) {
-          if (backgroundProjects.has(projectId)) void queryClient.invalidateQueries({ queryKey: paneSessionQueryKeys.project(projectId) })
-        }
-        const { projectIds, selectedSessionProjectIds } = plan
-        if (projectIds.length === 0) return
-        const attempted = plan.state
-        void refreshVisibleWindows(projectIds, undefined, selectedSessionProjectIds).then((sessions) => {
-          acknowledgeListRefresh(listVersionStateRef.current, attempted, { sessions })
-        })
-      },
-      () => setListUpdatesReconnecting(true),
-      openSessions,
-    )
-    return () => events.close()
-  }, [queryClient, refreshProjectsOnly, refreshVisibleWindows, selectedProjectId, selectedSessionId, visibleProjectIds, sessionPins.refetch, api.connectListVersions, openSessionsKey])
-
-  useEffect(() => {
-    if (visibleProjectIds.length === 0) return
-    void refreshVisibleWindows()
-  }, [refreshVisibleWindows, visibleProjectIds])
-
-  useEffect(() => {
-    function refreshIfVisible() {
-      if (document.visibilityState === 'hidden') return
-      void refreshProjectsOnly()
-      void sessionPins.refetch()
-      if (visibleProjectIds.length > 0) void refreshVisibleWindows()
-    }
-    const timer = window.setInterval(refreshIfVisible, 60_000)
-    window.addEventListener('focus', refreshIfVisible)
-    document.addEventListener('visibilitychange', refreshIfVisible)
-    return () => {
-      window.clearInterval(timer)
-      window.removeEventListener('focus', refreshIfVisible)
-      document.removeEventListener('visibilitychange', refreshIfVisible)
-    }
-  }, [refreshProjectsOnly, refreshVisibleWindows, visibleProjectIds, sessionPins.refetch])
-
-  async function handleRefreshLists() {
-    if (refreshingLists) return
-    setRefreshingLists(true)
-    const attempted = listVersionStateRef.current
-    try {
-      await api.refreshProjects(selection.selectedProjectId)
-      await refreshProjectsOnly()
-      await sessionPins.refetch()
-      const sessions = await refreshVisibleWindows()
-      acknowledgeListRefresh(listVersionStateRef.current, attempted, { sessions })
-    } finally {
-      setRefreshingLists(false)
-    }
-  }
-
   function handleOpenAccount() {
     navigation.push(`${appNavPath('settings')}#settings-account-heading`)
     setActiveAppNav('settings')
     requestAnimationFrame(() => document.getElementById('settings-account-heading')?.scrollIntoView({ block: 'start' }))
   }
 
-  /** Makes `pane` the focused pane and points the shell's selection at its session. */
+  /** Makes `pane` the focused pane and points the selection at its session, on its machine. */
   function focusMainPane(pane: PaneNode) {
     const tab = activeTab(pane)
     setMainArea((area) => focusPane(area, pane.id))
     if (tab.kind !== 'session') return
-    if (tab.projectId && tab.sessionId) handleSelectSession(tab.projectId, tab.sessionId)
-    else if (tab.projectId) startPendingProject(tab.projectId)
-    else beginNewConversation()
+    if (tab.projectId && tab.sessionId) handleSelectSession(tab.machineId, tab.projectId, tab.sessionId)
+    else if (tab.projectId) startPendingProject(tab.machineId, tab.projectId)
+    else {
+      beginNewConversation()
+      setSelection({ machineId: tab.machineId, projectId: null, sessionId: null })
+    }
   }
 
   function closeMainPane(paneId: string) {
@@ -1088,15 +970,16 @@ export function WorkspaceShell() {
 
   /** Opens a rail session in a new pane beside `targetPaneId` (the focused pane by default), or focuses it if already open. */
   function openSessionInSplit(session: DraggedSession, targetPaneId = mainArea.focusedPaneId, side: SplitSide = 'right') {
-    const existing = paneForSession(mainArea, SAME_ORIGIN_MACHINE_ID, session.sessionId)
+    const onMachineId = session.machineId ?? ownMachineId
+    const existing = paneForSession(mainArea, onMachineId, session.sessionId)
     if (existing) {
       focusMainPane(existing)
       return
     }
-    const next = splitPane(mainArea, targetPaneId, side, sessionTab(session.projectId, session.sessionId))
+    const next = splitPane(mainArea, targetPaneId, side, sessionTab(onMachineId, session.projectId, session.sessionId))
     if (!next) return
     setMainArea(next)
-    handleSelectSession(session.projectId, session.sessionId)
+    handleSelectSession(onMachineId, session.projectId, session.sessionId)
   }
 
   function dropSessionOnPane(paneId: string, zone: DropZone, session: DraggedSession) {
@@ -1104,32 +987,33 @@ export function WorkspaceShell() {
       openSessionInSplit(session, paneId, zone)
       return
     }
-    const existing = paneForSession(mainArea, SAME_ORIGIN_MACHINE_ID, session.sessionId)
+    const onMachineId = session.machineId ?? ownMachineId
+    const existing = paneForSession(mainArea, onMachineId, session.sessionId)
     if (existing) {
       focusMainPane(existing)
       return
     }
     setMainArea((area) => focusPane(area, paneId))
-    handleSelectSession(session.projectId, session.sessionId)
+    handleSelectSession(onMachineId, session.projectId, session.sessionId)
   }
 
-  /** One main-area pane. The focused pane shows the shell's selection; the others show the session their tab holds. */
-  /** What a main pane shows: the shell's selection when focused, otherwise its own tab's session. */
+  /** What a main pane shows: the selection when focused, otherwise its own tab's session — each on its own machine. */
   function mainPaneIdentity(pane: PaneNode, focused: boolean) {
     const tab = activeTab(pane) as SessionTab
+    const paneMachineId = focused ? machineId : tab.machineId
     const projectId = focused ? selectedProjectId : tab.projectId
     const sessionId = focused ? selectedSessionId : tab.sessionId
     const project = focused
       ? selectedProject
       : projectId
-        ? (selection.projectList.find((candidate) => candidate.id === projectId) ??
-          (sessionId ? backgroundPaneInfo.get(sessionId)?.project : undefined) ??
-          knownProjectsRef.current.get(projectId) ??
+        ? (cachedProjects(paneMachineId).find((candidate) => candidate.id === projectId) ??
+          (sessionId ? backgroundPaneInfo.get(machineSessionKey(paneMachineId, sessionId))?.project : undefined) ??
+          knownProjectsRef.current.get(machineProjectKey(paneMachineId, projectId)) ??
           undefined)
         : undefined
-    const session = focused ? selectedSession : sessionId ? backgroundPaneSession(projectId, sessionId) : undefined
+    const session = focused ? selectedSession : sessionId ? backgroundPaneSession(paneMachineId, projectId, sessionId) : undefined
     const title = focused ? workspaceTitle : (project?.name ?? (projectId ? 'Project' : ''))
-    return { projectId, sessionId, project, session, title }
+    return { machineId: paneMachineId, projectId, sessionId, project, session, title }
   }
 
   function renderMainPane(pane: PaneNode, focused: boolean) {
@@ -1138,7 +1022,9 @@ export function WorkspaceShell() {
     const isFirst = mainMode === 'tabs' ? focused : paneIndex <= 0
     const isLast = mainMode === 'tabs' ? focused : paneIndex === mainPanes.length - 1
     const canClose = mainPanes.length > 1
-    const { projectId: paneProjectId, sessionId: paneSessionId, project: paneProject, session: paneSession, title: paneTitle } = mainPaneIdentity(pane, focused)
+    const { machineId: paneMachineId, projectId: paneProjectId, sessionId: paneSessionId, project: paneProject, session: paneSession, title: paneTitle } = mainPaneIdentity(pane, focused)
+    const paneScope = machineScopes.get(paneMachineId)
+    const paneKey = paneSessionId ? machineSessionKey(paneMachineId, paneSessionId) : null
     return (
       <PaneDropTarget allowSides={mainMode === 'split' && mainPanes.length < AREA_MAX_PANES.main} onDropSession={(zone, dragged) => dropSessionOnPane(pane.id, zone, dragged)}>
         <section
@@ -1151,105 +1037,116 @@ export function WorkspaceShell() {
         >
           <div className="workspace-main-pane">
             <div className="workspace-main-content">
-              {focused && selection.selectedProjectSessionsQuery.isError ? (
-                <div className="panel error workspace-panel-error">
-                  Failed to load project sessions: {selection.selectedProjectSessionsQuery.error instanceof Error ? selection.selectedProjectSessionsQuery.error.message : 'unknown error'}
+              {focused && selectedView?.error ? (
+                <div className="panel error workspace-panel-error">Failed to load project sessions: {selectedView.error instanceof Error ? selectedView.error.message : 'unknown error'}</div>
+              ) : !paneScope ? (
+                <div className="panel workspace-panel-error">
+                  This pane's machine is not connected.{' '}
+                  {canClose ? (
+                    <button type="button" onClick={() => closeMainPane(pane.id)}>
+                      Close pane
+                    </button>
+                  ) : null}
                 </div>
               ) : (
-                <SessionPane
-                  chatHeader={
-                    <header className="workspace-main-header workspace-panel-header">
-                      <div className="project-title-block">
-                        {isFirst ? (
-                          <button
-                            className="workspace-pane-toggle workspace-sidebar-toggle"
-                            type="button"
-                            onClick={toggleAppSidebar}
-                            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-                            aria-expanded={!sidebarCollapsed}
-                            aria-controls="app-sidebar"
-                            title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-                          >
-                            <WorkspacePaneToggleIcon expanded={!sidebarCollapsed} />
-                          </button>
-                        ) : null}
-                        <div className="project-title-text">
-                          <div
-                            className="project-session-title"
-                            title={paneSession ? `${paneTitle} / ${paneSession.title}` : paneTitle || undefined}
-                            data-has-project={paneProjectId ? 'true' : 'false'}
-                            data-has-session={paneSession ? 'true' : 'false'}
-                            data-has-worktree={paneProject?.worktreeName ? 'true' : 'false'}
-                          >
-                            {paneProjectId ? (
-                              <svg viewBox="0 0 640 640" className="project-card-folder-icon" aria-hidden="true" data-icon="FolderOutlined">
-                                <path
-                                  d="M129.5 464 179.5 304h379.4l-50 160H129.5zM320.2 512H509c21 0 39.6-13.6 45.8-33.7l50-160c9.7-30.9-13.3-62.3-45.9-62.3H179.6c-21 0-39.6 13.6-45.8 33.7L112.2 358.4V160c0-8.8 7.2-16 16-16h138.7c3.5 0 6.8 1.1 9.6 3.2l38.4 28.8c13.8 10.4 30.7 16 48 16h117.3c8.8 0 16 7.2 16 16h48c0-35.3-28.7-64-64-64H362.9c-6.9 0-13.7-2.2-19.2-6.4l-38.4-28.8C294.2 100.5 280.8 96 266.9 96H128.2c-35.3 0-64 28.7-64 64v288c0 35.3 28.7 64 64 64h192z"
-                                  fill="currentColor"
-                                />
-                              </svg>
-                            ) : null}
-                            <span className="project-name">{paneTitle}</span>
-                            {paneProject?.worktreeName ? <WorktreeBadge name={paneProject.worktreeName} /> : null}
-                            {paneSession ? (
-                              <span className="project-session-identity">
-                                <span className="project-session-separator" aria-hidden="true">
-                                  /
+                // Keyed by machine: a pane's queries are bound to the machine's cache it first rendered with.
+                <MachineScopeProvider key={paneMachineId} scope={paneScope}>
+                  <MachineSessionPane
+                    chatHeader={
+                      <header className="workspace-main-header workspace-panel-header">
+                        <div className="project-title-block">
+                          {isFirst ? (
+                            <button
+                              className="workspace-pane-toggle workspace-sidebar-toggle"
+                              type="button"
+                              onClick={toggleAppSidebar}
+                              aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                              aria-expanded={!sidebarCollapsed}
+                              aria-controls="app-sidebar"
+                              title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                            >
+                              <WorkspacePaneToggleIcon expanded={!sidebarCollapsed} />
+                            </button>
+                          ) : null}
+                          <div className="project-title-text">
+                            <div
+                              className="project-session-title"
+                              title={paneSession ? `${paneTitle} / ${paneSession.title}` : paneTitle || undefined}
+                              data-has-project={paneProjectId ? 'true' : 'false'}
+                              data-has-session={paneSession ? 'true' : 'false'}
+                              data-has-worktree={paneProject?.worktreeName ? 'true' : 'false'}
+                            >
+                              {paneProjectId ? (
+                                <svg viewBox="0 0 640 640" className="project-card-folder-icon" aria-hidden="true" data-icon="FolderOutlined">
+                                  <path
+                                    d="M129.5 464 179.5 304h379.4l-50 160H129.5zM320.2 512H509c21 0 39.6-13.6 45.8-33.7l50-160c9.7-30.9-13.3-62.3-45.9-62.3H179.6c-21 0-39.6 13.6-45.8 33.7L112.2 358.4V160c0-8.8 7.2-16 16-16h138.7c3.5 0 6.8 1.1 9.6 3.2l38.4 28.8c13.8 10.4 30.7 16 48 16h117.3c8.8 0 16 7.2 16 16h48c0-35.3-28.7-64-64-64H362.9c-6.9 0-13.7-2.2-19.2-6.4l-38.4-28.8C294.2 100.5 280.8 96 266.9 96H128.2c-35.3 0-64 28.7-64 64v288c0 35.3 28.7 64 64 64h192z"
+                                    fill="currentColor"
+                                  />
+                                </svg>
+                              ) : null}
+                              <span className="project-name">{paneTitle}</span>
+                              {paneProject?.worktreeName ? <WorktreeBadge name={paneProject.worktreeName} /> : null}
+                              {paneSession ? (
+                                <span className="project-session-identity">
+                                  <span className="project-session-separator" aria-hidden="true">
+                                    /
+                                  </span>
+                                  <span className="project-session-name">{paneSession.title}</span>
                                 </span>
-                                <span className="project-session-name">{paneSession.title}</span>
-                              </span>
-                            ) : null}
+                              ) : null}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                      <div className="project-meta-lines">
-                        {canClose ? (
-                          <button type="button" className="workspace-pane-toggle workspace-pane-close" onClick={() => closeMainPane(pane.id)} aria-label="Close pane" title="Close pane">
-                            ×
-                          </button>
-                        ) : null}
-                        {isLast ? (
-                          <button
-                            className="workspace-pane-toggle workspace-explorer-toggle"
-                            type="button"
-                            onClick={toggleTools}
-                            aria-label={toolsShown ? 'Collapse tools' : 'Expand tools'}
-                            aria-expanded={toolsShown}
-                            aria-controls="workbench-tools"
-                            title={toolsShown ? 'Collapse tools' : 'Expand tools'}
-                          >
-                            <WorkspacePaneToggleIcon expanded={toolsShown} />
-                          </button>
-                        ) : null}
-                      </div>
-                    </header>
-                  }
-                  githubLogin={authSession.data?.authenticated ? (authSession.data.user?.login ?? null) : null}
-                  projectId={paneProjectId}
-                  projectName={paneProject?.name}
-                  projectPath={paneProject?.path ?? null}
-                  transcriptSignal={paneSessionId ? (transcriptSignals[paneSessionId] ?? null) : null}
-                  timelineControlSignal={paneSessionId ? (timelineControlSignals[paneSessionId] ?? null) : null}
-                  restartNonce={paneSessionId ? (restartNonces[paneSessionId] ?? 0) : 0}
-                  selectedSession={paneSession}
-                  selectedSessionId={paneSessionId}
-                  setSelectedSessionId={focused ? selection.setSelectedSessionId : () => {}}
-                  searchAnchorTurnId={focused && searchNavigation?.sessionId === paneSessionId ? searchNavigation.anchorTurnId : null}
-                  searchTarget={focused && searchNavigation?.sessionId === paneSessionId ? searchNavigation.target : null}
-                  onSearchTargetHandled={() => setSearchNavigation((current) => (current ? { ...current, target: null } : current))}
-                  onJumpToLatest={() => {
-                    // This pane's session: the press that triggered it may have just moved focus here.
-                    if (!paneSessionId) return
-                    const queryNonce = searchQueryNonceRef.current + 1
-                    searchQueryNonceRef.current = queryNonce
-                    setSearchNavigation({ sessionId: paneSessionId, anchorTurnId: null, target: { kind: 'jump-latest', queryNonce } })
-                  }}
-                  refreshSessionLists={refreshVisibleWindows}
-                  onSessionCreated={(createdProjectId, createdSessionId) => handlePaneSessionCreated(pane.id, createdProjectId, createdSessionId)}
-                  settings={settings}
-                  onForkSession={handleForkSession}
-                  onNotify={setToast}
-                />
+                        <div className="project-meta-lines">
+                          {canClose ? (
+                            <button type="button" className="workspace-pane-toggle workspace-pane-close" onClick={() => closeMainPane(pane.id)} aria-label="Close pane" title="Close pane">
+                              ×
+                            </button>
+                          ) : null}
+                          {isLast ? (
+                            <button
+                              className="workspace-pane-toggle workspace-explorer-toggle"
+                              type="button"
+                              onClick={toggleTools}
+                              aria-label={toolsShown ? 'Collapse tools' : 'Expand tools'}
+                              aria-expanded={toolsShown}
+                              aria-controls="workbench-tools"
+                              title={toolsShown ? 'Collapse tools' : 'Expand tools'}
+                            >
+                              <WorkspacePaneToggleIcon expanded={toolsShown} />
+                            </button>
+                          ) : null}
+                        </div>
+                      </header>
+                    }
+                    projectId={paneProjectId}
+                    projectName={paneProject?.name}
+                    projectPath={paneProject?.path ?? null}
+                    transcriptSignal={paneKey ? (transcriptSignals[paneKey] ?? null) : null}
+                    timelineControlSignal={paneKey ? (timelineControlSignals[paneKey] ?? null) : null}
+                    restartNonce={paneKey ? (restartNonces[paneKey] ?? 0) : 0}
+                    selectedSession={paneSession}
+                    selectedSessionId={paneSessionId}
+                    setSelectedSessionId={focused ? setSelectedSessionId : () => {}}
+                    searchAnchorTurnId={focused && searchNavigation?.sessionId === paneSessionId ? searchNavigation.anchorTurnId : null}
+                    searchTarget={focused && searchNavigation?.sessionId === paneSessionId ? searchNavigation.target : null}
+                    onSearchTargetHandled={() => setSearchNavigation((current) => (current ? { ...current, target: null } : current))}
+                    onJumpToLatest={() => {
+                      // This pane's session: the press that triggered it may have just moved focus here.
+                      if (!paneSessionId) return
+                      const queryNonce = searchQueryNonceRef.current + 1
+                      searchQueryNonceRef.current = queryNonce
+                      setSearchNavigation({ sessionId: paneSessionId, anchorTurnId: null, target: { kind: 'jump-latest', queryNonce } })
+                    }}
+                    refreshSessionLists={(projectIds, sessionIdOverride) => {
+                      void sectionHandles.current.get(paneMachineId)?.refreshVisibleWindows(projectIds, sessionIdOverride)
+                      refreshBackgroundPanes(paneMachineId, projectIds)
+                    }}
+                    onSessionCreated={(createdProjectId, createdSessionId) => handlePaneSessionCreated(pane.id, createdProjectId, createdSessionId)}
+                    onForkSession={(forkProjectId, forkSessionId, upToMessageId) => handlePaneFork(paneMachineId, forkProjectId, forkSessionId, upToMessageId)}
+                    onNotify={setToast}
+                  />
+                </MachineScopeProvider>
               )}
             </div>
           </div>
@@ -1258,64 +1155,62 @@ export function WorkspaceShell() {
     )
   }
 
-  const railPanes: RailPanes = {
-    openSessionIds: new Set(openSessions.map(({ sessionId }) => sessionId)),
+  const sectionPanes = {
     split: mainPanes.length > 1,
     canOpenInSplit: mainPanes.length < AREA_MAX_PANES.main,
-    openInSplit: (session) => openSessionInSplit(session),
+    openInSplit: (session: DraggedSession) => openSessionInSplit(session),
   }
-  const projectsContent = selection.projectsQuery.isLoading ? (
-    <ProjectListSkeleton />
-  ) : selection.projectsQuery.isError ? (
-    <div className="rail-empty error-text">Failed to load projects: {selection.projectsQuery.error instanceof Error ? selection.projectsQuery.error.message : 'unknown error'}</div>
-  ) : (
-    <ProjectSessionRail
-      projects={selection.projectList}
-      pins={sessionPins.data?.pins}
-      selectedProjectId={selectedProjectId}
-      selectedSessionId={selectedSessionId}
-      selectedProjectContext={selectedRailContext?.project.id === selectedProjectId ? selectedRailContext.project : selectedProject}
-      selectedSessionSummary={selectedRailContext?.session.id === selectedSessionId ? selectedRailContext.session : selectedSession}
-      highlightedSession={highlightedRailSession}
-      projectsHasMore={selection.projectsQuery.hasNextPage}
-      projectsLoadingMore={selection.projectsQuery.isFetchingNextPage}
-      refreshingProjects={refreshingLists}
-      listUpdatesReconnecting={listUpdatesReconnecting}
-      onLoadMoreProjects={() => {
-        if (projectLoadMoreInFlightRef.current || !selection.projectsQuery.hasNextPage || selection.projectsQuery.isFetchingNextPage) return
-        projectLoadMoreInFlightRef.current = true
-        void selection.projectsQuery
-          .fetchNextPage({ throwOnError: true })
-          .catch((error) => {
-            if (error instanceof PaginationCursorStaleError) return refreshProjectsWindow(queryClient, api)
-          })
-          .finally(() => {
-            projectLoadMoreInFlightRef.current = false
-          })
-      }}
-      onRefreshProjects={handleRefreshLists}
-      visibleSessionStates={visibleSessionStates}
-      onVisibleProjectIdsChange={setVisibleProjectIds}
-      onSelectProject={(projectId) => {
-        beginSelectionIntent()
-        pushNextUrlRef.current = true
-        setSelectedRailContext(null)
-        selection.selectProject(projectId)
-      }}
-      onSelectSession={(projectId, sessionId) => {
-        if (selectedRailContext?.session.id !== sessionId) setSelectedRailContext(null)
-        handleSelectSession(projectId, sessionId)
-      }}
-      onDeleteSession={handleDeleteSession}
-      onRenameSession={handleRenameSession}
-      onPinSession={handlePinSession}
-      onForkSession={handleForkSession}
-      onRestartSession={handleRestartSession}
-      onSessionCursorStale={(projectId) => {
-        void refreshVisibleWindows([projectId])
-      }}
-      onHighlightedSessionSeen={() => setHighlightedRailSeen(true)}
-    />
+  const showMachineHeaders = directory.machines.length > 1
+  const projectsContent = (
+    <>
+      {directory.machines.map((machine) => {
+        if (!machine.scope)
+          return <MachineNode key={machine.id} label={machine.label} status={machine.status} onOpen={directory.onOpenMachine ? () => directory.onOpenMachine?.(machine.id) : undefined} />
+        const callbacks = sectionCallbacks(machine.id)
+        const onThisMachine = machineId === machine.id
+        return (
+          <MachineScopeProvider key={machine.id} scope={machine.scope}>
+            <MachineSection
+              machine={machine}
+              showHeader={showMachineHeaders}
+              selected={onThisMachine ? { projectId: selectedProjectId, sessionId: selectedSessionId } : null}
+              openSessions={openSessionsByMachine.get(machine.id) ?? NO_OPEN_SESSIONS}
+              intents={selectionIntents}
+              actions={callbacks.actions}
+              railContext={selectedRailContext?.machineId === machine.id ? selectedRailContext : null}
+              highlighted={highlightedRailSession?.machineId === machine.id ? highlightedRailSession : null}
+              panes={sectionPanes}
+              onSelectProject={(projectId) => {
+                beginSelectionIntent()
+                pushNextUrlRef.current = true
+                setSelectedRailContext(null)
+                selectProject(machine.id, projectId)
+              }}
+              onSelectSession={(projectId, sessionId) => {
+                if (selectedRailContext?.session.id !== sessionId) setSelectedRailContext(null)
+                handleSelectSession(machine.id, projectId, sessionId)
+              }}
+              onHighlight={(session) => {
+                setHighlightedRailSession({ machineId: machine.id, ...session })
+                setHighlightedRailSeen(false)
+              }}
+              onHighlightedSeen={() => setHighlightedRailSeen(true)}
+              onSignals={callbacks.onSignals}
+              onRestarted={callbacks.onRestarted}
+              onToast={setToast}
+              onView={callbacks.onView}
+              handleRef={callbacks.handleRef}
+              onOpenMachine={directory.onOpenMachine ? () => directory.onOpenMachine?.(machine.id) : undefined}
+            />
+          </MachineScopeProvider>
+        )
+      })}
+      {directory.onAddMachine ? (
+        <button type="button" className="machine-add" onClick={directory.onAddMachine}>
+          + Add machine
+        </button>
+      ) : null}
+    </>
   )
 
   return (
@@ -1331,13 +1226,13 @@ export function WorkspaceShell() {
           terminalConnected={terminalConnected}
           authSession={authSession.data}
           createMenu={
-            <button className="app-sidebar-plus" type="button" onClick={beginNewSession} disabled={refreshingLists} aria-label="New Session" title="New Session">
+            <button className="app-sidebar-plus" type="button" onClick={beginNewSession} disabled={selectedView?.refreshingLists ?? false} aria-label="New Session" title="New Session">
               <svg viewBox="0 0 20 20" aria-hidden="true">
                 <path d="M10 4v12M4 10h12" />
               </svg>
             </button>
           }
-          projectsContent={<RailPanesProvider value={railPanes}>{projectsContent}</RailPanesProvider>}
+          projectsContent={projectsContent}
           onNavigate={navigateAppNav}
           onOpenTerminal={host.terminal ? toggleTerminal : undefined}
           onExpandSidebar={expandAppSidebar}
@@ -1441,18 +1336,22 @@ export function WorkspaceShell() {
             items={[
               {
                 id: 'tools',
-                content: (
-                  <ToolsArea
-                    area={toolsArea}
-                    onAreaChange={(next) => {
-                      if (next) setToolsArea(next)
-                      else setToolsOpen(false)
-                    }}
-                    visible={toolsShown}
-                    project={{ projectId: selectedProjectId, projectName: selectedProject?.name, currentCwd: selectedSession?.currentCwd ?? selectedProject?.path ?? null }}
-                    onTerminalConnectedChange={setTerminalConnected}
-                  />
-                ),
+                // Files and Changes follow the focused pane, so they belong to the selection's machine; keyed by
+                // machine because their queries are bound to the cache they first rendered with.
+                content: selectedScope ? (
+                  <MachineScopeProvider key={machineId} scope={selectedScope}>
+                    <ToolsArea
+                      area={toolsArea}
+                      onAreaChange={(next) => {
+                        if (next) setToolsArea(next)
+                        else setToolsOpen(false)
+                      }}
+                      visible={toolsShown}
+                      project={{ projectId: selectedProjectId, projectName: selectedProject?.name, currentCwd: selectedSession?.currentCwd ?? selectedProject?.path ?? null }}
+                      onTerminalConnectedChange={setTerminalConnected}
+                    />
+                  </MachineScopeProvider>
+                ) : null,
               },
             ]}
           />
@@ -1469,7 +1368,11 @@ export function WorkspaceShell() {
           )}
         </section>
       </div>
-      <SessionSearchDialog open={searchOpen} onClose={closeSearch} onSelect={resolveSearchSelection} />
+      {selectedScope ? (
+        <MachineScopeProvider key={machineId} scope={selectedScope}>
+          <SessionSearchDialog open={searchOpen} onClose={closeSearch} onSelect={resolveSearchSelection} />
+        </MachineScopeProvider>
+      ) : null}
       {toast ? (
         <div className={`settings-toast settings-toast-${toast.tone}`} role="status">
           {toast.message}
@@ -1480,10 +1383,10 @@ export function WorkspaceShell() {
           <form className="project-choice-form">
             <h2 id="project-choice-title">Choose a project</h2>
             <p>Your first message will start a new session in the selected project.</p>
-            {selection.projectList.length > 0 ? (
+            {cachedProjects(machineId).length > 0 ? (
               <div className="project-choice-list">
-                {selection.projectList.map((project) => (
-                  <button key={project.id} type="button" onClick={() => startPendingProject(project.id)}>
+                {cachedProjects(machineId).map((project) => (
+                  <button key={project.id} type="button" onClick={() => startPendingProject(machineId, project.id)}>
                     {project.name}
                   </button>
                 ))}

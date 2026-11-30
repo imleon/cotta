@@ -1,6 +1,6 @@
 import type { ProjectSessionsResponse, ProjectSummary, SessionPin, SessionSummary } from '@cotta/shared'
 import { keepPreviousData, useInfiniteQuery, useQuery } from '@tanstack/react-query'
-import { type FormEvent, type UIEvent as ReactUIEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { type FormEvent, type UIEvent as ReactUIEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { PaginationCursorStaleError } from '../api'
 import { useMachineApi } from '../client/machine-scope'
 import { formatAge } from '../format-age'
@@ -473,12 +473,13 @@ function SessionRow({
         data-highlighted-session={highlighted ? 'true' : undefined}
         data-open-in-pane={openInPane && !selected ? 'true' : undefined}
         draggable={panes ? true : undefined}
-        onDragStart={panes ? (event) => writeDraggedSession(event, { projectId, sessionId: session.id }) : undefined}
+        onDragStart={panes ? (event) => writeDraggedSession(event, { ...(panes.machineId ? { machineId: panes.machineId } : {}), projectId, sessionId: session.id }) : undefined}
       >
         <div className="session-content">
           <div className="session-main">
             <StatusBadge session={session} />
             <strong>{session.title}</strong>
+            {pinned ? <PinMark /> : null}
             {tag ? <span className={`session-kind-tag session-kind-${tag.toLowerCase()}`}>{tag}</span> : null}
           </div>
         </div>
@@ -504,11 +505,53 @@ function SessionRow({
   )
 }
 
+function PinMark() {
+  return (
+    <svg className="session-pin-mark" viewBox="0 0 16 16" role="img" aria-label="Pinned">
+      <path d="M10.5 1.5 14.5 5.5l-1.4 1.4-.9-.4-2.6 2.6.3 2.6-1.4 1.4-2.5-2.5-3.3 3.3-.7-.7 3.3-3.3L2.8 7.4l1.4-1.4 2.6.3 2.6-2.6-.4-.9z" fill="currentColor" />
+    </svg>
+  )
+}
+
+/** A project's pinned sessions, most recently pinned first. */
+function PinnedSessionRows({
+  projectId,
+  pins,
+  selectedSessionId,
+  highlightedSessionId,
+  onSelectSession,
+  ...actions
+}: {
+  projectId: string
+  pins: readonly SessionPin[]
+  selectedSessionId: string | null
+  highlightedSessionId?: string | null
+  onSelectSession: (projectId: string, sessionId: string) => void
+} & SessionActionCallbacks) {
+  return (
+    <>
+      {pins.map((pin) => (
+        <SessionRow
+          key={pin.session.id}
+          projectId={projectId}
+          session={pin.session}
+          selected={pin.session.id === selectedSessionId}
+          highlighted={pin.session.id === highlightedSessionId}
+          pinned
+          onSelect={() => onSelectSession(projectId, pin.session.id)}
+          {...actions}
+        />
+      ))}
+    </>
+  )
+}
+
 function isNearScrollEnd(element: HTMLElement): boolean {
   return element.scrollHeight - element.scrollTop - element.clientHeight <= LOAD_MORE_SCROLL_THRESHOLD_PX
 }
 
 const RAIL_SESSION_PAGE_SIZE = 10
+const NO_PINS: SessionPin[] = []
 
 function ProjectSessionList({
   project,
@@ -517,7 +560,7 @@ function ProjectSessionList({
   selectedSessionSummary,
   visibleSessionStates,
   onSelectSession,
-  pinnedSessionKeys,
+  pins,
   onSessionCursorStale,
   onHighlightedSessionSeen,
   ...actions
@@ -528,7 +571,8 @@ function ProjectSessionList({
   selectedSessionSummary?: SessionSummary | null
   visibleSessionStates: Record<string, { loading: boolean; error: boolean }>
   onSelectSession: (projectId: string, sessionId: string) => void
-  pinnedSessionKeys: Set<string>
+  /** This project's pinned sessions: listed first, whatever their age, and left out of the recent list below. */
+  pins: readonly SessionPin[]
   onSessionCursorStale: (projectId: string) => void
   onHighlightedSessionSeen?: () => void
 } & SessionActionCallbacks) {
@@ -546,8 +590,10 @@ function ProjectSessionList({
     refetchOnWindowFocus: false,
   })
   const rows = query.data?.sessions ?? []
-  const pagedRows = rows.slice(0, displayLimit)
-  const visibleRows = selectedSessionSummary && !pagedRows.some((session) => session.id === selectedSessionSummary.id) ? [...pagedRows, selectedSessionSummary] : pagedRows
+  const pinnedIds = new Set(pins.map((pin) => pin.session.id))
+  const pagedRows = rows.slice(0, displayLimit).filter((session) => !pinnedIds.has(session.id))
+  const visibleRows =
+    selectedSessionSummary && !pinnedIds.has(selectedSessionSummary.id) && !pagedRows.some((session) => session.id === selectedSessionSummary.id) ? [...pagedRows, selectedSessionSummary] : pagedRows
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: project.id is an intentional reset trigger — reset pagination when the project changes
   useEffect(() => setDisplayLimit(RAIL_SESSION_PAGE_SIZE), [project.id])
@@ -560,7 +606,7 @@ function ProjectSessionList({
   const error = query.isError || (!query.data && visibleSessionStates[project.id]?.error)
   const fetching = query.isFetching
   const hasMore = rows.length > displayLimit || query.data?.hasMore
-  const highlighted = visibleRows.some((session) => session.id === highlightedSessionId)
+  const highlighted = pinnedIds.has(highlightedSessionId ?? '') || visibleRows.some((session) => session.id === highlightedSessionId)
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: visibleRows.length is an intentional trigger — restore scrollTop after "load more" grows the list
   useLayoutEffect(() => {
@@ -586,9 +632,10 @@ function ProjectSessionList({
     <div className="project-sessions" id={projectSessionsRegionId(project.id)} role="group" aria-label={`${project.name} sessions`} ref={sessionsRef}>
       {loading ? <SessionListSkeleton /> : null}
       {error ? <div className="rail-empty error-text">Failed to load sessions</div> : null}
-      {!loading && !error && rows.length === 0 ? <div className="rail-empty">No sessions</div> : null}
-      {visibleRows.length > 0 ? (
+      {!loading && !error && rows.length === 0 && pins.length === 0 ? <div className="rail-empty">No sessions</div> : null}
+      {pins.length > 0 || visibleRows.length > 0 ? (
         <ol className="session-list rail-session-list">
+          <PinnedSessionRows projectId={project.id} pins={pins} selectedSessionId={selectedSessionId} highlightedSessionId={highlightedSessionId} onSelectSession={onSelectSession} {...actions} />
           {visibleRows.map((session) => (
             <SessionRow
               key={session.id}
@@ -596,7 +643,7 @@ function ProjectSessionList({
               session={session}
               selected={session.id === selectedSessionId}
               highlighted={session.id === highlightedSessionId}
-              pinned={pinnedSessionKeys.has(session.id)}
+              pinned={false}
               onSelect={() => onSelectSession(project.id, session.id)}
               {...actions}
             />
@@ -633,7 +680,7 @@ function ProjectSessionBranch({
   onToggleExpanded,
   onSelectProject,
   onSelectSession,
-  pinnedSessionKeys,
+  pins,
   onSessionCursorStale,
   onHighlightedSessionSeen,
   ...actions
@@ -648,7 +695,7 @@ function ProjectSessionBranch({
   onToggleExpanded: () => void
   onSelectProject: () => void
   onSelectSession: (projectId: string, sessionId: string) => void
-  pinnedSessionKeys: Set<string>
+  pins: readonly SessionPin[]
   onSessionCursorStale: (projectId: string) => void
   onHighlightedSessionSeen?: () => void
 } & SessionActionCallbacks) {
@@ -666,11 +713,19 @@ function ProjectSessionBranch({
           selectedSessionSummary={selectedSessionSummary}
           visibleSessionStates={visibleSessionStates}
           onSelectSession={onSelectSession}
-          pinnedSessionKeys={pinnedSessionKeys}
+          pins={pins}
           onSessionCursorStale={onSessionCursorStale}
           onHighlightedSessionSeen={onHighlightedSessionSeen}
           {...actions}
         />
+      ) : pins.length > 0 ? (
+        // A collapsed project still shows its pinned sessions.
+        // biome-ignore lint/a11y/useSemanticElements: session list container; <fieldset> would add UA border, padding and min-width
+        <div className="project-sessions project-pinned-sessions" role="group" aria-label={`${project.name} pinned sessions`}>
+          <ol className="session-list rail-session-list">
+            <PinnedSessionRows projectId={project.id} pins={pins} selectedSessionId={selectedSessionId} highlightedSessionId={highlightedSessionId} onSelectSession={onSelectSession} {...actions} />
+          </ol>
+        </div>
       ) : null}
     </div>
   )
@@ -684,14 +739,7 @@ function RefreshListsButton({ refreshing, reconnecting, onRefresh }: { refreshin
           Live updates reconnecting…
         </span>
       ) : null}
-      <button
-        className="project-rail-header-action"
-        type="button"
-        onClick={onRefresh}
-        disabled={refreshing}
-        aria-label="Refresh pinned, project, and session lists"
-        title="Refresh pinned, project, and session lists"
-      >
+      <button className="project-rail-header-action" type="button" onClick={onRefresh} disabled={refreshing} aria-label="Refresh project and session lists" title="Refresh project and session lists">
         {refreshing ? (
           <span className="turn-spinner session-age-spinner" aria-hidden="true" />
         ) : (
@@ -756,38 +804,27 @@ export function ProjectSessionRail({
   onHighlightedSessionSeen?: () => void
 }) {
   const [expandedProjectIds, setExpandedProjectIds] = useState<Set<string>>(() => new Set())
-  const [expandedPinnedProjectIds, setExpandedPinnedProjectIds] = useState<Set<string>>(() => new Set())
-  const [selectionSource, setSelectionSource] = useState<'pinned' | 'projects'>('projects')
   const pendingSelectionRef = useRef<string | null>(null)
-  const pinnedGroups = useMemo(() => {
-    const groups = new Map<string, { project: ProjectSummary; pins: SessionPin[] }>()
-    for (const pin of pins) {
-      const group = groups.get(pin.project.id) ?? { project: pin.project, pins: [] }
-      group.pins.push(pin)
-      groups.set(pin.project.id, group)
-    }
-    return [...groups.values()].sort((left, right) => right.pins[0]!.pinnedAtMs - left.pins[0]!.pinnedAtMs)
+  // Pins by project, most recently pinned first; each project lists its own at the top.
+  const pinsByProject = useMemo(() => {
+    const groups = new Map<string, SessionPin[]>()
+    for (const pin of [...pins].sort((left, right) => right.pinnedAtMs - left.pinnedAtMs)) groups.set(pin.project.id, [...(groups.get(pin.project.id) ?? []), pin])
+    return groups
   }, [pins])
-  const pinnedSessionKeys = useMemo(() => new Set(pins.map((pin) => pin.session.id)), [pins])
-  const projectRows = useMemo(
-    () => (selectedProjectContext && !projects.some((project) => project.id === selectedProjectContext.id) ? [...projects, selectedProjectContext] : projects),
-    [projects, selectedProjectContext],
-  )
+  // The loaded projects, then the selected project and projects with pins that are not loaded yet (a later page), so a
+  // pinned session is always in the rail.
+  const projectRows = useMemo(() => {
+    const extra = [...(selectedProjectContext ? [selectedProjectContext] : []), ...pins.map((pin) => pin.project)]
+    const rows = [...projects]
+    for (const project of extra) if (!rows.some((row) => row.id === project.id)) rows.push(project)
+    return rows
+  }, [projects, selectedProjectContext, pins])
 
   function expandProject(projectId: string) {
     setExpandedProjectIds((current) => {
       if (current.has(projectId)) return current
       const next = new Set(current)
       next.add(projectId)
-      return next
-    })
-  }
-
-  function togglePinnedProject(projectId: string) {
-    setExpandedPinnedProjectIds((current) => {
-      const next = new Set(current)
-      if (next.has(projectId)) next.delete(projectId)
-      else next.add(projectId)
       return next
     })
   }
@@ -809,15 +846,8 @@ export function ProjectSessionRail({
       return
     }
     pendingSelectionRef.current = null
-    setSelectionSource('projects')
     if (!selectedProjectId) return
     expandProject(selectedProjectId)
-    setExpandedPinnedProjectIds((current) => {
-      if (!current.has(selectedProjectId)) return current
-      const next = new Set(current)
-      next.delete(selectedProjectId)
-      return next
-    })
   }, [selectedProjectId, selectedSessionId])
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: expandProject is redefined every render; adding it would re-run this effect each render. It only calls setExpandedProjectIds with an updater (stable identity) — run only when the highlighted session changes.
@@ -842,30 +872,9 @@ export function ProjectSessionRail({
     onVisibleProjectIdsChange?.(visibleProjectIds)
   }, [onVisibleProjectIdsChange, visibleProjectIds])
 
-  function focusSection(source: 'pinned' | 'projects', projectId: string) {
-    setSelectionSource(source)
-    if (source === 'pinned') {
-      setExpandedProjectIds((current) => {
-        if (!current.has(projectId)) return current
-        const next = new Set(current)
-        next.delete(projectId)
-        return next
-      })
-    } else {
-      setExpandedPinnedProjectIds((current) => {
-        if (!current.has(projectId)) return current
-        const next = new Set(current)
-        next.delete(projectId)
-        return next
-      })
-    }
-  }
-
-  function selectSession(source: 'pinned' | 'projects', projectId: string, sessionId: string) {
-    focusSection(source, projectId)
+  function selectSession(projectId: string, sessionId: string) {
     pendingSelectionRef.current = sessionId
-    if (source === 'pinned') setExpandedPinnedProjectIds((current) => new Set(current).add(projectId))
-    else expandProject(projectId)
+    expandProject(projectId)
     onSelectSession(projectId, sessionId)
   }
 
@@ -876,61 +885,6 @@ export function ProjectSessionRail({
 
   return (
     <aside className="project-rail" id="project-session-rail" aria-label="Projects and sessions" onScroll={handleProjectRailScroll}>
-      {pinnedGroups.length > 0 ? (
-        <section className="sidebar-section app-sidebar-pinned" aria-labelledby="pinned-sidebar-section-heading">
-          <header className="app-sidebar-projects-header">
-            <h2 className="app-sidebar-group-label" id="pinned-sidebar-section-heading">
-              PINNED
-            </h2>
-            <RefreshListsButton refreshing={refreshingProjects} reconnecting={listUpdatesReconnecting} onRefresh={onRefreshProjects} />
-          </header>
-          <div className="project-tree">
-            {pinnedGroups.map(({ project, pins: projectPins }) => {
-              const expanded = expandedPinnedProjectIds.has(project.id)
-              const regionId = `pinned-${projectSessionsRegionId(project.id)}`
-              return (
-                <div className="project-card-wrap project-tree-item" key={project.id}>
-                  <ProjectCard
-                    project={project}
-                    selected={selectionSource === 'pinned' && selectedProjectId === project.id}
-                    expanded={expanded}
-                    sessionsRegionId={regionId}
-                    onToggleExpanded={() => {
-                      focusSection('pinned', project.id)
-                      togglePinnedProject(project.id)
-                    }}
-                    onSelectProject={() => {
-                      pendingSelectionRef.current = `${project.id}\0`
-                      onSelectProject(project.id)
-                    }}
-                  />
-                  {expanded ? (
-                    <div className="project-sessions" id={regionId}>
-                      <ul className="session-list rail-session-list">
-                        {projectPins.map((pin) => (
-                          <SessionRow
-                            key={pin.session.id}
-                            projectId={project.id}
-                            session={pin.session}
-                            selected={selectionSource === 'pinned' && selectedSessionId === pin.session.id}
-                            pinned
-                            onSelect={() => selectSession('pinned', project.id, pin.session.id)}
-                            onDeleteSession={onDeleteSession}
-                            onRenameSession={onRenameSession}
-                            onPinSession={onPinSession}
-                            onForkSession={onForkSession}
-                            onRestartSession={onRestartSession}
-                          />
-                        ))}
-                      </ul>
-                    </div>
-                  ) : null}
-                </div>
-              )
-            })}
-          </div>
-        </section>
-      ) : null}
       <section className="sidebar-section" aria-labelledby="projects-sidebar-section-heading">
         <header className="app-sidebar-projects-header">
           <h2 className="app-sidebar-group-label" id="projects-sidebar-section-heading">
@@ -943,22 +897,19 @@ export function ProjectSessionRail({
             <ProjectSessionBranch
               key={project.id}
               project={project}
-              selectedProjectId={selectionSource === 'projects' ? selectedProjectId : null}
-              selectedSessionId={selectionSource === 'projects' ? selectedSessionId : null}
+              selectedProjectId={selectedProjectId}
+              selectedSessionId={selectedSessionId}
               highlightedSessionId={highlightedSession?.projectId === project.id ? highlightedSession.sessionId : null}
               selectedSessionSummary={selectedProjectId === project.id ? selectedSessionSummary : null}
               expanded={expandedProjectIds.has(project.id)}
               visibleSessionStates={visibleSessionStates}
-              onToggleExpanded={() => {
-                focusSection('projects', project.id)
-                toggleProject(project.id)
-              }}
+              onToggleExpanded={() => toggleProject(project.id)}
               onSelectProject={() => {
                 pendingSelectionRef.current = `${project.id}\0`
                 onSelectProject(project.id)
               }}
-              onSelectSession={(projectId, sessionId) => selectSession('projects', projectId, sessionId)}
-              pinnedSessionKeys={pinnedSessionKeys}
+              onSelectSession={selectSession}
+              pins={pinsByProject.get(project.id) ?? NO_PINS}
               onDeleteSession={onDeleteSession}
               onRenameSession={onRenameSession}
               onPinSession={onPinSession}
@@ -979,11 +930,12 @@ export function ProjectSessionRail({
   )
 }
 
-export function useProjectSessionSelection({ sessionLimit = 10, selectInitialProject = true, enabled = true }: { sessionLimit?: number; selectInitialProject?: boolean; enabled?: boolean } = {}) {
+/**
+ * One machine's project list and the selected project's sessions. The selection itself belongs to the workbench (it
+ * names its machine); a machine's sidebar section passes it in while the selection is on that machine, null otherwise.
+ */
+export function useProjectSessionData({ selectedProjectId, selectedSessionId, sessionLimit = 10 }: { selectedProjectId: string | null; selectedSessionId: string | null; sessionLimit?: number }) {
   const api = useMachineApi()
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null)
-  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null)
-  const [shouldSelectInitialProject, setShouldSelectInitialProject] = useState(selectInitialProject)
   const projectsQuery = useInfiniteQuery({
     queryKey: sessionQueryKeys.projects,
     initialPageParam: null as string | null,
@@ -992,8 +944,8 @@ export function useProjectSessionSelection({ sessionLimit = 10, selectInitialPro
     retry: false,
     refetchInterval: false,
     refetchOnWindowFocus: false,
-    enabled,
   })
+  const projectList = useMemo(() => projectsQuery.data?.pages.flatMap((page) => page.projects) ?? [], [projectsQuery.data])
   const selectedProjectSessionsQuery = useQuery({
     queryKey: sessionQueryKeys.projectSessionsDetail(selectedProjectId, sessionLimit, selectedSessionId),
     queryFn: async (): Promise<ProjectSessionsResponse & { selectedSessionDetail?: SessionSummary | null }> => {
@@ -1008,44 +960,11 @@ export function useProjectSessionSelection({ sessionLimit = 10, selectInitialPro
         selectedSessionDetail: window?.selectedSessionDetail,
       }
     },
-    enabled: enabled && Boolean(selectedProjectId),
+    enabled: Boolean(selectedProjectId),
     retry: false,
     refetchInterval: false,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
   })
-  const projectList = useMemo(() => projectsQuery.data?.pages.flatMap((page) => page.projects) ?? [], [projectsQuery.data])
-
-  useEffect(() => {
-    if (shouldSelectInitialProject && !selectedProjectId && projectList.length > 0) setSelectedProjectId(projectList[0]!.id)
-  }, [projectList, selectedProjectId, shouldSelectInitialProject])
-
-  const clearSelection = useCallback(() => {
-    setShouldSelectInitialProject(false)
-    setSelectedProjectId(null)
-    setSelectedSessionId(null)
-  }, [])
-  const selectProject = useCallback((projectId: string) => {
-    setShouldSelectInitialProject(false)
-    setSelectedProjectId(projectId)
-    setSelectedSessionId(null)
-  }, [])
-  const selectSession = useCallback((projectId: string, sessionId: string) => {
-    setShouldSelectInitialProject(false)
-    setSelectedProjectId(projectId)
-    setSelectedSessionId(sessionId)
-  }, [])
-
-  return {
-    selectedProjectId,
-    selectedSessionId,
-    setSelectedSessionId,
-    setSelectedProjectId,
-    clearSelection,
-    projectsQuery,
-    selectedProjectSessionsQuery,
-    projectList,
-    selectProject,
-    selectSession,
-  }
+  return { projectsQuery, projectList, selectedProjectSessionsQuery }
 }

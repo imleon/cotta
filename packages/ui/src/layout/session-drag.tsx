@@ -4,7 +4,8 @@ import type { SplitSide } from './layout-model'
 /** Drag payload type for a rail session dragged onto the main area. */
 export const SESSION_DRAG_TYPE = 'application/x-cotta-session'
 
-export type DraggedSession = { projectId: string; sessionId: string }
+/** A rail session; `machineId` names the machine whose rail it came from (absent: the workbench's own machine). */
+export type DraggedSession = { machineId?: string; projectId: string; sessionId: string }
 
 export function writeDraggedSession(event: DragEvent, session: DraggedSession): void {
   event.dataTransfer.setData(SESSION_DRAG_TYPE, JSON.stringify(session))
@@ -14,7 +15,8 @@ export function writeDraggedSession(event: DragEvent, session: DraggedSession): 
 function readDraggedSession(event: DragEvent): DraggedSession | null {
   try {
     const value = JSON.parse(event.dataTransfer.getData(SESSION_DRAG_TYPE)) as Partial<DraggedSession>
-    return typeof value.projectId === 'string' && typeof value.sessionId === 'string' ? { projectId: value.projectId, sessionId: value.sessionId } : null
+    if (typeof value.projectId !== 'string' || typeof value.sessionId !== 'string') return null
+    return typeof value.machineId === 'string' ? { machineId: value.machineId, projectId: value.projectId, sessionId: value.sessionId } : { projectId: value.projectId, sessionId: value.sessionId }
   } catch {
     return null
   }
@@ -85,7 +87,7 @@ export function PaneDropTarget({ allowSides, onDropSession, children }: { allowS
  * expanding a project in the rail only expands it, instead of also replacing the focused pane), and how to open a
  * session beside the focus.
  */
-export type RailPanes = { openSessionIds: ReadonlySet<string>; split: boolean; canOpenInSplit: boolean; openInSplit: (session: DraggedSession) => void }
+export type RailPanes = { machineId?: string; openSessionIds: ReadonlySet<string>; split: boolean; canOpenInSplit: boolean; openInSplit: (session: DraggedSession) => void }
 
 const RailPanesContext = createContext<RailPanes | null>(null)
 

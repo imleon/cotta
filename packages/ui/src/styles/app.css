@@ -2407,3 +2407,135 @@
   background: var(--danger-default);
   color: var(--text-on-accent);
 }
+
+/* Machine nodes: with more than one machine, each machine's projects sit under its node in the sidebar. */
+.machine-node {
+  display: grid;
+  min-width: 0;
+  align-content: start;
+}
+
+.machine-node + .machine-node {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.machine-node-row {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 6px 2px;
+}
+
+.machine-node-header {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 650;
+  text-align: left;
+  cursor: pointer;
+}
+
+.machine-node > .machine-node-header {
+  margin: 6px 6px 2px;
+}
+
+.machine-node-header:hover:not(:disabled),
+.machine-node-header:focus-visible {
+  color: var(--text-primary);
+}
+
+.machine-node-header:disabled {
+  cursor: default;
+}
+
+.machine-node[data-selected="true"] .machine-node-label {
+  color: var(--text-primary);
+}
+
+.machine-node-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.machine-node-chevron {
+  width: 0;
+  height: 0;
+  flex: none;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  border-left: 5px solid currentColor;
+  transition: transform 120ms ease;
+}
+
+.machine-node-chevron[data-open="true"] {
+  transform: rotate(90deg);
+}
+
+.machine-node-status {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--text-tertiary);
+}
+
+.machine-node-status.online {
+  background: var(--success-default);
+}
+
+.machine-node-status.connecting {
+  background: var(--warning-default);
+}
+
+.machine-node-status.offline {
+  background: var(--danger-default);
+}
+
+.machine-node-action {
+  flex: none;
+  padding: 2px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.machine-node-projects > .project-rail {
+  padding: 4px 0 8px;
+}
+
+.machine-add {
+  margin: 6px 10px 10px;
+  padding: 4px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.machine-add:hover,
+.machine-add:focus-visible {
+  color: var(--text-primary);
+}
+
+/* A pinned session sits at the top of its project, marked; a collapsed project still lists its pins. */
+.session-pin-mark {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  color: var(--text-tertiary);
+}

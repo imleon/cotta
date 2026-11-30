@@ -1,3 +1,4 @@
+import type { AccountPreferences, AccountPreferencesResponse } from '@cotta/shared/cloud-protocol'
 import { createContext, type ReactNode, useContext } from 'react'
 import { faviconHref, type TabStatus } from '../app/tab-status'
 
@@ -21,6 +22,24 @@ export type HostNavigation = {
  * What the shared UI asks of the app that hosts it. Components reach the page URL, the window title and other
  * host-owned surfaces only through this, so Web and Desktop can each provide their own.
  */
+/** The app's sign-in to the user's Cotta account. */
+export type CloudAccountState = { status: 'signed_out'; error: string | null } | { status: 'signing_in' } | { status: 'signed_in'; githubLogin: string }
+
+/**
+ * The user's Cotta account, where the host has one (Desktop): its sign-in, and the account's preferences — the
+ * defaults for new sessions, which every machine of the account takes in place of its own.
+ */
+export type HostAccount = {
+  state(): Promise<CloudAccountState>
+  subscribe(listener: (state: CloudAccountState) => void): () => void
+  signIn(): Promise<void>
+  cancelSignIn(): Promise<void>
+  signOut(): Promise<void>
+  /** Null when signed out or the cloud cannot be reached. */
+  preferences(): Promise<AccountPreferencesResponse | null>
+  savePreferences(preferences: AccountPreferences): Promise<AccountPreferencesResponse>
+}
+
 export type WorkbenchHost = {
   navigation: HostNavigation
   /** The window title (the page title in a browser). */
@@ -35,6 +54,8 @@ export type WorkbenchHost = {
   tagline: string | null
   /** Whether the tools area offers terminal tabs. */
   terminal: boolean
+  /** The user's Cotta account; absent where the host has none (the transitional web app). */
+  account?: HostAccount
 }
 
 export function browserNavigation(): HostNavigation {

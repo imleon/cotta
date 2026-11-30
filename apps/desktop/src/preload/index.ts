@@ -23,6 +23,8 @@ const bridge: CottaDesktopBridge = {
   cloudSignIn: () => ipcRenderer.invoke('cloud:sign-in'),
   cancelCloudSignIn: () => ipcRenderer.invoke('cloud:cancel-sign-in'),
   cloudSignOut: () => ipcRenderer.invoke('cloud:sign-out'),
+  cloudPreferences: () => ipcRenderer.invoke('cloud:preferences'),
+  saveCloudPreferences: (preferences) => ipcRenderer.invoke('cloud:save-preferences', preferences),
 }
 
 contextBridge.exposeInMainWorld('cottaDesktop', bridge)

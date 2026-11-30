@@ -1,3 +1,5 @@
+import type { AccountPreferences, AccountPreferencesResponse } from '@cotta/shared/cloud-protocol'
+
 /** The machine on this Mac; SSH machines get ids of their own (`ssh-…`), direct ones `direct-…`. */
 export const LOCAL_MACHINE_ID = 'local'
 /** Where the page reaches a machine: the main process forwards `cotta://app/machines/<id>/…` with the client's session. */
@@ -69,6 +71,9 @@ export type CottaDesktopBridge = {
   cloudSignIn(): Promise<void>
   cancelCloudSignIn(): Promise<void>
   cloudSignOut(): Promise<void>
+  /** The account's preferences (defaults for new sessions); null when signed out or unreachable. */
+  cloudPreferences(): Promise<AccountPreferencesResponse | null>
+  saveCloudPreferences(preferences: AccountPreferences): Promise<AccountPreferencesResponse>
   /** Opens an http(s) URL in the user's browser. */
   openExternal(url: string): Promise<void>
 }

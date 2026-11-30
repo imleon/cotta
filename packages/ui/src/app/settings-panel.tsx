@@ -92,6 +92,30 @@ function ModelSection({ children }: { children: ReactNode }) {
   )
 }
 
+/** This machine's Cotta version, Claude Code CLI and uptime. */
+export function MachineBuildInfo({ timeZone }: { timeZone: string }) {
+  const api = useMachineApi()
+  const buildInfo = useQuery({ queryKey: ['build-info'], queryFn: api.fetchBuildInfo, retry: false })
+  if (!buildInfo.data) return null
+  return (
+    <footer className="settings-build-info">
+      <span>
+        Cotta version {buildInfo.data.version}
+        {buildInfo.data.commit ? (
+          <>
+            {' (commit '}
+            <code>{buildInfo.data.commit}</code>)
+          </>
+        ) : null}
+      </span>
+      <ClaudeCliStatusLine />
+      <span>
+        Started {formatStartedAt(buildInfo.data.uptimeSeconds, timeZone)} ({formatUptime(buildInfo.data.uptimeSeconds)})
+      </span>
+    </footer>
+  )
+}
+
 /**
  * This machine's Claude Code CLI. Cotta does not install or update it; when it is missing or too old this says how
  * to fix it, and Recheck picks up the change without restarting the daemon.
@@ -134,10 +158,22 @@ function ClaudeCliStatusLine() {
   )
 }
 
-export function SettingsPanel({ settings, authSession, onLogout }: { settings: AppSettings; authSession: AuthSessionResponse | undefined; onLogout: () => Promise<void> }) {
+export type SettingsPanelProps = {
+  settings: AppSettings
+  authSession: AuthSessionResponse | undefined
+  onLogout: () => Promise<void>
+  /**
+   * Edits the account's preferences instead of this machine's settings: `settings` holds them, `save` stores them.
+   * Only the preference sections show, and the default permission cannot be bypass (the cloud may not grant it).
+   */
+  account?: { save(update: AppSettingsUpdate): Promise<void> }
+  /** In place of the page title, when the panel is one tab of a larger Settings page. */
+  header?: ReactNode
+}
+
+export function SettingsPanel({ settings, authSession, onLogout, account, header }: SettingsPanelProps) {
   const api = useMachineApi()
   const queryClient = useQueryClient()
-  const buildInfo = useQuery({ queryKey: ['build-info'], queryFn: api.fetchBuildInfo, retry: false })
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(settings.defaultPermissionMode)
   const [model, setModel] = useState<ModelSelection | DefaultTurnOption>(settings.defaultModel ?? DEFAULT_TURN_OPTION)
   const [effort, setEffort] = useState<EffortLevel | DefaultTurnOption>(settings.defaultEffort ?? DEFAULT_TURN_OPTION)
@@ -248,8 +284,8 @@ export function SettingsPanel({ settings, authSession, onLogout }: { settings: A
     setSaving(true)
     setStatus(null)
     try {
-      const response = await api.saveSettings(update)
-      queryClient.setQueryData(['settings'], response)
+      if (account) await account.save(update)
+      else queryClient.setQueryData(['settings'], await api.saveSettings(update))
       setStatus({ message: 'Saved', tone: 'success' })
     } catch (error) {
       setStatus({ message: error instanceof Error ? error.message : String(error), tone: 'error' })
@@ -328,10 +364,12 @@ export function SettingsPanel({ settings, authSession, onLogout }: { settings: A
 
   return (
     <section className="detail-panel settings-panel" aria-label="Settings">
-      <div className="settings-section">
-        <h2>Settings</h2>
-        <p className="muted">Tune how Cotta works so every session fits the way you work.</p>
-      </div>
+      {header ?? (
+        <div className="settings-section">
+          <h2>Settings</h2>
+          <p className="muted">Tune how Cotta works so every session fits the way you work.</p>
+        </div>
+      )}
 
       <ModelSection>
         <form className="settings-row" onSubmit={(event) => event.preventDefault()}>
@@ -482,7 +520,7 @@ export function SettingsPanel({ settings, authSession, onLogout }: { settings: A
               </button>
               {permissionMenuOpen ? (
                 <div className="permission-mode-menu settings-menu" role="menu" aria-label="Default permission mode">
-                  {PERMISSION_MODE_OPTIONS.map((option) => (
+                  {PERMISSION_MODE_OPTIONS.filter((option) => !account || option.value !== 'bypassPermissions').map((option) => (
                     <button
                       key={option.value}
                       type="button"
@@ -526,20 +564,22 @@ export function SettingsPanel({ settings, authSession, onLogout }: { settings: A
           </div>
         </form>
 
-        <form className="settings-row" onSubmit={(event) => event.preventDefault()}>
-          <div className="settings-card-copy">
-            <h3>Show Debug</h3>
-            <p className="muted">Show the Debug entry in the app navigation.</p>
-          </div>
-          <div className="settings-card-controls">
-            <button type="button" className="settings-switch" role="switch" aria-checked={settings.showDebugNav} disabled={saving} onClick={() => void saveShowDebugNav(!settings.showDebugNav)}>
-              <span className="settings-switch-thumb" />
-            </button>
-          </div>
-        </form>
+        {account ? null : (
+          <form className="settings-row" onSubmit={(event) => event.preventDefault()}>
+            <div className="settings-card-copy">
+              <h3>Show Debug</h3>
+              <p className="muted">Show the Debug entry in the app navigation.</p>
+            </div>
+            <div className="settings-card-controls">
+              <button type="button" className="settings-switch" role="switch" aria-checked={settings.showDebugNav} disabled={saving} onClick={() => void saveShowDebugNav(!settings.showDebugNav)}>
+                <span className="settings-switch-thumb" />
+              </button>
+            </div>
+          </form>
+        )}
       </section>
 
-      {authSession?.authenticated && authSession.user ? (
+      {!account && authSession?.authenticated && authSession.user ? (
         <section className="settings-group" aria-labelledby="settings-account-heading">
           <h3 className="settings-group-title" id="settings-account-heading">
             Account
@@ -636,23 +676,7 @@ export function SettingsPanel({ settings, authSession, onLogout }: { settings: A
         </div>
       ) : null}
 
-      {buildInfo.data ? (
-        <footer className="settings-build-info">
-          <span>
-            Cotta version {buildInfo.data.version}
-            {buildInfo.data.commit ? (
-              <>
-                {' (commit '}
-                <code>{buildInfo.data.commit}</code>)
-              </>
-            ) : null}
-          </span>
-          <ClaudeCliStatusLine />
-          <span>
-            Started {formatStartedAt(buildInfo.data.uptimeSeconds, settings.timeZone)} ({formatUptime(buildInfo.data.uptimeSeconds)})
-          </span>
-        </footer>
-      ) : null}
+      {account ? null : <MachineBuildInfo timeZone={settings.timeZone} />}
     </section>
   )
 }

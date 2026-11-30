@@ -22,6 +22,7 @@ import { type DirectPairing, registerDirectPairRoute } from './direct-pairing.js
 import { loadEnvironmentAtStart } from './environment.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
 import { LiveTurnManager } from './live-turn-manager.js'
+import { registerMachineUpdateRoutes } from './machine-update.js'
 import { defaultModelCatalogProvider, type ModelCatalogProvider } from './model-catalog.js'
 import { ProjectFilesWatcherRegistry } from './project-files-watcher-registry.js'
 import type { RequestLedger } from './request-ledger.js'
@@ -177,6 +178,7 @@ export function createApp(input: CreateAppInput): Hono {
   auth.registerRoutes(app)
   input.clientAuthenticator?.registerRoutes(app)
   if (input.direct) registerDirectPairRoute(app, { ...input.direct, isDirect: isDirectRequest })
+  registerMachineUpdateRoutes(app)
   // After a client saves account preferences; answers with the settings now in effect.
   if (input.refreshAccountPreferences) {
     const refresh = input.refreshAccountPreferences

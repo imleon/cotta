@@ -1293,3 +1293,14 @@
   padding: 0;
   box-shadow: none;
 }
+
+.settings-update-log {
+  max-height: 200px;
+  overflow: auto;
+  margin: 6px 0 0;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  padding: 8px;
+  font-size: 11px;
+  white-space: pre-wrap;
+}

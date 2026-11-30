@@ -165,6 +165,7 @@ app.whenReady().then(() => {
   ipcMain.handle('open-external', (_event, url: string) => {
     if (typeof url === 'string' && /^https?:\/\//.test(url)) return shell.openExternal(url)
   })
+  ipcMain.handle('app:machine-version', () => daemonVersion())
   ipcMain.handle('cloud:state', () => cloudAccount.state())
   ipcMain.handle('cloud:sign-in', async () => {
     await cloudAccount.signIn()

@@ -54,6 +54,8 @@ export type WorkbenchHost = {
   tagline: string | null
   /** Whether the tools area offers terminal tabs. */
   terminal: boolean
+  /** The Cotta release this app goes with, which its machines should run; absent where the host cannot update them. */
+  machineVersion?: string
   /** The user's Cotta account; absent where the host has none (the transitional web app). */
   account?: HostAccount
 }

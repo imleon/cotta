@@ -2,12 +2,14 @@
 # Installs the Cotta daemon for the current user (stage 4, E3/E9): no root, no system Node.
 #
 #   curl -fsSL https://raw.githubusercontent.com/imleon/cotta/main/apps/daemon/install.sh | sh
-#   sh install.sh [--version <v>] [--archive <file.tar.gz>] [--no-service]
+#   sh install.sh [--version <v>] [--archive <file.tar.gz>] [--no-service] [--connect <address> [--pair <code>]]
 #
 # Downloads cotta-<version>-<platform>.tar.gz from GitHub Releases, verifies its sha256, unpacks it to
 # ~/.cotta/versions/<version>, points ~/.cotta/current at it, links ~/.local/bin/cotta, detects the PATH from your
 # login shell, and runs the server as your login service. Re-running upgrades in place; older versions stay in
 # ~/.cotta/versions until removed. Claude Code itself is not installed: install it yourself and sign in.
+# With --connect (the command a Cotta app gives for a machine it cannot reach over SSH), it then registers the
+# machine and runs `cotta connect`, so the app can reach it directly at that address.
 set -eu
 
 REPO="imleon/cotta"
@@ -16,6 +18,8 @@ BIN_DIR="${HOME}/.local/bin"
 version=""
 archive=""
 service=1
+connect=""
+pair=""
 
 say() { printf '%s\n' "$*"; }
 fail() { printf 'cotta install: %s\n' "$*" >&2; exit 1; }
@@ -25,10 +29,15 @@ while [ $# -gt 0 ]; do
     --version) [ $# -ge 2 ] || fail "--version needs a value"; version="${2#v}"; shift 2 ;;
     --archive) [ $# -ge 2 ] || fail "--archive needs a file"; archive="$2"; shift 2 ;;
     --no-service) service=0; shift ;;
-    -h|--help) sed -n '2,12p' "$0" 2>/dev/null || true; exit 0 ;;
+    --connect) [ $# -ge 2 ] || fail "--connect needs an address"; connect="$2"; shift 2 ;;
+    --pair) [ $# -ge 2 ] || fail "--pair needs a code"; pair="$2"; shift 2 ;;
+    -h|--help) sed -n '2,15p' "$0" 2>/dev/null || true; exit 0 ;;
     *) fail "unknown option $1" ;;
   esac
 done
+
+[ -z "$connect" ] || [ "$service" -eq 1 ] || fail "--connect needs the service (drop --no-service)"
+[ -z "$pair" ] || [ -n "$connect" ] || fail "--pair goes with --connect"
 
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64|Linux-amd64) platform="linux-x64" ;;
@@ -126,4 +135,15 @@ else
   say "Skipped the service. Start the server with \`cotta service install\` or \`cotta start\`."
 fi
 
-say "Next: \`cotta register\` links this machine to your Cotta account."
+if [ -z "$connect" ]; then
+  say "Next: \`cotta register\` links this machine to your Cotta account."
+  exit 0
+fi
+
+# Direct connection for the app that gave this command: register (returns at once when already registered), then
+# listen on the interface behind the address the app connects to, and wait for the app to pair.
+"$cotta" register || fail "registration did not finish; run the same command again to continue"
+if [ -n "$pair" ]; then
+  exec "$cotta" connect --listen "$connect" --pair "$pair"
+fi
+exec "$cotta" connect --listen "$connect"

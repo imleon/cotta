@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import type { Database } from './app.js'
 
@@ -6,7 +6,12 @@ import type { Database } from './app.js'
 export function testDatabase(): Database & { raw: DatabaseSync } {
   const raw = new DatabaseSync(':memory:')
   raw.exec('PRAGMA foreign_keys = ON')
-  raw.exec(readFileSync(new URL('../migrations/0001_init.sql', import.meta.url), 'utf8'))
+  // Every migration in order, as `wrangler d1 migrations apply` runs them.
+  const migrations = new URL('../migrations/', import.meta.url)
+  for (const file of readdirSync(migrations)
+    .filter((name) => name.endsWith('.sql'))
+    .sort())
+    raw.exec(readFileSync(new URL(file, migrations), 'utf8'))
   return {
     raw,
     prepare(sql) {

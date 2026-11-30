@@ -57,10 +57,19 @@ export const machineRegistrationPollResponseSchema = z.discriminatedUnion('statu
 ])
 export type MachineRegistrationPollResponse = z.infer<typeof machineRegistrationPollResponseSchema>
 
+/** Where a machine's direct listener can be reached, and the certificate clients pin (stage 5, direct connections). */
+export const machineAddressSchema = z.strictObject({
+  url: z.string().regex(/^https:\/\/[^/\s]{1,260}$/),
+  certificateFingerprint: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+})
+export type MachineAddress = z.infer<typeof machineAddressSchema>
+
 export const machineHeartbeatRequestSchema = z.strictObject({
   timestampMs: z.number().int().nonnegative(),
   version: z.string().min(1).max(64),
   platform,
+  /** Absent when the machine has no direct listener. */
+  addresses: z.array(machineAddressSchema).max(8).optional(),
 })
 export type MachineHeartbeatRequest = z.infer<typeof machineHeartbeatRequestSchema>
 
@@ -76,5 +85,7 @@ export const cloudMachineSchema = z.object({
   registeredAtMs: z.number(),
   lastSeenAtMs: z.number().nullable(),
   online: z.boolean(),
+  /** From the machine's latest heartbeat; empty when it has no direct listener. */
+  addresses: z.array(machineAddressSchema).default([]),
 })
 export type CloudMachine = z.infer<typeof cloudMachineSchema>

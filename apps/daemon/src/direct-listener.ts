@@ -1,0 +1,246 @@
+import { X509Certificate } from 'node:crypto'
+import { lookup } from 'node:dns/promises'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer, type Server } from 'node:https'
+import { isIP } from 'node:net'
+import { type NetworkInterfaceInfo, networkInterfaces } from 'node:os'
+import { join } from 'node:path'
+import { createAdaptorServer } from '@hono/node-server'
+import type { Context, Hono, Next } from 'hono'
+import { z } from 'zod'
+import { bearerToken, type ClientAuthenticator } from './client-auth.js'
+import { identityDir } from './machine-identity.js'
+import { certificateFingerprint, createSelfSignedCertificate } from './self-signed-certificate.js'
+
+/**
+ * Direct connections: a second, TLS-only listener on one network interface of this machine, for clients that cannot
+ * reach the daemon over SSH. The user picks the interface by the address they connect to; when that interface's
+ * address changes, the listener moves to the new one. It serves only what a trusted client needs (see `directGuard`).
+ */
+
+export const DIRECT_SETTINGS_SCOPE = 'direct'
+const DIRECT_STATUS_SCOPE = 'direct-status'
+export const DEFAULT_DIRECT_PORT = 3443
+const RECONCILE_INTERVAL_MS = 10_000
+
+const configSchema = z.object({
+  enabled: z.literal(true),
+  /** What the user connected to, as typed (an IP or a host name); shown back to them. */
+  address: z.string().min(1),
+  interface: z.string().min(1),
+  family: z.enum(['IPv4', 'IPv6']),
+  port: z.number().int().min(1).max(65535),
+})
+export type DirectConfig = z.infer<typeof configSchema>
+
+const statusSchema = z.object({ url: z.string().nullable(), error: z.string().nullable(), updatedAtMs: z.number() })
+export type DirectStatus = z.infer<typeof statusSchema>
+
+type SettingsStore = { getAll(scope?: string): Record<string, unknown>; setMany(scope: string, settings: Record<string, unknown>): void }
+type Interfaces = () => NodeJS.Dict<NetworkInterfaceInfo[]>
+
+export function readDirectConfig(settings: SettingsStore): DirectConfig | null {
+  const parsed = configSchema.safeParse(settings.getAll(DIRECT_SETTINGS_SCOPE))
+  return parsed.success ? parsed.data : null
+}
+
+export function writeDirectConfig(settings: SettingsStore, config: DirectConfig | null): void {
+  settings.setMany(DIRECT_SETTINGS_SCOPE, config ?? { enabled: undefined, address: undefined, interface: undefined, family: undefined, port: undefined })
+}
+
+export function readDirectStatus(settings: SettingsStore): DirectStatus | null {
+  const parsed = statusSchema.safeParse(settings.getAll(DIRECT_STATUS_SCOPE))
+  return parsed.success ? parsed.data : null
+}
+
+/** The IPs an address stands for: itself when it is one, otherwise what the name resolves to here. */
+export async function resolveAddress(address: string, resolve: (name: string) => Promise<Array<{ address: string }>> = (name) => lookup(name, { all: true })): Promise<string[]> {
+  const bare = address.replace(/^\[|\]$/g, '')
+  if (isIP(bare)) return [bare]
+  try {
+    return [...new Set((await resolve(bare)).map((entry) => entry.address))]
+  } catch {
+    return []
+  }
+}
+
+/** The interface of this machine that holds one of `ips`; loopback only when asked for by a loopback address. */
+export function interfaceFor(ips: readonly string[], interfaces: Interfaces = networkInterfaces): { name: string; family: 'IPv4' | 'IPv6'; address: string } | null {
+  for (const [name, infos] of Object.entries(interfaces())) {
+    for (const info of infos ?? []) {
+      if (ips.includes(info.address) && (info.family === 'IPv4' || info.family === 'IPv6')) return { name, family: info.family, address: info.address }
+    }
+  }
+  return null
+}
+
+/** Every address this machine has, for telling the user why theirs is not one of them. */
+export function localAddresses(interfaces: Interfaces = networkInterfaces): string[] {
+  return Object.values(interfaces())
+    .flatMap((infos) => infos ?? [])
+    .filter((info) => !info.internal)
+    .map((info) => info.address)
+}
+
+/** The interface's current address of the family the user connected over (its first one, as the system lists them). */
+export function currentInterfaceAddress(config: Pick<DirectConfig, 'interface' | 'family'>, interfaces: Interfaces = networkInterfaces): string | null {
+  const infos = interfaces()[config.interface] ?? []
+  // A temporary or link-local IPv6 address would change under the client or not route; prefer a stable global one.
+  const candidates = infos.filter((info) => info.family === config.family && !(info.family === 'IPv6' && info.address.toLowerCase().startsWith('fe80:')))
+  return candidates[0]?.address ?? null
+}
+
+export function directUrl(host: string, port: number): string {
+  return `https://${host.includes(':') ? `[${host}]` : host}:${port}`
+}
+
+/** The listener's certificate: made on first use beside the machine identity, kept so clients can pin it. */
+export function loadOrCreateDirectCertificate(dir = identityDir()): { keyPem: string; certificatePem: string; fingerprint: string } {
+  const keyPath = join(dir, 'direct-tls.key')
+  const certificatePath = join(dir, 'direct-tls.crt')
+  if (!existsSync(keyPath) || !existsSync(certificatePath)) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const created = createSelfSignedCertificate()
+    // `wx`: when the daemon and `cotta connect` race, the first writer wins and the other reads its files.
+    try {
+      writeFileSync(keyPath, created.keyPem, { mode: 0o600, flag: 'wx' })
+      writeFileSync(certificatePath, created.certificatePem, { mode: 0o644, flag: 'wx' })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+  }
+  const keyPem = readFileSync(keyPath, 'utf8')
+  const certificatePem = readFileSync(certificatePath, 'utf8')
+  return { keyPem, certificatePem, fingerprint: certificateFingerprint(new X509Certificate(certificatePem).raw) }
+}
+
+type DirectEnv = { direct?: true }
+
+export function isDirectRequest(c: Context): boolean {
+  return (c.env as DirectEnv | undefined)?.direct === true
+}
+
+/** Paths the direct listener serves before a client holds a token. */
+const DIRECT_PUBLIC_PATHS = new Set(['/api/health', '/api/direct/pair', '/api/clients/challenge', '/api/clients/session'])
+
+/**
+ * On the direct listener everything but pairing, the challenge and health needs a trusted client's token: no cookie
+ * login, no anonymous share or detail pages, no web app. Requests on the local listener pass through untouched.
+ */
+export function directGuard(clientAuthenticator: Pick<ClientAuthenticator, 'authenticate'>) {
+  return async (c: Context, next: Next) => {
+    if (!isDirectRequest(c) || DIRECT_PUBLIC_PATHS.has(c.req.path)) return next()
+    const token = bearerToken(c.req.header('Authorization'))
+    if (token && clientAuthenticator.authenticate(token)) return next()
+    return c.json({ error: 'unauthorized' }, 401)
+  }
+}
+
+/**
+ * Keeps the direct listener in line with the configuration (`cotta connect`, `cotta listen off`) and with the
+ * interface's address, checking both every few seconds. Reports where it listens in the `direct-status` settings,
+ * which `cotta connect` waits on and the heartbeat reads.
+ */
+export class DirectListener {
+  private server: Server | null = null
+  private listening: { host: string; port: number } | null = null
+  private timer: NodeJS.Timeout | null = null
+  private reconciling: Promise<void> = Promise.resolve()
+
+  constructor(
+    private readonly options: {
+      app: Pick<Hono, 'fetch'>
+      settings: SettingsStore
+      certificate: () => { keyPem: string; certificatePem: string; fingerprint: string }
+      interfaces?: Interfaces
+      intervalMs?: number
+      log?: (message: string) => void
+      now?: () => number
+    },
+  ) {}
+
+  start(): void {
+    this.reconcile()
+    this.timer = setInterval(() => this.reconcile(), this.options.intervalMs ?? RECONCILE_INTERVAL_MS)
+    this.timer.unref()
+  }
+
+  /** Where it listens now, with the certificate clients pin; null when off or the interface has no address. */
+  current(): { url: string; certificateFingerprint: string } | null {
+    return this.listening ? { url: directUrl(this.listening.host, this.listening.port), certificateFingerprint: this.options.certificate().fingerprint } : null
+  }
+
+  /** Runs one check now (serialized with any running one); resolves when the listener matches the configuration. */
+  reconcile(): Promise<void> {
+    this.reconciling = this.reconciling.then(() => this.reconcileOnce()).catch((error) => this.log(`Direct connections: ${error instanceof Error ? error.message : String(error)}`))
+    return this.reconciling
+  }
+
+  async close(): Promise<void> {
+    if (this.timer) clearInterval(this.timer)
+    this.timer = null
+    await this.reconciling
+    await this.stop()
+  }
+
+  private log(message: string): void {
+    ;(this.options.log ?? console.log)(message)
+  }
+
+  private report(url: string | null, error: string | null): void {
+    const previous = readDirectStatus(this.options.settings)
+    if (previous && previous.url === url && previous.error === error) return
+    this.options.settings.setMany(DIRECT_STATUS_SCOPE, { url, error, updatedAtMs: (this.options.now ?? Date.now)() })
+  }
+
+  private async stop(): Promise<void> {
+    const server = this.server
+    this.server = null
+    this.listening = null
+    if (server) await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+
+  private async reconcileOnce(): Promise<void> {
+    const config = readDirectConfig(this.options.settings)
+    if (!config) {
+      if (this.server) this.log('Direct connections are off.')
+      await this.stop()
+      this.report(null, null)
+      return
+    }
+    const host = currentInterfaceAddress(config, this.options.interfaces)
+    if (!host) {
+      if (this.server) this.log(`Direct connections paused: ${config.interface} has no ${config.family} address.`)
+      await this.stop()
+      this.report(null, 'interface_has_no_address')
+      return
+    }
+    if (this.listening?.host === host && this.listening.port === config.port) return
+    await this.stop()
+    const certificate = this.options.certificate()
+    const app = this.options.app
+    const server = createAdaptorServer({
+      fetch: (request: Request, env: unknown) => app.fetch(request, { ...(env as object), direct: true }),
+      createServer,
+      serverOptions: { key: certificate.keyPem, cert: certificate.certificatePem },
+    }) as Server
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(config.port, host, () => {
+          server.off('error', reject)
+          resolve()
+        })
+      })
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? 'listen_failed'
+      this.log(`Direct connections could not listen on ${directUrl(host, config.port)}: ${code}`)
+      this.report(null, code === 'EADDRINUSE' ? 'port_in_use' : code)
+      return
+    }
+    this.server = server
+    this.listening = { host, port: config.port }
+    this.log(`Direct connections on ${directUrl(host, config.port)} (${config.interface})`)
+    this.report(directUrl(host, config.port), null)
+  }
+}

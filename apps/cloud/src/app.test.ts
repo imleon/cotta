@@ -129,7 +129,7 @@ describe('machine registration', () => {
     expect(await (await context.json(`/v1/machines/registrations/${registration.registrationId}/poll`, {})).json()).toEqual({ status: 'approved', machineId })
     const machines = (await (await context.app.request('https://cloud.test/v1/machines', { headers: { Cookie: cookie } })).json()) as { machines: unknown[] }
     expect(machines.machines).toEqual([
-      { machineId, name: 'mac-mini', platform: 'darwin', fingerprint: key.fingerprint, version: null, registeredAtMs: context.now(), lastSeenAtMs: null, online: false },
+      { machineId, name: 'mac-mini', platform: 'darwin', fingerprint: key.fingerprint, version: null, registeredAtMs: context.now(), lastSeenAtMs: null, online: false, addresses: [] },
     ])
   })
 
@@ -223,6 +223,22 @@ describe('heartbeat and directory', () => {
       body: body.replace('0.2.0', '9.9.9'),
     })
     expect(tampered.status).toBe(401)
+  })
+
+  it("lists the direct addresses from a machine's latest heartbeat, and clears them when one comes without", async () => {
+    const { context, cookie, heartbeat } = await registeredMachine()
+    const address = { url: 'https://100.84.24.84:3443', certificateFingerprint: `sha256:${'ab'.repeat(32)}` }
+    const list = async () =>
+      ((await (await context.app.request('https://cloud.test/v1/machines', { headers: { Cookie: cookie } })).json()) as { machines: Array<{ addresses: unknown[] }> }).machines[0]
+
+    expect(await list()).toMatchObject({ addresses: [] })
+    expect((await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'linux', addresses: [address] }))).status).toBe(200)
+    expect(await list()).toMatchObject({ addresses: [address] })
+    expect((await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'linux' }))).status).toBe(200)
+    expect(await list()).toMatchObject({ addresses: [] })
+
+    const plain = JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'linux', addresses: [{ ...address, url: 'http://100.84.24.84:3443' }] })
+    expect((await heartbeat(plain)).status).toBe(400)
   })
 
   it('lets the owner remove a machine, after which its heartbeats are refused', async () => {

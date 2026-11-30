@@ -48,23 +48,45 @@ export function machineSessionKey(machineId: string, sessionId: string): string 
   return `${machineId}\0${sessionId}`
 }
 
-const MachineScopesContext = createContext<readonly MachineScope[] | null>(null)
+/** How a machine shows in the sidebar: usable, setting up or connecting, disconnected, or waiting for the user. */
+export type MachineStatus = 'online' | 'connecting' | 'offline' | 'attention'
 
-/**
- * Every machine the workbench can show views for. A pane mounts the scope of the machine its tab names, so panes of
- * different machines sit side by side. The transitional web app provides none: it knows only its own machine.
- */
-export function MachineScopesProvider({ scopes, children }: { scopes: readonly MachineScope[]; children: ReactNode }) {
-  return <MachineScopesContext.Provider value={scopes}>{children}</MachineScopesContext.Provider>
+/** A machine the workbench lists. Only a machine with a scope (it has connected) has projects and panes. */
+export type WorkbenchMachine = { id: string; label: string; status: MachineStatus; scope: MachineScope | null }
+
+export type MachineDirectory = {
+  machines: readonly WorkbenchMachine[]
+  /** Shows a machine that has no workbench yet (setup, pairing, reconnecting); absent when the host has none. */
+  onOpenMachine?: (machineId: string) => void
+  /** Starts adding a machine; absent when the host cannot add machines. */
+  onAddMachine?: () => void
 }
 
-/** The scopes provided above by machine id, always including the current machine's. */
+const MachineDirectoryContext = createContext<MachineDirectory | null>(null)
+
+/**
+ * Every machine the workbench can show. Each one with a scope gets its own sidebar section, and a pane mounts the
+ * scope of the machine its tab names, so different machines sit side by side. The transitional web app provides none:
+ * it knows only its own machine.
+ */
+export function MachineDirectoryProvider({ directory, children }: { directory: MachineDirectory; children: ReactNode }) {
+  return <MachineDirectoryContext.Provider value={directory}>{children}</MachineDirectoryContext.Provider>
+}
+
+/** The machines provided above; without a provider, just the current machine. */
+export function useMachineDirectory(): MachineDirectory {
+  const directory = useContext(MachineDirectoryContext)
+  const current = useContext(MachineScopeContext)
+  return useMemo(() => directory ?? { machines: [{ id: current.machineId, label: 'This machine', status: 'online', scope: current }] }, [directory, current])
+}
+
+/** The scopes of every connected machine by id, always including the current machine's. */
 export function useMachineScopes(): ReadonlyMap<string, MachineScope> {
-  const scopes = useContext(MachineScopesContext)
+  const { machines } = useMachineDirectory()
   const current = useContext(MachineScopeContext)
   return useMemo(() => {
-    const byId = new Map((scopes ?? []).map((scope) => [scope.machineId, scope] as const))
+    const byId = new Map(machines.flatMap((machine) => (machine.scope ? [[machine.id, machine.scope] as const] : [])))
     if (!byId.has(current.machineId)) byId.set(current.machineId, current)
     return byId
-  }, [scopes, current])
+  }, [machines, current])
 }

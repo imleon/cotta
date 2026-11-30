@@ -1,6 +1,6 @@
 import type { ProjectSessionsResponse, ProjectSummary, SessionPin, SessionSummary } from '@cotta/shared'
 import { keepPreviousData, useInfiniteQuery, useQuery } from '@tanstack/react-query'
-import { type FormEvent, type UIEvent as ReactUIEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { type FormEvent, type UIEvent as ReactUIEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { PaginationCursorStaleError } from '../api'
 import { useMachineApi } from '../client/machine-scope'
 import { formatAge } from '../format-age'
@@ -473,7 +473,7 @@ function SessionRow({
         data-highlighted-session={highlighted ? 'true' : undefined}
         data-open-in-pane={openInPane && !selected ? 'true' : undefined}
         draggable={panes ? true : undefined}
-        onDragStart={panes ? (event) => writeDraggedSession(event, { projectId, sessionId: session.id }) : undefined}
+        onDragStart={panes ? (event) => writeDraggedSession(event, { ...(panes.machineId ? { machineId: panes.machineId } : {}), projectId, sessionId: session.id }) : undefined}
       >
         <div className="session-content">
           <div className="session-main">
@@ -979,11 +979,12 @@ export function ProjectSessionRail({
   )
 }
 
-export function useProjectSessionSelection({ sessionLimit = 10, selectInitialProject = true, enabled = true }: { sessionLimit?: number; selectInitialProject?: boolean; enabled?: boolean } = {}) {
+/**
+ * One machine's project list and the selected project's sessions. The selection itself belongs to the workbench (it
+ * names its machine); a machine's sidebar section passes it in while the selection is on that machine, null otherwise.
+ */
+export function useProjectSessionData({ selectedProjectId, selectedSessionId, sessionLimit = 10 }: { selectedProjectId: string | null; selectedSessionId: string | null; sessionLimit?: number }) {
   const api = useMachineApi()
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null)
-  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null)
-  const [shouldSelectInitialProject, setShouldSelectInitialProject] = useState(selectInitialProject)
   const projectsQuery = useInfiniteQuery({
     queryKey: sessionQueryKeys.projects,
     initialPageParam: null as string | null,
@@ -992,8 +993,8 @@ export function useProjectSessionSelection({ sessionLimit = 10, selectInitialPro
     retry: false,
     refetchInterval: false,
     refetchOnWindowFocus: false,
-    enabled,
   })
+  const projectList = useMemo(() => projectsQuery.data?.pages.flatMap((page) => page.projects) ?? [], [projectsQuery.data])
   const selectedProjectSessionsQuery = useQuery({
     queryKey: sessionQueryKeys.projectSessionsDetail(selectedProjectId, sessionLimit, selectedSessionId),
     queryFn: async (): Promise<ProjectSessionsResponse & { selectedSessionDetail?: SessionSummary | null }> => {
@@ -1008,44 +1009,11 @@ export function useProjectSessionSelection({ sessionLimit = 10, selectInitialPro
         selectedSessionDetail: window?.selectedSessionDetail,
       }
     },
-    enabled: enabled && Boolean(selectedProjectId),
+    enabled: Boolean(selectedProjectId),
     retry: false,
     refetchInterval: false,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
   })
-  const projectList = useMemo(() => projectsQuery.data?.pages.flatMap((page) => page.projects) ?? [], [projectsQuery.data])
-
-  useEffect(() => {
-    if (shouldSelectInitialProject && !selectedProjectId && projectList.length > 0) setSelectedProjectId(projectList[0]!.id)
-  }, [projectList, selectedProjectId, shouldSelectInitialProject])
-
-  const clearSelection = useCallback(() => {
-    setShouldSelectInitialProject(false)
-    setSelectedProjectId(null)
-    setSelectedSessionId(null)
-  }, [])
-  const selectProject = useCallback((projectId: string) => {
-    setShouldSelectInitialProject(false)
-    setSelectedProjectId(projectId)
-    setSelectedSessionId(null)
-  }, [])
-  const selectSession = useCallback((projectId: string, sessionId: string) => {
-    setShouldSelectInitialProject(false)
-    setSelectedProjectId(projectId)
-    setSelectedSessionId(sessionId)
-  }, [])
-
-  return {
-    selectedProjectId,
-    selectedSessionId,
-    setSelectedSessionId,
-    setSelectedProjectId,
-    clearSelection,
-    projectsQuery,
-    selectedProjectSessionsQuery,
-    projectList,
-    selectProject,
-    selectSession,
-  }
+  return { projectsQuery, projectList, selectedProjectSessionsQuery }
 }

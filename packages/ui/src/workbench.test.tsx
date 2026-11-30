@@ -5,8 +5,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { ReactElement } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as apiModule from './api'
 import type { CottaApi } from './api'
-import { type MachineScope, MachineScopesProvider } from './client/machine-scope'
+import { type MachineDirectory, MachineDirectoryProvider, type MachineScope, MachineScopeProvider } from './client/machine-scope'
 import { browserHost, memoryNavigation, type WorkbenchHost, WorkbenchHostProvider } from './host/workbench-host'
 import { WorkspaceShell } from './workbench'
 
@@ -20,8 +21,9 @@ const mocks = vi.hoisted(() => ({
   connectListVersions: vi.fn<(onEvent: (event: ListVersionsEvent) => void, onError?: () => void, openSessions?: Array<{ projectId: string; sessionId: string }>) => { close: () => void }>(() => ({
     close: vi.fn(),
   })),
-  selectSession: vi.fn(),
-  selection: vi.fn(),
+  sessionProject: vi.fn(),
+  // Per machine: what its project list and selected-project query return for a selection on it.
+  data: vi.fn<(machineId: string, selection: { selectedProjectId: string | null; selectedSessionId: string | null }) => unknown>(),
 }))
 
 vi.mock('./api', async (importOriginal) => ({
@@ -33,35 +35,31 @@ vi.mock('./api', async (importOriginal) => ({
   renameSession: mocks.rename,
   queryProjectSessions: mocks.sessions,
   connectListVersions: mocks.connectListVersions,
+  fetchSessionProject: mocks.sessionProject,
 }))
-vi.mock('./app/session-history', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('./app/session-history')>()),
-  useProjectSessionSelection: () =>
-    mocks.selection() ?? {
-      selectedProjectId: null,
-      selectedSessionId: null,
-      projectList: [{ id: 'project', name: 'Project' }],
-      projectsQuery: {},
-      selectedProjectSessionsQuery: {},
-      selectSession: mocks.selectSession,
-    },
-  ProjectSessionRail: ({
-    onRenameSession,
-    onSelectSession,
-  }: {
-    onRenameSession: (projectId: string, sessionId: string, title: string) => Promise<void>
-    onSelectSession: (projectId: string, sessionId: string) => void
-  }) => (
-    <>
-      <button type="button" onClick={() => void onRenameSession('project', 'session', 'New title').then(mocks.resolved, mocks.rejected)}>
-        Submit rename
-      </button>
-      <button type="button" onClick={() => onSelectSession('project', 'session')}>
-        Select session
-      </button>
-    </>
-  ),
-}))
+vi.mock('./app/session-history', async (importOriginal) => {
+  const { useMachineScope } = await import('./client/machine-scope')
+  return {
+    ...(await importOriginal<typeof import('./app/session-history')>()),
+    useProjectSessionData: (selection: { selectedProjectId: string | null; selectedSessionId: string | null }) => mocks.data(useMachineScope().machineId, selection),
+    ProjectSessionRail: ({
+      onRenameSession,
+      onSelectSession,
+    }: {
+      onRenameSession: (projectId: string, sessionId: string, title: string) => Promise<void>
+      onSelectSession: (projectId: string, sessionId: string) => void
+    }) => (
+      <>
+        <button type="button" onClick={() => void onRenameSession('project', 'session', 'New title').then(mocks.resolved, mocks.rejected)}>
+          Submit rename
+        </button>
+        <button type="button" onClick={() => onSelectSession('project', 'session')}>
+          Select session
+        </button>
+      </>
+    ),
+  }
+})
 vi.mock('./app/workspace-panel', () => ({
   // Each pane exposes what it was given and the callbacks it would call, labelled by the session it shows.
   WorkspacePanel: ({
@@ -100,6 +98,27 @@ vi.mock('./app/terminal-panel', () => ({
 }))
 vi.mock('./app/session-search-dialog', () => ({ SessionSearchDialog: () => null }))
 
+/**
+ * A machine's project list (one project named `projectName`) and the selected project's sessions, titled from
+ * `titles` by session id (a session without a title is not in the list).
+ */
+function projectData(projectName: string, titles: Record<string, string>) {
+  return ({ selectedProjectId, selectedSessionId }: { selectedProjectId: string | null; selectedSessionId: string | null }) => ({
+    projectList: [{ id: 'project', name: projectName }],
+    projectsQuery: {},
+    selectedProjectSessionsQuery: selectedProjectId
+      ? {
+          data: {
+            project: { id: 'project', name: projectName },
+            sessions: selectedSessionId && titles[selectedSessionId] ? [{ id: selectedSessionId, title: titles[selectedSessionId], lastActivityAt: 0 }] : [],
+            hasMore: false,
+            nextCursor: null,
+          },
+        }
+      : {},
+  })
+}
+
 const queryClient = new QueryClient()
 const app = (
   <QueryClientProvider client={queryClient}>
@@ -115,10 +134,21 @@ beforeEach(() => {
   mocks.pins.mockReset().mockResolvedValue({ pins: [] })
   mocks.resolved.mockClear()
   mocks.rejected.mockClear()
-  mocks.selectSession.mockClear()
-  mocks.selection.mockReset()
+  mocks.sessionProject.mockReset().mockResolvedValue({ projectId: 'project' })
+  mocks.data.mockReset().mockImplementation((_machineId, selection) => projectData('Project', {})(selection))
   mocks.connectListVersions.mockClear()
   vi.spyOn(console, 'error').mockImplementation(() => {})
+  // The URL selects a session; each test starts at home unless it says otherwise.
+  window.history.replaceState(null, '', '/')
+  // A selected project opens Files, which watches the project over an event stream; jsdom has none.
+  vi.stubGlobal(
+    'EventSource',
+    class {
+      addEventListener() {}
+      removeEventListener() {}
+      close() {}
+    },
+  )
 })
 afterEach(() => {
   cleanup()
@@ -126,6 +156,7 @@ afterEach(() => {
   window.sessionStorage.clear()
   queryClient.clear()
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 describe('terminal visibility', () => {
@@ -136,10 +167,8 @@ describe('terminal visibility', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Select session' }))
 
-    expect(mocks.selectSession).toHaveBeenCalledExactlyOnceWith('project', 'session')
+    await waitFor(() => expect(window.location.pathname).toBe('/s/session'))
     expect(screen.getByRole('button', { name: 'Close terminal' })).toBeTruthy()
-    expect(window.location.pathname).toBe('/')
-    expect(window.location.hash).toBe('#turn')
 
     fireEvent.click(screen.getByRole('button', { name: 'Close terminal' }))
 
@@ -305,14 +334,7 @@ describe('list version connection', () => {
 
 describe('workspace header', () => {
   it('shows the complete project and session identity in a native tooltip', async () => {
-    mocks.selection.mockReturnValue({
-      selectedProjectId: 'project',
-      selectedSessionId: 'session',
-      projectList: [{ id: 'project', name: 'coconut' }],
-      projectsQuery: {},
-      selectedProjectSessionsQuery: { data: { sessions: [{ id: 'session', title: 'A long session title', lastActivityAt: 0 }], hasMore: false, nextCursor: null } },
-      selectSession: mocks.selectSession,
-    })
+    mocks.data.mockImplementation((_machineId, selection) => projectData('coconut', { session: 'A long session title' })(selection))
 
     window.history.replaceState(null, '', '/s/session')
     render(app)
@@ -339,14 +361,7 @@ describe('workbench layout', () => {
       },
     }
     window.sessionStorage.setItem('cotta.workbench-layout', JSON.stringify({ main, tools: null, toolsOpen: false }))
-    mocks.selection.mockReturnValue({
-      selectedProjectId: 'project',
-      selectedSessionId: 'session',
-      projectList: [{ id: 'project', name: 'coconut' }],
-      projectsQuery: {},
-      selectedProjectSessionsQuery: { data: { sessions: [{ id: 'session', title: 'Focused', lastActivityAt: 0 }], hasMore: false, nextCursor: null } },
-      selectSession: mocks.selectSession,
-    })
+    mocks.data.mockImplementation((_machineId, selection) => projectData('coconut', { session: 'Focused' })(selection))
     mocks.sessions.mockResolvedValue({
       sessionsByProject: { project: { sessions: [], hasMore: false, nextCursor: null, selectedSessionDetail: { id: 'other', projectId: 'project', title: 'Background', occupiedStatus: 'waiting' } } },
     })
@@ -381,16 +396,7 @@ describe('pane isolation', () => {
     window.sessionStorage.setItem('cotta.workbench-layout', JSON.stringify({ main, tools: null, toolsOpen: false }))
   }
   function selectionOf(sessionId: string | null) {
-    mocks.selection.mockReturnValue({
-      selectedProjectId: 'project',
-      selectedSessionId: sessionId,
-      projectList: [{ id: 'project', name: 'coconut' }],
-      projectsQuery: {},
-      selectedProjectSessionsQuery: { data: { sessions: sessionId ? [{ id: sessionId, title: sessionId, lastActivityAt: 0 }] : [], hasMore: false, nextCursor: null } },
-      selectSession: mocks.selectSession,
-      selectProject: vi.fn(),
-      clearSelection: vi.fn(),
-    })
+    mocks.data.mockImplementation((_machineId, selection) => projectData('coconut', sessionId ? { [sessionId]: sessionId, created: 'created' } : { created: 'created' })(selection))
   }
   const storedPanes = () => {
     const main = JSON.parse(window.sessionStorage.getItem('cotta.workbench-layout') ?? '{}').main
@@ -406,7 +412,7 @@ describe('pane isolation', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Create from draft' }))
 
     await waitFor(() => expect(storedPanes()).toEqual({ focused: 'pane-b', sessions: ['created', 'other'] }))
-    expect(mocks.selectSession).not.toHaveBeenCalled()
+    expect(window.location.pathname).toBe('/s/other')
   })
 
   it('selects a session created by the focused pane, so the URL and rail follow it', async () => {
@@ -417,7 +423,8 @@ describe('pane isolation', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Create from draft' }))
 
-    expect(mocks.selectSession).toHaveBeenCalledWith('project', 'created')
+    await waitFor(() => expect(window.location.pathname).toBe('/s/created'))
+    expect(storedPanes()).toEqual({ focused: 'pane-b', sessions: ['other', 'created'] })
   })
 
   it('delivers a session change only to the pane showing that session, focused or not', async () => {
@@ -483,14 +490,16 @@ describe('rename completion boundary', () => {
   })
 })
 
-describe('panes of other machines', () => {
-  // Both machines hold the same project and session ids; only the machine tells the two panes apart.
+describe('machines in one workbench', () => {
+  // Both machines hold the same project and session ids; only the machine tells them apart.
   const tab = (id: string, machineId: string) => ({ kind: 'session', id, machineId, projectId: 'project', sessionId: 'session' })
   function machineB() {
     const listeners: Array<(event: ListVersionsEvent) => void> = []
     const api = {
       fetchSettings: vi.fn(async () => ({ settings: { defaultModel: 'default', defaultEffort: 'medium', useOneMillionContext: true } })),
       fetchAuthSession: vi.fn(async () => ({ authenticated: true, user: { login: 'imleon', name: null, avatarUrl: null } })),
+      fetchSessionPins: vi.fn(async () => ({ pins: [] })),
+      fetchProjects: vi.fn(async () => ({ projects: [], hasMore: false, nextCursor: null })),
       ensureSessionRuntime: vi.fn(() => new Promise(() => {})),
       queryProjectSessions: vi.fn(async () => ({
         sessionsByProject: {
@@ -521,36 +530,42 @@ describe('panes of other machines', () => {
       },
     }
     window.sessionStorage.setItem('cotta.workbench-layout', JSON.stringify({ main, tools: null, toolsOpen: false }))
-    mocks.selection.mockReturnValue({
-      selectedProjectId: 'project',
-      selectedSessionId: 'session',
-      projectList: [{ id: 'project', name: 'coconut' }],
-      projectsQuery: {},
-      selectedProjectSessionsQuery: { data: { sessions: [{ id: 'session', title: 'From A', lastActivityAt: 0 }], hasMore: false, nextCursor: null } },
-      selectSession: mocks.selectSession,
-      selectProject: vi.fn(),
-      clearSelection: vi.fn(),
-    })
     window.history.replaceState(null, '', '/s/session')
   }
-
-  it("asks the pane's own machine for its session and delivers that machine's signals only to it", async () => {
-    restoreLayout()
+  function renderTwoMachines() {
     const b = machineB()
+    mocks.data.mockImplementation((machineId, selection) => (machineId === 'm_b' ? projectData('on-b', { session: 'From B' }) : projectData('coconut', { session: 'From A' }))(selection))
+    const own: MachineScope = { machineId: 'same-origin', api: apiModule as CottaApi }
+    const directory: MachineDirectory = {
+      machines: [
+        { id: 'same-origin', label: 'This Mac', status: 'online', scope: own },
+        { id: 'm_b', label: 'devbox', status: 'online', scope: b.scope },
+      ],
+    }
     render(
       <QueryClientProvider client={queryClient}>
-        <MachineScopesProvider scopes={[b.scope]}>
-          <main className="shell">
-            <WorkspaceShell />
-          </main>
-        </MachineScopesProvider>
+        <MachineDirectoryProvider directory={directory}>
+          <MachineScopeProvider scope={own}>
+            <main className="shell">
+              <WorkspaceShell />
+            </main>
+          </MachineScopeProvider>
+        </MachineDirectoryProvider>
       </QueryClientProvider>,
     )
+    return b
+  }
+  const titles = () => [...document.querySelectorAll('.project-session-title')].map((title) => title.getAttribute('title'))
+  const focusedPaneId = () => JSON.parse(window.sessionStorage.getItem('cotta.workbench-layout') ?? '{}').main.focusedPaneId
 
-    await waitFor(() => expect([...document.querySelectorAll('.project-session-title')].map((title) => title.getAttribute('title'))).toEqual(['coconut / From A', 'on-b / From B']))
+  it("asks each pane's own machine for its session and delivers that machine's signals only to it", async () => {
+    restoreLayout()
+    const b = renderTwoMachines()
+
+    await waitFor(() => expect(titles()).toEqual(['coconut / From A', 'on-b / From B']))
     expect(b.api.queryProjectSessions).toHaveBeenCalledWith([{ projectId: 'project', limit: 1, selectedSessionId: 'session' }])
     expect(mocks.sessions).not.toHaveBeenCalledWith([{ projectId: 'project', limit: 1, selectedSessionId: 'session' }])
-    // The shell's stream watches only its own machine's session; machine B's stream watches the other pane's.
+    // Each machine's stream watches its own pane's session.
     expect(mocks.connectListVersions.mock.calls.at(-1)?.[2]).toEqual([{ projectId: 'project', sessionId: 'session' }])
     await waitFor(() => expect(b.api.connectListVersions).toHaveBeenCalled())
     expect(b.api.connectListVersions.mock.calls.at(-1)?.[2]).toEqual([{ projectId: 'project', sessionId: 'session' }])
@@ -570,24 +585,39 @@ describe('panes of other machines', () => {
     expect(signalA?.textContent).toBe('')
   })
 
-  it("keeps the focus on the shell's machine when a pane of another machine is pressed", async () => {
+  it('moves the selection to the machine of a pane that is pressed, keeping the other pane on its own', async () => {
     restoreLayout()
-    const b = machineB()
-    render(
-      <QueryClientProvider client={queryClient}>
-        <MachineScopesProvider scopes={[b.scope]}>
-          <main className="shell">
-            <WorkspaceShell />
-          </main>
-        </MachineScopesProvider>
-      </QueryClientProvider>,
-    )
-    await waitFor(() => expect(document.querySelectorAll('.workspace-panel')).toHaveLength(2))
+    renderTwoMachines()
+    await waitFor(() => expect(titles()).toEqual(['coconut / From A', 'on-b / From B']))
 
     fireEvent.pointerDown(document.querySelectorAll('.workspace-panel')[1] as Element)
 
-    expect(mocks.selectSession).not.toHaveBeenCalled()
-    expect(JSON.parse(window.sessionStorage.getItem('cotta.workbench-layout') ?? '{}').main.focusedPaneId).toBe('pane-a')
+    await waitFor(() => expect(focusedPaneId()).toBe('pane-b'))
+    expect(window.history.state).toEqual({ machineId: 'm_b' })
+    expect(window.location.pathname).toBe('/s/session')
+    await waitFor(() => expect(titles()).toEqual(['coconut / From A', 'on-b / From B']))
+  })
+
+  it("lists every machine with its own projects, and opens a session from a machine's rail on that machine", async () => {
+    window.history.replaceState(null, '', '/')
+    renderTwoMachines()
+
+    expect(await screen.findByRole('button', { name: /This Mac/ })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /devbox/ }).getAttribute('aria-expanded')).toBe('true')
+    const [, selectOnB] = screen.getAllByRole('button', { name: 'Select session' })
+    fireEvent.click(selectOnB as Element)
+
+    await waitFor(() => expect(titles()).toEqual(['on-b / From B']))
+    expect(window.history.state).toEqual({ machineId: 'm_b' })
+    expect(window.location.pathname).toBe('/s/session')
+  })
+
+  it('shows no machine nodes with only its own machine', async () => {
+    window.history.replaceState(null, '', '/')
+    render(app)
+    await screen.findByRole('button', { name: 'Submit rename' })
+
+    expect(document.querySelector('.machine-node')).toBeNull()
   })
 
   it('shows a pane whose machine is not connected as such', async () => {

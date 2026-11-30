@@ -1,4 +1,3 @@
-import { ClaudeCliUnavailableError } from '../claude-cli/readiness.js'
 import { rm } from 'node:fs/promises'
 import {
   askUserQuestionDecisionRequestSchema,
@@ -24,6 +23,7 @@ import {
 import type { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { answerPermission, answerQuestion } from '../answer-request.js'
+import { ClaudeCliUnavailableError } from '../claude-cli/readiness.js'
 import { isActiveCliSessionMetadata } from '../claude-session-registry.js'
 import { shareAssetsRoot } from '../database.js'
 import { ProjectDirectoryUnavailableError, SessionDeletingError, SessionExternallyOwnedError, SessionProjectMismatchError, SessionTurnInProgressError } from '../live-turn-manager.js'

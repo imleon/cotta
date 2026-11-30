@@ -1,4 +1,3 @@
-import type { ClaudeCliReadiness } from '../claude-cli/readiness.js'
 import type {
   LiveBackgroundTask,
   ProjectSessionSearchRequest,
@@ -11,6 +10,7 @@ import type {
   ToolApprovalRequest,
   TurnSummary,
 } from '@cotta/shared'
+import type { ClaudeCliReadiness } from '../claude-cli/readiness.js'
 import type { ClaudeCodeApi } from '../claude-code-api.js'
 import { type CliSessionMetadata, isActiveCliSessionMetadata, isBackgroundKind } from '../claude-session-registry.js'
 import type { IndexChangeInput, IndexChangeNotifier } from '../index-change-notifier.js'

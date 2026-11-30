@@ -626,13 +626,11 @@ describe('ClaudeSessionRegistry', () => {
     observer.subscribe((change) => changes.push(change))
     await writeFile(join(sessionsDir, '101.json'), JSON.stringify({ sessionId: 'session-1', entrypoint, status: 'busy' }))
     await expect.poll(() => changes.length).toBe(1)
-    const providerEnv = vi.fn().mockRejectedValue(new Error('Runtime must not be created'))
-    const manager = new LiveTurnManager(undefined, undefined, undefined, undefined, (sessionId) => observer.cliSessionMetadata(sessionId), undefined, providerEnv)
+    const manager = new LiveTurnManager(undefined, undefined, undefined, undefined, (sessionId) => observer.cliSessionMetadata(sessionId))
     try {
       await expect(
         manager.startTurn({ projectId: Buffer.from(sessionsDir).toString('base64url'), sessionId: 'session-1', resume: true, text: 'hello', userMessageUuid: 'user-1', permissionMode: 'default' }),
       ).rejects.toBeInstanceOf(SessionExternallyOwnedError)
-      expect(providerEnv).not.toHaveBeenCalled()
       expect(manager.hasRuntime('session-1')).toBe(false)
     } finally {
       manager.closeAll()

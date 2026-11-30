@@ -23,7 +23,6 @@ import { loadEnvironmentAtStart } from './environment.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
 import { LiveTurnManager } from './live-turn-manager.js'
 import { defaultModelCatalogProvider, type ModelCatalogProvider } from './model-catalog.js'
-import { type ModelProvider, registerProviderRoutes } from './model-provider.js'
 import { ProjectFilesWatcherRegistry } from './project-files-watcher-registry.js'
 import type { RequestLedger } from './request-ledger.js'
 import { registerHealthRoute } from './routes/health.js'
@@ -100,7 +99,6 @@ type CreateAppOptions = {
   /** Direct connections: pairing over the direct listener (see direct-listener). */
   direct?: { pairing: DirectPairing; certificateFingerprint: () => string; machine: () => DirectPairResponse['machine'] }
   webRoot?: string
-  providerAllowlist?: Map<string, ModelProvider>
 }
 
 type CreateAppInput =
@@ -176,7 +174,6 @@ export function createApp(input: CreateAppInput): Hono {
   auth.registerRoutes(app)
   input.clientAuthenticator?.registerRoutes(app)
   if (input.direct) registerDirectPairRoute(app, { ...input.direct, isDirect: isDirectRequest })
-  if (input.providerAllowlist?.size) registerProviderRoutes(app, { allowlist: input.providerAllowlist, settingsStore })
   registerShareAdminRoutes(app, input.shareStore, auth, input.transcriptIndex)
   registerProjectFileRoutes(app, { claudeCodeApi, watcherRegistry: projectFilesWatcherRegistry })
   if (input.terminalRegistry) {

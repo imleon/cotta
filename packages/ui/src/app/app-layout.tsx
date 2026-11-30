@@ -2,6 +2,7 @@ import type { AuthSessionResponse } from '@cotta/shared'
 import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactNode, PointerEvent as ReactPointerEvent, RefObject } from 'react'
 import faviconUrl from '../assets/favicon.svg'
 import logoUrl from '../assets/logo.svg'
+import { useWorkbenchHost } from '../host/workbench-host'
 import { ProjectFolderIcon } from './session-history'
 
 export const APP_NAV_ITEMS = [
@@ -175,6 +176,7 @@ export function AppSidebar({
   onOpenStats,
   searchTriggerRef,
 }: AppSidebarProps) {
+  const { tagline } = useWorkbenchHost()
   const settingsSectionActive = activeAppNav === 'settings'
   const navigate = (event: ReactMouseEvent<HTMLAnchorElement>, nav: AppNavKey) => {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
@@ -197,7 +199,7 @@ export function AppSidebar({
         <img className="app-sidebar-brand-mark" src={faviconUrl} alt="" />
         <span className="app-sidebar-brand-lockup">
           <img className="app-sidebar-brand-logo" src={logoUrl} alt="Cotta" />
-          <span className="app-sidebar-brand-tagline">Claude Code on Web</span>
+          {tagline ? <span className="app-sidebar-brand-tagline">{tagline}</span> : null}
         </span>
       </a>
       <nav className="app-sidebar-links" aria-label="Workspace sections">

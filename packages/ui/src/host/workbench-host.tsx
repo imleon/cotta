@@ -31,8 +31,8 @@ export type WorkbenchHost = {
   shareUrl(token: string): string
   /** Opens a share page once its token resolves; a rejected token rejects. */
   openShare(token: Promise<string>): Promise<void>
-  /** This client's own origin, offered as the public base URL in Settings; null when it has none worth offering. */
-  origin: string | null
+  /** The line under the logo in the sidebar; null shows none. */
+  tagline: string | null
   /** Whether the tools area offers terminal tabs. */
   terminal: boolean
 }
@@ -74,7 +74,7 @@ export function browserHost(options: { terminal?: boolean } = {}): WorkbenchHost
         throw error
       }
     },
-    origin: window.location.origin,
+    tagline: 'Claude Code on Web',
     terminal: options.terminal ?? true,
   }
 }

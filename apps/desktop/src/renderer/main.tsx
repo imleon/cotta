@@ -33,7 +33,7 @@ function desktopHost(daemonUrl: string): WorkbenchHost {
     setStatusIcon() {},
     shareUrl,
     openShare: async (token) => desktop.openExternal(shareUrl(await token)),
-    origin: null,
+    tagline: null,
     terminal: false,
   }
 }

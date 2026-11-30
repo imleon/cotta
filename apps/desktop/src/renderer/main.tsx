@@ -1,6 +1,16 @@
-import { createMachineScope, createPrefixedTransport, MachineScopeProvider, memoryNavigation, type WorkbenchHost, WorkbenchHostProvider, WorkspaceShell } from '@cotta/ui'
+import {
+  createMachineScope,
+  createPrefixedTransport,
+  type MachineScope,
+  MachineScopeProvider,
+  MachineScopesProvider,
+  memoryNavigation,
+  type WorkbenchHost,
+  WorkbenchHostProvider,
+  WorkspaceShell,
+} from '@cotta/ui'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { StrictMode, useEffect, useMemo, useState } from 'react'
+import { StrictMode, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { type CottaDesktopBridge, LOCAL_MACHINE_ID, type MachineSummary, machinePrefix } from '../shared/machines'
 import { AddSshMachine, MachineSetup } from './machine-setup'
@@ -33,25 +43,26 @@ function desktopHost(daemonUrl: string): WorkbenchHost {
   }
 }
 
-function Workbench({ machine, daemonUrl }: { machine: MachineSummary; daemonUrl: string }) {
+function Workbench({ machine, daemonUrl, scope, scopes }: { machine: MachineSummary; daemonUrl: string; scope: MachineScope; scopes: readonly MachineScope[] }) {
   const host = useMemo(() => desktopHost(daemonUrl), [daemonUrl])
-  const scope = useMemo(() => createMachineScope(machine.id, createPrefixedTransport(machinePrefix(machine.id))), [machine.id])
   const state = machine.state
   return (
     <WorkbenchHostProvider host={host}>
-      <MachineScopeProvider scope={scope}>
-        <main className="shell">
-          {state.phase === 'reconnecting' || state.phase === 'error' ? (
-            <div className="desktop-connection-banner" role="status">
-              <span>{state.phase === 'reconnecting' ? `${machine.label} is disconnected; reconnecting…` : state.message}</span>
-              <button type="button" onClick={() => void desktop.machineAction(machine.id, 'retry')}>
-                Retry now
-              </button>
-            </div>
-          ) : null}
-          <WorkspaceShell />
-        </main>
-      </MachineScopeProvider>
+      <MachineScopesProvider scopes={scopes}>
+        <MachineScopeProvider scope={scope}>
+          <main className="shell">
+            {state.phase === 'reconnecting' || state.phase === 'error' ? (
+              <div className="desktop-connection-banner" role="status">
+                <span>{state.phase === 'reconnecting' ? `${machine.label} is disconnected; reconnecting…` : state.message}</span>
+                <button type="button" onClick={() => void desktop.machineAction(machine.id, 'retry')}>
+                  Retry now
+                </button>
+              </div>
+            ) : null}
+            <WorkspaceShell />
+          </main>
+        </MachineScopeProvider>
+      </MachineScopesProvider>
     </WorkbenchHostProvider>
   )
 }
@@ -91,14 +102,31 @@ function App() {
     })
   }, [machines])
 
+  // One scope (API and query cache) per machine that has connected, kept for the app's life: a pane of any machine,
+  // not only the selected one, reaches its own daemon, and switching back finds the cache warm.
+  const scopeCache = useRef(new Map<string, MachineScope>())
+  const scopes = useMemo(() => {
+    const cache = scopeCache.current
+    for (const id of cache.keys()) if (!(id in daemonUrls)) cache.delete(id)
+    return Object.keys(daemonUrls).map((id) => {
+      let scope = cache.get(id)
+      if (!scope) {
+        scope = createMachineScope(id, createPrefixedTransport(machinePrefix(id)))
+        cache.set(id, scope)
+      }
+      return scope
+    })
+  }, [daemonUrls])
+
   const current = machines.find((machine) => machine.id === selected) ?? (selected === ADD_MACHINE ? null : machines[0])
   const daemonUrl = current ? daemonUrls[current.id] : undefined
+  const currentScope = current ? scopes.find((scope) => scope.machineId === current.id) : undefined
   return (
     <div className="desktop-frame">
       <MachineRail machines={machines} selected={current?.id ?? selected} select={setSelected} />
       <div className="desktop-content">
-        {current && daemonUrl ? (
-          <Workbench key={current.id} machine={current} daemonUrl={daemonUrl} />
+        {current && daemonUrl && currentScope ? (
+          <Workbench key={current.id} machine={current} daemonUrl={daemonUrl} scope={currentScope} scopes={scopes} />
         ) : current ? (
           <MachineSetup
             machine={current}

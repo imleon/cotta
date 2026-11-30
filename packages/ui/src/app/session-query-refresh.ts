@@ -32,7 +32,7 @@ export function createListVersionState(): ListVersionState {
 /** Timeline signals for one open session, derived from a list-version event. */
 export type SessionSignals = { sessionId: string; transcriptSignal: TranscriptSignal | null; controlSignal: TimelineControlSignal | null; invalidateSubagents: boolean }
 
-function sessionSignals(event: ListVersionsEvent, sessionId: string): SessionSignals {
+export function sessionSignals(event: ListVersionsEvent, sessionId: string): SessionSignals {
   const change = event.sessionChanges.find((item) => item.kind === 'changed' && item.sessionId === sessionId)
   const snapshot = !change ? event.sessionVersions.find((item) => item.sessionId === sessionId) : undefined
   const transcriptSignal: TranscriptSignal | null =

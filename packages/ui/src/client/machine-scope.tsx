@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { createContext, type ReactNode, useContext } from 'react'
+import { createContext, type ReactNode, useContext, useMemo } from 'react'
 import * as sameOriginApi from '../api'
 import { type CottaApi, createCottaApi } from '../api'
 import type { CottaTransport } from './transport'
@@ -41,4 +41,30 @@ export function useMachineScope(): MachineScope {
 /** The API of the machine this view belongs to. */
 export function useMachineApi(): CottaApi {
   return useContext(MachineScopeContext).api
+}
+
+/** One session on one machine, as a key: two machines can hold the same session id. */
+export function machineSessionKey(machineId: string, sessionId: string): string {
+  return `${machineId}\0${sessionId}`
+}
+
+const MachineScopesContext = createContext<readonly MachineScope[] | null>(null)
+
+/**
+ * Every machine the workbench can show views for. A pane mounts the scope of the machine its tab names, so panes of
+ * different machines sit side by side. The transitional web app provides none: it knows only its own machine.
+ */
+export function MachineScopesProvider({ scopes, children }: { scopes: readonly MachineScope[]; children: ReactNode }) {
+  return <MachineScopesContext.Provider value={scopes}>{children}</MachineScopesContext.Provider>
+}
+
+/** The scopes provided above by machine id, always including the current machine's. */
+export function useMachineScopes(): ReadonlyMap<string, MachineScope> {
+  const scopes = useContext(MachineScopesContext)
+  const current = useContext(MachineScopeContext)
+  return useMemo(() => {
+    const byId = new Map((scopes ?? []).map((scope) => [scope.machineId, scope] as const))
+    if (!byId.has(current.machineId)) byId.set(current.machineId, current)
+    return byId
+  }, [scopes, current])
 }

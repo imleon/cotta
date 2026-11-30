@@ -5,6 +5,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { ReactElement } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { CottaApi } from './api'
+import { type MachineScope, MachineScopesProvider } from './client/machine-scope'
 import { browserHost, memoryNavigation, type WorkbenchHost, WorkbenchHostProvider } from './host/workbench-host'
 import { WorkspaceShell } from './workbench'
 
@@ -478,5 +480,121 @@ describe('rename completion boundary', () => {
       expect(mocks.pins).toHaveBeenCalledTimes(pinCallsBeforeRename + 1)
       expect(screen.getByRole('status').textContent).toBe(scenario === 'success' ? 'Session renamed' : 'Session renamed, but lists could not be refreshed.')
     }
+  })
+})
+
+describe('panes of other machines', () => {
+  // Both machines hold the same project and session ids; only the machine tells the two panes apart.
+  const tab = (id: string, machineId: string) => ({ kind: 'session', id, machineId, projectId: 'project', sessionId: 'session' })
+  function machineB() {
+    const listeners: Array<(event: ListVersionsEvent) => void> = []
+    const api = {
+      fetchSettings: vi.fn(async () => ({ settings: { defaultModel: 'default', defaultEffort: 'medium', useOneMillionContext: true } })),
+      fetchAuthSession: vi.fn(async () => ({ authenticated: true, user: { login: 'imleon', name: null, avatarUrl: null } })),
+      ensureSessionRuntime: vi.fn(() => new Promise(() => {})),
+      queryProjectSessions: vi.fn(async () => ({
+        sessionsByProject: {
+          project: { project: { id: 'project', name: 'on-b' }, sessions: [], hasMore: false, nextCursor: null, selectedSessionDetail: { id: 'session', projectId: 'project', title: 'From B' } },
+        },
+      })),
+      connectListVersions: vi.fn((onEvent: (event: ListVersionsEvent) => void, _onError?: () => void, _openSessions?: Array<{ projectId: string; sessionId: string }>) => {
+        listeners.push(onEvent)
+        return { close: vi.fn() }
+      }),
+    }
+    const scope: MachineScope = { machineId: 'm_b', api: api as unknown as CottaApi, queryClient: new QueryClient({ defaultOptions: { queries: { retry: false } } }) }
+    return { api, scope, emit: (event: ListVersionsEvent) => listeners.at(-1)?.(event) }
+  }
+  function restoreLayout() {
+    const main = {
+      kind: 'main',
+      focusedPaneId: 'pane-a',
+      root: {
+        type: 'split',
+        id: 'split',
+        direction: 'row',
+        sizes: [50, 50],
+        children: [
+          { type: 'pane', id: 'pane-a', tabs: [tab('tab-a', 'same-origin')], activeTabId: 'tab-a' },
+          { type: 'pane', id: 'pane-b', tabs: [tab('tab-b', 'm_b')], activeTabId: 'tab-b' },
+        ],
+      },
+    }
+    window.sessionStorage.setItem('cotta.workbench-layout', JSON.stringify({ main, tools: null, toolsOpen: false }))
+    mocks.selection.mockReturnValue({
+      selectedProjectId: 'project',
+      selectedSessionId: 'session',
+      projectList: [{ id: 'project', name: 'coconut' }],
+      projectsQuery: {},
+      selectedProjectSessionsQuery: { data: { sessions: [{ id: 'session', title: 'From A', lastActivityAt: 0 }], hasMore: false, nextCursor: null } },
+      selectSession: mocks.selectSession,
+      selectProject: vi.fn(),
+      clearSelection: vi.fn(),
+    })
+    window.history.replaceState(null, '', '/s/session')
+  }
+
+  it("asks the pane's own machine for its session and delivers that machine's signals only to it", async () => {
+    restoreLayout()
+    const b = machineB()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MachineScopesProvider scopes={[b.scope]}>
+          <main className="shell">
+            <WorkspaceShell />
+          </main>
+        </MachineScopesProvider>
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => expect([...document.querySelectorAll('.project-session-title')].map((title) => title.getAttribute('title'))).toEqual(['coconut / From A', 'on-b / From B']))
+    expect(b.api.queryProjectSessions).toHaveBeenCalledWith([{ projectId: 'project', limit: 1, selectedSessionId: 'session' }])
+    expect(mocks.sessions).not.toHaveBeenCalledWith([{ projectId: 'project', limit: 1, selectedSessionId: 'session' }])
+    // The shell's stream watches only its own machine's session; machine B's stream watches the other pane's.
+    expect(mocks.connectListVersions.mock.calls.at(-1)?.[2]).toEqual([{ projectId: 'project', sessionId: 'session' }])
+    await waitFor(() => expect(b.api.connectListVersions).toHaveBeenCalled())
+    expect(b.api.connectListVersions.mock.calls.at(-1)?.[2]).toEqual([{ projectId: 'project', sessionId: 'session' }])
+
+    await act(async () =>
+      b.emit({
+        epoch: '00000000-0000-4000-8000-000000000002',
+        projectsVersion: 0,
+        projectVersions: [],
+        sessionVersions: [],
+        subagentVersions: [],
+        sessionChanges: [{ projectId: 'project', sessionId: 'session', kind: 'changed', version: 'on-b', reset: false, invalidateFromTurnId: null }],
+      }),
+    )
+    const [signalA, signalB] = screen.getAllByTestId('signal session')
+    expect(signalB?.textContent).toContain('"version":"on-b"')
+    expect(signalA?.textContent).toBe('')
+  })
+
+  it("keeps the focus on the shell's machine when a pane of another machine is pressed", async () => {
+    restoreLayout()
+    const b = machineB()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MachineScopesProvider scopes={[b.scope]}>
+          <main className="shell">
+            <WorkspaceShell />
+          </main>
+        </MachineScopesProvider>
+      </QueryClientProvider>,
+    )
+    await waitFor(() => expect(document.querySelectorAll('.workspace-panel')).toHaveLength(2))
+
+    fireEvent.pointerDown(document.querySelectorAll('.workspace-panel')[1] as Element)
+
+    expect(mocks.selectSession).not.toHaveBeenCalled()
+    expect(JSON.parse(window.sessionStorage.getItem('cotta.workbench-layout') ?? '{}').main.focusedPaneId).toBe('pane-a')
+  })
+
+  it('shows a pane whose machine is not connected as such', async () => {
+    restoreLayout()
+    render(app)
+
+    expect(await screen.findByText(/machine is not connected/)).toBeTruthy()
+    expect(screen.getAllByTestId('signal session')).toHaveLength(1)
   })
 })

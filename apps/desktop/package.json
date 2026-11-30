@@ -27,7 +27,7 @@
     "react-dom": "^19.3.0",
     "tailwindcss": "^4.3.2",
     "typescript": "^5.7.0",
-    "vite": "^8.3.0"
+    "vite": "^8.4.0"
   },
   "description": "Cotta for Mac"
 }

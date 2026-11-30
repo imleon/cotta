@@ -139,7 +139,10 @@ else
 fi
 
 if [ -z "$connect" ]; then
-  say "Next: \`cotta register\` links this machine to your Cotta account."
+  # An upgrade of a registered machine has nothing left to do.
+  if ! "$cotta" status --json 2>/dev/null | grep -q '"machineId":"'; then
+    say "Next: \`cotta register\` links this machine to your Cotta account."
+  fi
   exit 0
 fi
 

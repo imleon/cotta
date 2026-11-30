@@ -1,9 +1,13 @@
 import {
+  type AppSession,
+  appLoginExchangeRequestSchema,
+  appLoginQuerySchema,
   CLOUD_SIGNATURE_MAX_SKEW_MS,
   type CloudMachine,
+  isLoopbackCallback,
   MACHINE_HEARTBEAT_SIGNATURE_HEADER,
-  machineAddressSchema,
   MACHINE_ONLINE_WINDOW_MS,
+  machineAddressSchema,
   machineHeartbeatMessage,
   machineHeartbeatRequestSchema,
   machineRegistrationMessage,
@@ -12,7 +16,7 @@ import {
 import { type Context, Hono, type Next } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import { z } from 'zod'
-import { formatUserCode, keyFingerprint, newUserCode, normalizeUserCode, randomToken, sha256Hex, verifyEd25519 } from './crypto.js'
+import { formatUserCode, keyFingerprint, newUserCode, normalizeUserCode, randomToken, sha256Base64Url, sha256Hex, verifyEd25519 } from './crypto.js'
 import type { GitHubClient } from './github.js'
 
 /** The slice of the D1 API the backend uses; satisfied by a real D1 binding and by the test adapter. */
@@ -34,6 +38,45 @@ const REGISTRATION_POLL_INTERVAL_MS = 3000
 const OAUTH_STATE_COOKIE = 'cotta_cloud_oauth'
 const OAUTH_STATE_TTL_S = 10 * 60
 
+/** App sessions last this long since the app last used them. */
+const APP_SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000
+/** How often an app session's last use (and expiry) is written, at most. */
+const APP_SESSION_TOUCH_MS = 60 * 60 * 1000
+const APP_LOGIN_CODE_TTL_MS = 2 * 60 * 1000
+
+/** What the sign-in started with, kept in a cookie bound to this browser until GitHub sends it back. */
+const oauthStateSchema = z.object({
+  state: z.string().min(1),
+  returnPath: z.string(),
+  app: z.object({ redirect: z.string(), state: z.string(), challenge: z.string() }).optional(),
+})
+type OAuthState = z.infer<typeof oauthStateSchema>
+
+function encodeOAuthState(value: OAuthState): string {
+  return btoa(JSON.stringify(value)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
+}
+
+function decodeOAuthState(value: string | undefined): OAuthState | null {
+  if (!value) return null
+  try {
+    return oauthStateSchema.parse(JSON.parse(atob(value.replaceAll('-', '+').replaceAll('_', '/'))))
+  } catch {
+    return null
+  }
+}
+
+/** The app's loopback callback with `params` (its own state among them). */
+function appCallback(redirect: string, params: Record<string, string>): string {
+  const url = new URL(redirect)
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value)
+  return url.toString()
+}
+
+function bearerToken(header: string | undefined): string | null {
+  const match = /^Bearer ([A-Za-z0-9_-]{16,256})$/.exec(header ?? '')
+  return match?.[1] ?? null
+}
+
 /** A same-origin path to return to after sign-in; anything else (absolute, protocol-relative, odd) becomes `/`. */
 export function safeReturnPath(value: string | undefined): string {
   if (!value?.startsWith('/') || value.startsWith('//') || value.includes('\\') || [...value].some((character) => character.charCodeAt(0) < 0x20)) return '/'
@@ -50,7 +93,7 @@ function callbackUrl(c: Context): string {
   return `${new URL(c.req.url).origin}/v1/auth/github/callback`
 }
 
-type Account = { accountId: string; githubId: number; githubLogin: string }
+type Account = { accountId: string; githubId: number; githubLogin: string; tokenHash: string }
 type Env = { Variables: { account: Account } }
 
 export type CloudAppOptions = { db: Database; github: GitHubClient; now?: () => number }
@@ -63,21 +106,31 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
   const now = options.now ?? Date.now
   const app = new Hono<Env>()
 
+  /** The browser's cookie session, or an app's bearer token; each only ever matches its own kind of session. */
   async function accountFromSession(c: Context<Env>): Promise<Account | null> {
-    const token = getCookie(c, SESSION_COOKIE)
+    const bearer = bearerToken(c.req.header('Authorization'))
+    const token = bearer ?? getCookie(c, SESSION_COOKIE)
     if (!token) return null
+    const tokenHash = await sha256Hex(token)
+    const current = now()
     const row = await db
       .prepare(
-        `SELECT a.account_id, a.github_id, a.github_login FROM account_sessions s JOIN accounts a ON a.account_id = s.account_id
-         WHERE s.token_hash = ? AND s.expires_at_ms > ?`,
+        `SELECT a.account_id, a.github_id, a.github_login, s.last_used_at_ms FROM account_sessions s JOIN accounts a ON a.account_id = s.account_id
+         WHERE s.token_hash = ? AND s.expires_at_ms > ? AND s.kind = ?`,
       )
-      .bind(await sha256Hex(token), now())
-      .first<{ account_id: string; github_id: number; github_login: string }>()
-    return row ? { accountId: row.account_id, githubId: row.github_id, githubLogin: row.github_login } : null
+      .bind(tokenHash, current, bearer ? 'app' : 'browser')
+      .first<{ account_id: string; github_id: number; github_login: string; last_used_at_ms: number | null }>()
+    if (!row) return null
+    // App sessions stay alive while used: the expiry slides, written at most hourly.
+    if (bearer && (row.last_used_at_ms === null || current - row.last_used_at_ms >= APP_SESSION_TOUCH_MS))
+      await db
+        .prepare('UPDATE account_sessions SET last_used_at_ms = ?, expires_at_ms = ? WHERE token_hash = ?')
+        .bind(current, current + APP_SESSION_TTL_MS, tokenHash)
+        .run()
+    return { accountId: row.account_id, githubId: row.github_id, githubLogin: row.github_login, tokenHash }
   }
 
-  /** Signs `user` in: their account (created on first login) and a new session cookie. */
-  async function startSession(c: Context<Env>, user: { id: number; login: string }): Promise<void> {
+  async function upsertAccount(user: { id: number; login: string }): Promise<string> {
     const current = now()
     await db
       .prepare(
@@ -88,13 +141,21 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       .run()
     const account = await db.prepare('SELECT account_id FROM accounts WHERE github_id = ?').bind(user.id).first<{ account_id: string }>()
     if (!account) throw new Error('account upsert failed')
+    return account.account_id
+  }
+
+  /** Signs `user` in: their account (created on first login) and a new session cookie. */
+  async function startSession(c: Context<Env>, user: { id: number; login: string }): Promise<string> {
+    const current = now()
+    const accountId = await upsertAccount(user)
     const token = randomToken()
     await db.prepare('DELETE FROM account_sessions WHERE expires_at_ms <= ?').bind(current).run()
     await db
       .prepare('INSERT INTO account_sessions (token_hash, account_id, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?)')
-      .bind(await sha256Hex(token), account.account_id, current, current + SESSION_TTL_MS)
+      .bind(await sha256Hex(token), accountId, current, current + SESSION_TTL_MS)
       .run()
     setCookie(c, SESSION_COOKIE, token, { httpOnly: true, sameSite: 'Lax', path: '/', maxAge: SESSION_TTL_MS / 1000, secure: new URL(c.req.url).protocol === 'https:' })
+    return accountId
   }
 
   /** Signed-in account required. State-changing requests must be JSON, which a cross-site form cannot send. */
@@ -161,8 +222,16 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     if (!github.web) return c.json({ error: 'web_login_unavailable' }, 404)
     const state = randomToken()
     const secure = new URL(c.req.url).protocol === 'https:'
+    // An app signing in: it waits on a loopback callback, and only there is the browser sent back.
+    let appLogin: OAuthState['app']
+    if (c.req.query('client') === 'app') {
+      const redirect = c.req.query('redirect') ?? ''
+      const query = appLoginQuerySchema.safeParse({ state: c.req.query('state'), challenge: c.req.query('challenge') })
+      if (!isLoopbackCallback(redirect) || !query.success) return c.json({ error: 'invalid_app_login' }, 400)
+      appLogin = { redirect, ...query.data }
+    }
     // The state binds the callback to this browser; the return path is ours, never an absolute URL.
-    setCookie(c, OAUTH_STATE_COOKIE, `${state}.${encodeURIComponent(safeReturnPath(c.req.query('return')))}`, {
+    setCookie(c, OAUTH_STATE_COOKIE, encodeOAuthState({ state, returnPath: safeReturnPath(c.req.query('return')), app: appLogin }), {
       httpOnly: true,
       sameSite: 'Lax',
       path: '/v1/auth/github',
@@ -174,19 +243,78 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
 
   app.get('/v1/auth/github/callback', async (c) => {
     if (!github.web) return c.json({ error: 'web_login_unavailable' }, 404)
-    const stored = getCookie(c, OAUTH_STATE_COOKIE) ?? ''
+    const stored = decodeOAuthState(getCookie(c, OAUTH_STATE_COOKIE))
     deleteCookie(c, OAUTH_STATE_COOKIE, { path: '/v1/auth/github' })
-    const separator = stored.indexOf('.')
-    const state = separator > 0 ? stored.slice(0, separator) : ''
-    const returnPath = separator > 0 ? safeReturnPath(decodeURIComponent(stored.slice(separator + 1))) : '/'
-    const failed = (reason: string) => c.redirect(withQuery(returnPath, 'login_error', reason), 302)
-    if (!state || c.req.query('state') !== state) return failed('state_mismatch')
+    const returnPath = safeReturnPath(stored?.returnPath)
+    const appLogin = stored?.app
+    const failed = (reason: string) => c.redirect(appLogin ? appCallback(appLogin.redirect, { error: reason, state: appLogin.state }) : withQuery(returnPath, 'login_error', reason), 302)
+    // Without this browser's state there is no telling where it came from: only the site itself, never a loopback.
+    if (!stored || c.req.query('state') !== stored.state) return c.redirect(withQuery('/', 'login_error', 'state_mismatch'), 302)
     const code = c.req.query('code')
     if (!code) return failed(c.req.query('error') === 'access_denied' ? 'denied' : 'no_code')
     const accessToken = await github.web.exchangeCode({ code, redirectUri: callbackUrl(c) })
     if (!accessToken) return failed('code_rejected')
-    await startSession(c, await github.user(accessToken))
-    return c.redirect(returnPath, 302)
+    const accountId = await startSession(c, await github.user(accessToken))
+    if (!appLogin) return c.redirect(returnPath, 302)
+    const appCode = randomToken()
+    const current = now()
+    await db.prepare('DELETE FROM app_login_codes WHERE expires_at_ms <= ?').bind(current).run()
+    await db
+      .prepare('INSERT INTO app_login_codes (code_hash, account_id, code_challenge, expires_at_ms) VALUES (?, ?, ?, ?)')
+      .bind(await sha256Hex(appCode), accountId, appLogin.challenge, current + APP_LOGIN_CODE_TTL_MS)
+      .run()
+    return c.redirect(appCallback(appLogin.redirect, { code: appCode, state: appLogin.state }), 302)
+  })
+
+  // The app trades the one-time code from its loopback callback, with the PKCE verifier only it holds, for a token.
+  app.post('/v1/auth/app/exchange', async (c) => {
+    const parsed = appLoginExchangeRequestSchema.safeParse(await c.req.json().catch(() => null))
+    if (!parsed.success) return c.json({ error: 'invalid_exchange_request' }, 400)
+    const codeHash = await sha256Hex(parsed.data.code)
+    const row = await db
+      .prepare('SELECT a.account_id, a.github_login, l.code_challenge, l.expires_at_ms FROM app_login_codes l JOIN accounts a ON a.account_id = l.account_id WHERE l.code_hash = ?')
+      .bind(codeHash)
+      .first<{ account_id: string; github_login: string; code_challenge: string; expires_at_ms: number }>()
+    // Single use, whether or not this attempt succeeds.
+    const consumed = await db.prepare('DELETE FROM app_login_codes WHERE code_hash = ?').bind(codeHash).run()
+    const current = now()
+    if (!row || !consumed.meta.changes || row.expires_at_ms <= current || (await sha256Base64Url(parsed.data.codeVerifier)) !== row.code_challenge) return c.json({ error: 'invalid_code' }, 401)
+    const token = randomToken()
+    await db.prepare('DELETE FROM account_sessions WHERE expires_at_ms <= ?').bind(current).run()
+    await db
+      .prepare(
+        `INSERT INTO account_sessions (token_hash, account_id, created_at_ms, expires_at_ms, kind, session_id, client_name, last_used_at_ms)
+         VALUES (?, ?, ?, ?, 'app', ?, ?, ?)`,
+      )
+      .bind(await sha256Hex(token), row.account_id, current, current + APP_SESSION_TTL_MS, `app_${randomToken(12)}`, parsed.data.name, current)
+      .run()
+    return c.json({ token, expiresAtMs: current + APP_SESSION_TTL_MS, account: { githubLogin: row.github_login } })
+  })
+
+  // ---- Signed-in apps (listed and revoked from the web) ----
+
+  app.get('/v1/auth/apps', requireAccount, async (c) => {
+    const account = c.get('account')
+    const { results } = await db
+      .prepare(
+        `SELECT session_id, client_name, created_at_ms, last_used_at_ms, token_hash FROM account_sessions
+         WHERE account_id = ? AND kind = 'app' AND expires_at_ms > ? ORDER BY created_at_ms`,
+      )
+      .bind(account.accountId, now())
+      .all<{ session_id: string; client_name: string | null; created_at_ms: number; last_used_at_ms: number | null; token_hash: string }>()
+    const apps: AppSession[] = results.map((row) => ({
+      id: row.session_id,
+      name: row.client_name ?? 'App',
+      createdAtMs: row.created_at_ms,
+      lastUsedAtMs: row.last_used_at_ms,
+      current: row.token_hash === account.tokenHash,
+    }))
+    return c.json({ apps })
+  })
+
+  app.delete('/v1/auth/apps/:id', requireAccount, async (c) => {
+    const removed = await db.prepare("DELETE FROM account_sessions WHERE session_id = ? AND account_id = ? AND kind = 'app'").bind(c.req.param('id'), c.get('account').accountId).run()
+    return removed.meta.changes ? c.json({ ok: true }) : c.json({ error: 'app_not_found' }, 404)
   })
 
   app.get('/v1/auth/session', async (c) => {
@@ -194,14 +322,16 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     return account ? c.json({ account: { githubLogin: account.githubLogin } }) : c.json({ error: 'unauthorized' }, 401)
   })
 
+  // Signs out the browser, or with a bearer token that app.
   app.post('/v1/auth/logout', async (c) => {
-    const token = getCookie(c, SESSION_COOKIE)
+    const bearer = bearerToken(c.req.header('Authorization'))
+    const token = bearer ?? getCookie(c, SESSION_COOKIE)
     if (token)
       await db
         .prepare('DELETE FROM account_sessions WHERE token_hash = ?')
         .bind(await sha256Hex(token))
         .run()
-    deleteCookie(c, SESSION_COOKIE, { path: '/' })
+    if (!bearer) deleteCookie(c, SESSION_COOKIE, { path: '/' })
     return c.json({ ok: true })
   })
 

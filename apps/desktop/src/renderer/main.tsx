@@ -110,6 +110,11 @@ function App() {
 
   // A machine opened from the sidebar (its setup or connection state), or adding one.
   const [opened, setOpened] = useState<string | null>(null)
+  // A machine that connects while its setup is open goes to the workbench: its projects are in its sidebar section.
+  const openedReady = machines.some((machine) => machine.id === opened && machine.state.phase === 'ready')
+  useEffect(() => {
+    if (openedReady) setOpened(null)
+  }, [openedReady])
   const directory = useMemo<MachineDirectory>(
     () => ({
       machines: machines.map((machine) => ({ id: machine.id, label: machineLabel(machine), status: statusOf(machine), scope: scopes.get(machine.id) ?? null })),

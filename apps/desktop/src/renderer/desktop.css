@@ -214,3 +214,14 @@
   cursor: pointer;
   -webkit-app-region: no-drag;
 }
+
+.desktop-setup-card .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.desktop-setup-card .link.inline {
+  margin: 0;
+  font: inherit;
+}

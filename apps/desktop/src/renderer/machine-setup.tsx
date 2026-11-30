@@ -1,17 +1,34 @@
 import { type FormEvent, useState } from 'react'
 import type { MachineAction, MachineState, MachineSummary } from '../shared/machines'
 
-type Props = { machine: MachineSummary; act: (action: MachineAction) => void; remove: () => void; openExternal: (url: string) => void }
+type Props = {
+  machine: MachineSummary
+  act: (action: MachineAction) => void
+  remove: () => void
+  openExternal: (url: string) => void
+  /** For an SSH machine that cannot be reached: switch to a direct connection to the same host. */
+  connectWithoutSsh?: () => void
+}
 
 /** One screen per setup step of a machine's Cotta daemon, with the step's action. */
-export function MachineSetup({ machine, act, remove, openExternal }: Props) {
+export function MachineSetup({ machine, act, remove, openExternal, connectWithoutSsh }: Props) {
   const name = machine.kind === 'local' ? 'this Mac' : machine.label
   return (
     <main className="desktop-setup">
       <section className="desktop-setup-card" aria-live="polite">
         <h1>Cotta on {machine.kind === 'local' ? 'this Mac' : <span className="mono-title">{machine.label}</span>}</h1>
         <Step state={machine.state} name={name} remote={machine.kind === 'ssh'} act={act} openExternal={openExternal} />
-        {machine.kind === 'ssh' ? (
+        {machine.kind === 'ssh' && machine.state.phase === 'error' && connectWithoutSsh ? (
+          <>
+            <p className="muted">
+              If this Mac cannot reach {name} over SSH, connect directly instead: you run one command on {name}, no SSH needed.
+            </p>
+            <button type="button" className="secondary" onClick={connectWithoutSsh}>
+              Connect without SSH
+            </button>
+          </>
+        ) : null}
+        {machine.kind === 'ssh' || machine.kind === 'direct' ? (
           <button type="button" className="link" onClick={remove}>
             Remove this machine from Cotta
           </button>
@@ -24,7 +41,24 @@ export function MachineSetup({ machine, act, remove, openExternal }: Props) {
 function Step({ state, name, remote, act, openExternal }: { state: MachineState; name: string; remote: boolean; act: Props['act']; openExternal: Props['openExternal'] }) {
   switch (state.phase) {
     case 'checking':
-      return <p className="muted">{remote ? `Connecting to ${name} over SSH…` : 'Looking for the Cotta daemon…'}</p>
+      return <p className="muted">{remote ? `Connecting to ${name} over SSH…` : `Connecting to ${name}…`}</p>
+    case 'awaiting_connect':
+      return (
+        <>
+          <p>
+            Run this on {name}. It installs Cotta there (or updates it), and lets this Mac connect at <span className="mono">{state.address}</span>; this page continues by itself once it does.
+          </p>
+          <CopyableCommand command={state.installCommand} />
+          <p className="muted">If Cotta is already installed there, this is enough:</p>
+          <CopyableCommand command={state.connectCommand} />
+          <p className="muted">
+            The command carries a one-time code for this Mac; it works until {new Date(state.codeExpiresAtMs).toLocaleTimeString()}.{' '}
+            <button type="button" className="link inline" onClick={() => act('new_code')}>
+              New code
+            </button>
+          </p>
+        </>
+      )
     case 'host_unknown':
       return (
         <>
@@ -161,13 +195,21 @@ function CopyableCommand({ command }: { command: string }) {
   )
 }
 
-/** Adding a machine reached over SSH with the user's own OpenSSH setup. */
-export function AddSshMachine({ add }: { add: (destination: string) => Promise<{ id: string } | { error: string }> }) {
+/**
+ * Adding a machine: over SSH with the user's own OpenSSH setup, or directly (for a machine this Mac cannot reach over
+ * SSH), where the user runs a command on the machine.
+ */
+export function AddMachine({
+  addSsh,
+  addDirect,
+}: {
+  addSsh: (destination: string) => Promise<{ id: string } | { error: string }>
+  addDirect: (address: string) => Promise<{ id: string } | { error: string }>
+}) {
   const [destination, setDestination] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const submit = async (event: FormEvent) => {
-    event.preventDefault()
+  const submit = async (add: (value: string) => Promise<{ id: string } | { error: string }>) => {
     setBusy(true)
     const result = await add(destination)
     setBusy(false)
@@ -175,27 +217,46 @@ export function AddSshMachine({ add }: { add: (destination: string) => Promise<{
   }
   return (
     <main className="desktop-setup">
-      <form className="desktop-setup-card" onSubmit={(event) => void submit(event)}>
-        <h1>Add a machine over SSH</h1>
+      <form
+        className="desktop-setup-card"
+        onSubmit={(event: FormEvent) => {
+          event.preventDefault()
+          void submit(addSsh)
+        }}
+      >
+        <h1>Add a machine</h1>
         <p>
-          Cotta connects with your own <code>ssh</code>: your <code>~/.ssh/config</code>, keys and ssh-agent. Key login must already work; passwords are not used.
+          Over SSH, Cotta uses your own <code>ssh</code>: your <code>~/.ssh/config</code>, keys and ssh-agent (key login must already work). If this Mac cannot SSH to it, connect without SSH: you run
+          one command on the machine and this Mac connects to the address you enter.
         </p>
         <label className="field">
-          <span>SSH host</span>
+          <span>SSH host, or address</span>
           <input
             value={destination}
             onChange={(event) => setDestination(event.target.value)}
-            placeholder="devbox, user@host, or ssh://user@host:2222"
+            placeholder="devbox, user@host, 100.84.24.84, or devbox.lan:3443"
             autoCapitalize="off"
             autoCorrect="off"
             spellCheck={false}
           />
         </label>
         {error ? <p className="error">{error}</p> : null}
-        <button type="submit" disabled={busy || !destination.trim()}>
-          Add
-        </button>
+        <div className="actions">
+          <button type="submit" disabled={busy || !destination.trim()}>
+            Connect over SSH
+          </button>
+          <button type="button" className="secondary" disabled={busy || !destination.trim()} onClick={() => void submit(addDirect)}>
+            Connect without SSH
+          </button>
+        </div>
       </form>
     </main>
   )
+}
+
+/** The host an SSH destination names (`user@host`, `ssh://user@host:port`, or a config alias as is). */
+export function sshHost(destination: string): string {
+  const url = destination.startsWith('ssh://') ? destination.slice('ssh://'.length) : destination
+  const host = url.split('@').at(-1) ?? url
+  return host.replace(/:\d+$/, '')
 }

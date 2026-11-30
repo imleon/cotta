@@ -15,7 +15,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { StrictMode, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { type CottaDesktopBridge, LOCAL_MACHINE_ID, type MachineSummary, machinePrefix } from '../shared/machines'
-import { AddSshMachine, MachineSetup } from './machine-setup'
+import { AddMachine, MachineSetup, sshHost } from './machine-setup'
 import '@cotta/ui/styles.css'
 import './desktop.css'
 
@@ -136,12 +136,27 @@ function App() {
         setOpened(null)
       }}
       openExternal={(url) => void desktop.openExternal(url)}
+      connectWithoutSsh={
+        machine.kind === 'ssh'
+          ? async () => {
+              const result = await desktop.addDirectMachine(sshHost(machine.label))
+              if (!('id' in result)) return
+              void desktop.removeMachine(machine.id)
+              setOpened(result.id)
+            }
+          : undefined
+      }
     />
   )
   const add = (
-    <AddSshMachine
-      add={async (destination) => {
+    <AddMachine
+      addSsh={async (destination) => {
         const result = await desktop.addSshMachine(destination)
+        if ('id' in result) setOpened(result.id)
+        return result
+      }}
+      addDirect={async (address) => {
+        const result = await desktop.addDirectMachine(address)
         if ('id' in result) setOpened(result.id)
         return result
       }}

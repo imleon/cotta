@@ -2,7 +2,7 @@
 # Installs the Cotta daemon for the current user (stage 4, E3/E9): no root, no system Node.
 #
 #   curl -fsSL https://raw.githubusercontent.com/imleon/cotta/main/apps/daemon/install.sh | sh
-#   sh install.sh [--version <v>] [--archive <file.tar.gz>] [--no-service] [--connect <address> [--pair <code>]]
+#   sh install.sh [--version <v>] [--archive <file.tar.gz>] [--no-service] [--connect <address> [--port <p>] [--pair <code>]]
 #
 # Downloads cotta-<version>-<platform>.tar.gz from GitHub Releases, verifies its sha256, unpacks it to
 # ~/.cotta/versions/<version>, points ~/.cotta/current at it, links ~/.local/bin/cotta, detects the PATH from your
@@ -19,6 +19,7 @@ version=""
 archive=""
 service=1
 connect=""
+port=""
 pair=""
 
 say() { printf '%s\n' "$*"; }
@@ -31,6 +32,7 @@ while [ $# -gt 0 ]; do
     --no-service) service=0; shift ;;
     --connect) [ $# -ge 2 ] || fail "--connect needs an address"; connect="$2"; shift 2 ;;
     --pair) [ $# -ge 2 ] || fail "--pair needs a code"; pair="$2"; shift 2 ;;
+    --port) [ $# -ge 2 ] || fail "--port needs a number"; port="$2"; shift 2 ;;
     -h|--help) sed -n '2,15p' "$0" 2>/dev/null || true; exit 0 ;;
     *) fail "unknown option $1" ;;
   esac
@@ -38,6 +40,7 @@ done
 
 [ -z "$connect" ] || [ "$service" -eq 1 ] || fail "--connect needs the service (drop --no-service)"
 [ -z "$pair" ] || [ -n "$connect" ] || fail "--pair goes with --connect"
+[ -z "$port" ] || [ -n "$connect" ] || fail "--port goes with --connect"
 
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64|Linux-amd64) platform="linux-x64" ;;
@@ -143,7 +146,7 @@ fi
 # Direct connection for the app that gave this command: register (returns at once when already registered), then
 # listen on the interface behind the address the app connects to, and wait for the app to pair.
 "$cotta" register || fail "registration did not finish; run the same command again to continue"
-if [ -n "$pair" ]; then
-  exec "$cotta" connect --listen "$connect" --pair "$pair"
-fi
-exec "$cotta" connect --listen "$connect"
+set -- connect --listen "$connect"
+[ -z "$port" ] || set -- "$@" --port "$port"
+[ -z "$pair" ] || set -- "$@" --pair "$pair"
+exec "$cotta" "$@"

@@ -11,6 +11,7 @@ const bridge: CottaDesktopBridge = {
   },
   machineAction: (machineId, action) => ipcRenderer.invoke('machines:action', machineId, action),
   addSshMachine: (destination) => ipcRenderer.invoke('machines:add-ssh', destination),
+  addDirectMachine: (address) => ipcRenderer.invoke('machines:add-direct', address),
   removeMachine: (machineId) => ipcRenderer.invoke('machines:remove', machineId),
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
 }

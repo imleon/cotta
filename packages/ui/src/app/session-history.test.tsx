@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import type { ProjectSessionsResponse, ProjectSummary, SessionSummary } from '@cotta/shared'
+import type { ProjectSessionsResponse, ProjectSummary, SessionPin, SessionSummary } from '@cotta/shared'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -182,5 +182,41 @@ describe('ProjectSessionRail', () => {
 
     await screen.findByLabelText('Cotta completed')
     expect(container.querySelector('.status-badge')?.className).toContain('status-success')
+  })
+
+  describe('pins', () => {
+    const pin = (id: string, pinnedAtMs: number, projectId = 'p1', projectName = 'P1'): SessionPin => ({ pinnedAtMs, project: project(projectId, projectName), session: session(id, projectId) })
+    const rowTitles = (container: HTMLElement) => [...container.querySelectorAll('.session-row strong')].map((title) => title.textContent)
+
+    it('lists pinned sessions at the top of their project, newest pin first, and leaves them out of the recent list', async () => {
+      fetchProjectSessionsMock.mockResolvedValue(page([session('s1'), session('s2'), session('s3')]))
+      renderRail({ pins: [pin('s3', 1), pin('old', 2)] })
+
+      const list = await screen.findByRole('group', { name: 'P1 sessions' })
+      await waitFor(() => expect(rowTitles(list)).toEqual(['old', 's3', 's1', 's2']))
+      expect(list.querySelectorAll('.session-pin-mark')).toHaveLength(2)
+      expect(screen.queryByRole('heading', { name: 'PINNED' })).toBeNull()
+    })
+
+    it("still shows a collapsed project's pinned sessions", async () => {
+      fetchProjectSessionsMock.mockResolvedValue(page([session('s1')]))
+      const onSelectSession = vi.fn()
+      const user = userEvent.setup()
+      renderRail({ projects: [project('p1', 'P1'), project('p2', 'P2')], pins: [pin('kept', 1, 'p2', 'P2')], onSelectSession })
+
+      const pinned = screen.getByRole('group', { name: 'P2 pinned sessions' })
+      expect(rowTitles(pinned)).toEqual(['kept'])
+      expect(screen.getByLabelText('Expand P2 sessions').getAttribute('aria-expanded')).toBe('false')
+      await user.click(pinned.querySelector('.session-row') as HTMLElement)
+      expect(onSelectSession).toHaveBeenCalledWith('p2', 'kept')
+    })
+
+    it('lists a project with pins that is not loaded yet', () => {
+      fetchProjectSessionsMock.mockResolvedValue(page([session('s1')]))
+      renderRail({ pins: [pin('far', 1, 'p9', 'Later page')] })
+
+      expect(screen.getByLabelText('Expand Later page sessions')).toBeTruthy()
+      expect(rowTitles(screen.getByRole('group', { name: 'Later page pinned sessions' }))).toEqual(['far'])
+    })
   })
 })

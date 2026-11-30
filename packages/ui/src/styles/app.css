@@ -2531,3 +2531,11 @@
 .machine-add:focus-visible {
   color: var(--text-primary);
 }
+
+/* A pinned session sits at the top of its project, marked; a collapsed project still lists its pins. */
+.session-pin-mark {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  color: var(--text-tertiary);
+}

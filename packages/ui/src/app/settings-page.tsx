@@ -166,8 +166,24 @@ function AccountTab({ account, settings, machines }: { account: HostAccount; set
     </div>
   )
   if (!signedIn) return login
-  if (preferences.isError) return login
-  if (!preferences.data || preferences.data.version === 0) return login
+  if (preferences.isLoading || preferences.data?.version === 0) return login
+  if (!preferences.data)
+    return (
+      <>
+        {login}
+        <div className="settings-row">
+          <div className="settings-card-copy">
+            <h3>Could not load your account's preferences</h3>
+            <p className="muted">The Cotta cloud did not answer. Each machine keeps using the defaults it last had.</p>
+          </div>
+          <div className="settings-card-controls">
+            <button type="button" className="settings-logout settings-secondary" onClick={() => void preferences.refetch()}>
+              Retry
+            </button>
+          </div>
+        </div>
+      </>
+    )
   const current = preferences.data.preferences
   return (
     <SettingsPanel

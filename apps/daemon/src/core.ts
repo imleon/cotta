@@ -388,6 +388,10 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     setDirectAddresses(source: () => DirectAddress[]): void {
       directAddresses = source
     },
+    /** Reports the direct address to the cloud now (it moved), so clients following it need not wait a minute. */
+    directAddressesChanged(): void {
+      stopCloudHeartbeat.beatNow()
+    },
     /** Everything the HTTP routes need, all backed by this core's single set of resources. */
     appInput: {
       ...projectRoutesInput,

@@ -29,7 +29,7 @@ import { MachineNode, MachineSection, type MachineSectionHandle, type MachineSec
 import { type PaneSessionRef, paneSessionQueryKeys, usePaneSessionInfo } from './app/pane-sessions'
 import { WorktreeBadge } from './app/session-history'
 import { SessionPane, type SessionPaneProps } from './app/session-pane'
-import { resetSessionSearchCache, selectedSessionFromRailCache, type SessionSignals, sessionQueryKeys } from './app/session-query-refresh'
+import { resetSessionSearchCache, type SessionSignals, selectedSessionFromRailCache, sessionQueryKeys } from './app/session-query-refresh'
 import { SessionSearchDialog } from './app/session-search-dialog'
 import { SettingsPanel } from './app/settings-panel'
 import { ShareManagementPanel } from './app/share-management-panel'

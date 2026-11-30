@@ -89,3 +89,50 @@ export const cloudMachineSchema = z.object({
   addresses: z.array(machineAddressSchema).default([]),
 })
 export type CloudMachine = z.infer<typeof cloudMachineSchema>
+
+/**
+ * Desktop app sign-in (stage 5): the app opens `/v1/auth/github/login?client=app&redirect=<loopback>&state=…&challenge=…`
+ * in the system browser; after GitHub the cloud sends the browser back to the app's loopback callback with a one-time
+ * code, which the app exchanges (with the PKCE verifier) for a bearer token. The token is revocable on the web.
+ */
+export const APP_LOGIN_CALLBACK_PATH = '/callback'
+const appLoginToken = z.string().regex(/^[A-Za-z0-9_-]{16,128}$/)
+
+export const appLoginExchangeRequestSchema = z.strictObject({
+  code: appLoginToken,
+  /** PKCE (RFC 7636, S256): the challenge was base64url(SHA-256(verifier)). */
+  codeVerifier: z.string().regex(/^[A-Za-z0-9_-]{43,128}$/),
+  /** Shown on the web where the user can revoke this app's access. */
+  name: machineName,
+})
+export type AppLoginExchangeRequest = z.infer<typeof appLoginExchangeRequestSchema>
+
+export const appLoginExchangeResponseSchema = z.object({ token: z.string(), expiresAtMs: z.number(), account: z.object({ githubLogin: z.string() }) })
+export type AppLoginExchangeResponse = z.infer<typeof appLoginExchangeResponseSchema>
+
+export const appLoginQuerySchema = z.object({ state: appLoginToken, challenge: z.string().regex(/^[A-Za-z0-9_-]{43}$/) })
+
+export const accountSessionResponseSchema = z.object({ account: z.object({ githubLogin: z.string() }) })
+
+export const appSessionSchema = z.object({ id: z.string(), name: z.string(), createdAtMs: z.number(), lastUsedAtMs: z.number().nullable(), current: z.boolean() })
+export type AppSession = z.infer<typeof appSessionSchema>
+
+/** A loopback `http://127.0.0.1:<port>/callback` (or `[::1]`), the only place an app login may return to. */
+export function isLoopbackCallback(value: string): boolean {
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    return false
+  }
+  return (
+    url.protocol === 'http:' &&
+    (url.hostname === '127.0.0.1' || url.hostname === '[::1]') &&
+    url.port !== '' &&
+    url.pathname === APP_LOGIN_CALLBACK_PATH &&
+    !url.search &&
+    !url.hash &&
+    !url.username &&
+    !url.password
+  )
+}

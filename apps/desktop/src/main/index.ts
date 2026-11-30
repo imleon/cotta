@@ -4,7 +4,8 @@ import { extname, join, normalize, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, ipcMain, net, protocol, safeStorage, shell } from 'electron'
 import type { MachineAction } from '../shared/machines.js'
-import { type ClientIdentity, developmentSecretBox, loadOrCreateClientIdentity } from './client-identity.js'
+import { type ClientIdentity, developmentSecretBox, loadOrCreateClientIdentity, type SecretBox } from './client-identity.js'
+import { CloudAccount, DEFAULT_CLOUD_URL } from './cloud-account.js'
 import { createDaemonCli, MachineConnection } from './machine-connection.js'
 import { MachineDirectory } from './machine-directory.js'
 import { createMachineProxy } from './machine-proxy.js'
@@ -44,18 +45,23 @@ let identity: Promise<ClientIdentity> | null = null
 const clientIdentity = () => {
   if (!app.isPackaged) console.warn('[desktop] development build: the client key is stored unencrypted in client-key.dev.pem')
   identity ??= app.isPackaged
-    ? loadOrCreateClientIdentity(join(app.getPath('userData'), 'client-key.bin'), {
-        isAvailable: () => safeStorage.isAsyncEncryptionAvailable(),
-        encrypt: (plain) => safeStorage.encryptStringAsync(plain),
-        decrypt: async (sealed) => (await safeStorage.decryptStringAsync(sealed)).result,
-      })
-    : loadOrCreateClientIdentity(join(app.getPath('userData'), 'client-key.dev.pem'), developmentSecretBox)
+    ? loadOrCreateClientIdentity(join(app.getPath('userData'), 'client-key.bin'), secretBox)
+    : loadOrCreateClientIdentity(join(app.getPath('userData'), 'client-key.dev.pem'), secretBox)
   // A failure (Keychain refused) is not cached, so Retry asks again.
   identity.catch(() => {
     identity = null
   })
   return identity
 }
+
+/** The Keychain in the app; a plain 0600 file in development (see `developmentSecretBox`). */
+const secretBox: SecretBox = app.isPackaged
+  ? {
+      isAvailable: () => safeStorage.isAsyncEncryptionAvailable(),
+      encrypt: (plain) => safeStorage.encryptStringAsync(plain),
+      decrypt: async (sealed) => (await safeStorage.decryptStringAsync(sealed)).result,
+    }
+  : developmentSecretBox
 
 const cli = createDaemonCli(daemonCommand())
 const openExternal = (url: string) => void shell.openExternal(url)
@@ -75,7 +81,22 @@ const localMachine = new MachineConnection({
     return `${result.stdout}${result.stderr}`.trim()
   },
 })
-const machines = new MachineDirectory({ dataDir: app.getPath('userData'), daemonVersion: daemonVersion(), local: localMachine, shared: { identity: clientIdentity, openExternal } })
+const cloudAccount = new CloudAccount({
+  cloudUrl: (!app.isPackaged && process.env.COTTA_CLOUD_URL) || DEFAULT_CLOUD_URL,
+  file: join(app.getPath('userData'), app.isPackaged ? 'cloud-session.bin' : 'cloud-session.dev.json'),
+  box: secretBox,
+  openExternal,
+  clientName: `Cotta Desktop on ${hostname()}`,
+})
+const machines = new MachineDirectory({
+  dataDir: app.getPath('userData'),
+  daemonVersion: daemonVersion(),
+  local: localMachine,
+  shared: { identity: clientIdentity, openExternal },
+  cloudMachines: () => cloudAccount.machines(),
+})
+/** Names and addresses from the account: at start, after signing in, and every few minutes. */
+const CLOUD_SYNC_INTERVAL_MS = 5 * 60 * 1000
 const forwardToMachine = createMachineProxy((id) => machines.get(id))
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -143,12 +164,24 @@ app.whenReady().then(() => {
   ipcMain.handle('open-external', (_event, url: string) => {
     if (typeof url === 'string' && /^https?:\/\//.test(url)) return shell.openExternal(url)
   })
+  ipcMain.handle('cloud:state', () => cloudAccount.state())
+  ipcMain.handle('cloud:sign-in', async () => {
+    await cloudAccount.signIn()
+    await machines.syncFromCloud()
+  })
+  ipcMain.handle('cloud:cancel-sign-in', () => cloudAccount.cancelSignIn())
+  ipcMain.handle('cloud:sign-out', () => cloudAccount.signOut())
+  cloudAccount.subscribe((state) => {
+    for (const window of BrowserWindow.getAllWindows()) window.webContents.send('cloud:changed', state)
+  })
   machines.subscribe((list) => {
     if (!app.isPackaged) console.log('[machines]', JSON.stringify(list.map((machine) => [machine.id, machine.state])))
     for (const window of BrowserWindow.getAllWindows()) window.webContents.send('machines:changed', list)
   })
   createWindow()
   machines.refreshAll()
+  void machines.syncFromCloud()
+  setInterval(() => void machines.syncFromCloud(), CLOUD_SYNC_INTERVAL_MS).unref()
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })

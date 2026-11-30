@@ -249,6 +249,100 @@ describe('heartbeat and directory', () => {
   })
 })
 
+describe('app sign-in', () => {
+  const redirect = 'http://127.0.0.1:53111/callback'
+  const verifier = 'v'.repeat(43)
+  const challenge = createHash('sha256').update(verifier).digest('base64url')
+
+  async function appLogin(context: ReturnType<typeof setup>, query: Record<string, string> = {}) {
+    const params = new URLSearchParams({ client: 'app', redirect, state: 'app-state-0123456789', challenge, ...query })
+    const start = await context.app.request(`https://cloud.test/v1/auth/github/login?${params}`)
+    if (start.status !== 302) return { start }
+    const state = new URL(start.headers.get('Location') ?? '').searchParams.get('state') ?? ''
+    const cookie = start.headers.get('Set-Cookie')?.split(';')[0] ?? ''
+    const callback = await context.app.request(`https://cloud.test/v1/auth/github/callback?code=good-code&state=${state}`, { headers: { Cookie: cookie } })
+    return { start, callback, location: new URL(callback.headers.get('Location') ?? '') }
+  }
+
+  const exchange = (context: ReturnType<typeof setup>, code: string, codeVerifier = verifier) => context.json('/v1/auth/app/exchange', { code, codeVerifier, name: 'Cotta Desktop on mac' })
+  const bearer = (token: string) => ({ headers: { Authorization: `Bearer ${token}` } })
+
+  it('sends the browser back to the loopback callback with a one-time code the app trades, with its verifier, for a token', async () => {
+    const context = setup()
+    const { location } = await appLogin(context)
+    expect(`${location?.origin}${location?.pathname}`).toBe(redirect)
+    expect(location?.searchParams.get('state')).toBe('app-state-0123456789')
+    const code = location?.searchParams.get('code') ?? ''
+
+    const response = await exchange(context, code)
+    expect(response.status).toBe(200)
+    const { token, account } = (await response.json()) as { token: string; account: unknown }
+    expect(account).toEqual({ githubLogin: 'octo' })
+    expect((await context.app.request('https://cloud.test/v1/machines', bearer(token))).status).toBe(200)
+    // A token is not a cookie, and the code works once.
+    expect((await context.app.request('https://cloud.test/v1/machines', { headers: { Cookie: `cotta_cloud_session=${token}` } })).status).toBe(401)
+    expect((await exchange(context, code)).status).toBe(401)
+  })
+
+  it('refuses a code without the right verifier, or after it expires, and burns it either way', async () => {
+    const context = setup()
+    const first = (await appLogin(context)).location?.searchParams.get('code') ?? ''
+    expect((await exchange(context, first, 'w'.repeat(43))).status).toBe(401)
+    expect((await exchange(context, first)).status).toBe(401)
+    const second = (await appLogin(context)).location?.searchParams.get('code') ?? ''
+    context.advance(3 * 60 * 1000)
+    expect((await exchange(context, second)).status).toBe(401)
+  })
+
+  it('returns only to a loopback callback, and reports a failure there', async () => {
+    const context = setup()
+    for (const unsafe of ['https://evil.example/callback', 'http://evil.example:1/callback', 'http://127.0.0.1/callback', 'http://127.0.0.1:1/other', 'http://127.0.0.1:1/callback?x=1']) {
+      expect((await appLogin(context, { redirect: unsafe })).start.status).toBe(400)
+    }
+    expect((await appLogin(context, { challenge: 'short' })).start.status).toBe(400)
+    expect((await appLogin(context, { redirect: 'http://[::1]:5000/callback' })).start.status).toBe(302)
+
+    const start = await context.app.request(`https://cloud.test/v1/auth/github/login?${new URLSearchParams({ client: 'app', redirect, state: 'app-state-0123456789', challenge })}`)
+    const state = new URL(start.headers.get('Location') ?? '').searchParams.get('state') ?? ''
+    const cookie = start.headers.get('Set-Cookie')?.split(';')[0] ?? ''
+    const denied = await context.app.request(`https://cloud.test/v1/auth/github/callback?error=access_denied&state=${state}`, { headers: { Cookie: cookie } })
+    const location = new URL(denied.headers.get('Location') ?? '')
+    expect(location.searchParams.get('error')).toBe('denied')
+    expect(location.searchParams.get('state')).toBe('app-state-0123456789')
+    // Without the browser's state the callback cannot know the app asked: back to the site, not a loopback.
+    const forged = await context.app.request(`https://cloud.test/v1/auth/github/callback?code=good-code&state=${state}`)
+    expect(forged.headers.get('Location')).toBe('/?login_error=state_mismatch')
+  })
+
+  it('lists signed-in apps for revoking on the web, keeps a used one alive, and signs one out', async () => {
+    const context = setup()
+    const login = async () => ((await (await exchange(context, (await appLogin(context)).location?.searchParams.get('code') ?? '')).json()) as { token: string }).token
+    const first = await login()
+    const second = await login()
+    const listed = (await (await context.app.request('https://cloud.test/v1/auth/apps', bearer(second))).json()) as { apps: Array<{ id: string; name: string; current: boolean }> }
+    expect(listed.apps.map((app) => [app.name, app.current])).toEqual([
+      ['Cotta Desktop on mac', false],
+      ['Cotta Desktop on mac', true],
+    ])
+
+    // Used within 90 days it stays signed in.
+    context.advance(80 * 24 * 60 * 60 * 1000)
+    expect((await context.app.request('https://cloud.test/v1/machines', bearer(first))).status).toBe(200)
+    context.advance(80 * 24 * 60 * 60 * 1000)
+    expect((await context.app.request('https://cloud.test/v1/machines', bearer(first))).status).toBe(200)
+    expect((await context.app.request('https://cloud.test/v1/machines', bearer(second))).status).toBe(401)
+
+    const cookie = await signIn(context)
+    const revoke = await context.app.request(`https://cloud.test/v1/auth/apps/${listed.apps[0]?.id}`, { method: 'DELETE', headers: { Cookie: cookie, 'Content-Type': 'application/json' } })
+    expect(revoke.status).toBe(200)
+    expect((await context.app.request('https://cloud.test/v1/machines', bearer(first))).status).toBe(401)
+
+    const third = await login()
+    expect((await context.app.request('https://cloud.test/v1/auth/logout', { method: 'POST', ...bearer(third) })).status).toBe(200)
+    expect((await context.app.request('https://cloud.test/v1/machines', bearer(third))).status).toBe(401)
+  })
+})
+
 describe('browser sign-in', () => {
   async function startLogin(context: ReturnType<typeof setup>, returnPath: string) {
     const start = await context.app.request(`https://cloud.test/v1/auth/github/login?return=${encodeURIComponent(returnPath)}`)

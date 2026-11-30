@@ -17,8 +17,11 @@ export const DEFAULT_DIRECT_PORT = 3443
 /** What this app keeps about the machine once paired: the certificate and machine key it pins. */
 export type DirectPin = { certificateFingerprint: string; machinePublicKey: string; machineFingerprint: string; machineId: string | null }
 
-/** A direct machine as saved in `machines.json`; `pending` is the code shown before pairing (kept across restarts). */
-export type SavedDirectMachine = { id: string; host: string; port: number; pin?: DirectPin; pending?: { code: string; createdAtMs: number } }
+/**
+ * A direct machine as saved in `machines.json`: where it was last reached, what it is called (its host name, or its
+ * name in the user's account), and `pending`, the code shown before pairing (kept across restarts).
+ */
+export type SavedDirectMachine = { id: string; host: string; port: number; name?: string; pin?: DirectPin; pending?: { code: string; createdAtMs: number } }
 
 /** `host` or `host:port` (IPv6 as `[addr]:port`), as the user typed it; null when it is not one. */
 export function parseDirectAddress(input: string): { host: string; port: number } | null {
@@ -124,7 +127,7 @@ export async function pairDirect(input: {
   code: string
   identity: ClientIdentity
   clientName: string
-}): Promise<{ status: 'paired'; pin: DirectPin; clientId: string } | { status: 'not_yet' } | { status: 'refused'; message: string }> {
+}): Promise<{ status: 'paired'; pin: DirectPin; clientId: string; name?: string } | { status: 'not_yet' } | { status: 'refused'; message: string }> {
   let fingerprint: string
   try {
     fingerprint = await peerFingerprint(input.host, input.port)
@@ -151,6 +154,7 @@ export async function pairDirect(input: {
     return {
       status: 'paired',
       clientId: parsed.data.clientId,
+      name: parsed.data.machine.name,
       pin: { certificateFingerprint: fingerprint, machinePublicKey: parsed.data.machine.publicKey, machineFingerprint: parsed.data.machine.fingerprint, machineId: parsed.data.machine.machineId },
     }
   } catch {
@@ -166,6 +170,8 @@ const SESSION_REFRESH_MARGIN_MS = 5 * 60 * 1000
 const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10_000, 30_000]
 /** A code is shown for 25 of its 30 minutes, so one the user just copied still works on the machine. */
 const CODE_SHOWN_MS = 25 * 60 * 1000
+/** Asking where the machine is now, at most this often (each reconnect attempt may ask). */
+const LOCATE_INTERVAL_MS = 15_000
 
 export type DirectMachineOptions = {
   saved: () => SavedDirectMachine
@@ -173,7 +179,13 @@ export type DirectMachineOptions = {
   identity: () => Promise<ClientIdentity>
   /** The daemon release the install command installs: this app's own version. */
   daemonVersion: string
-  label: string
+  /** What messages call the machine; read each time, as its name can change. */
+  label: string | (() => string)
+  /**
+   * Where the machine is now, as its own heartbeat told the user's account (absent when signed out). Asked when it
+   * stops answering where it was; the address is only a hint, the pinned certificate still decides.
+   */
+  locate?: (pin: DirectPin) => Promise<{ host: string; port: number } | null>
   clientName?: string
   now?: () => number
   /** How often, before pairing, the app looks for the machine listening with the code. */
@@ -196,6 +208,7 @@ export class DirectMachineConnection {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private probeTimer: ReturnType<typeof setInterval> | null = null
   private disposed = false
+  private lastLocateAtMs: number | null = null
   private readonly now: () => number
 
   constructor(private readonly options: DirectMachineOptions) {
@@ -221,6 +234,11 @@ export class DirectMachineConnection {
       this.requestFingerprint = pin.certificateFingerprint
     }
     return this.request
+  }
+
+  private get label(): string {
+    const label = this.options.label
+    return typeof label === 'function' ? label() : label
   }
 
   private set(state: MachineState): void {
@@ -252,16 +270,30 @@ export class DirectMachineConnection {
       this.set({ phase: 'ready', machine: { fingerprint: saved.pin.machineFingerprint, machineId: saved.pin.machineId, daemonUrl } })
     } catch (error) {
       this.session = null
+      // Not there any more (or something else is): the machine may have moved; try where it says it is now.
+      if (!(error instanceof DirectTrustError) && (await this.relocate(saved))) return this.advance()
       // A changed certificate or identity, or a revoked app, is not a network hiccup: stop and say so.
       if (isCertificateMismatch(error))
         return this.set({
           phase: 'error',
-          message: `${this.options.label} presented a different certificate than when it was paired. If Cotta was reinstalled there, remove this machine and add it again.`,
+          message: `${this.label} presented a different certificate than when it was paired. If Cotta was reinstalled there, remove this machine and add it again.`,
         })
-      if (error instanceof DirectTrustError) return this.set({ phase: 'error', message: `${this.options.label}: ${error.message}` })
+      if (error instanceof DirectTrustError) return this.set({ phase: 'error', message: `${this.label}: ${error.message}` })
       this.reconnectAttempt ??= 0
-      this.scheduleReconnect(`${this.options.label} could not be reached: ${error instanceof Error ? error.message : String(error)}`)
+      this.scheduleReconnect(`${this.label} could not be reached: ${error instanceof Error ? error.message : String(error)}`)
     }
+  }
+
+  /** Moves to the address the machine last reported, when it differs from this one; true when it moved. */
+  private async relocate(saved: SavedDirectMachine): Promise<boolean> {
+    const locate = this.options.locate
+    if (!locate || !saved.pin) return false
+    if (this.lastLocateAtMs !== null && this.now() - this.lastLocateAtMs < LOCATE_INTERVAL_MS) return false
+    this.lastLocateAtMs = this.now()
+    const found = await locate(saved.pin).catch(() => null)
+    if (!found || this.disposed || (found.host === saved.host && found.port === saved.port)) return false
+    this.options.save({ ...this.options.saved(), host: found.host, port: found.port })
+    return true
   }
 
   /** Before pairing: the command with a live code, kept across restarts until it is close to expiring. */
@@ -299,7 +331,7 @@ export class DirectMachineConnection {
       if (result.status === 'not_yet' || this.disposed) return
       if (result.status === 'refused') return this.set({ phase: 'error', message: result.message })
       const { pending: _spent, ...rest } = this.options.saved()
-      this.options.save({ ...rest, pin: result.pin })
+      this.options.save({ ...rest, pin: result.pin, ...(result.name ? { name: result.name } : {}) })
       this.set({ phase: 'pairing' })
       await this.refresh()
     } finally {
@@ -345,7 +377,7 @@ export class DirectMachineConnection {
           // Signing in again meets the same certificate and stops with the explanation.
           this.session = null
           void this.refresh()
-        } else this.connectionLost(`${this.options.label} stopped answering.`)
+        } else this.connectionLost(`${this.label} stopped answering.`)
       } finally {
         inFlight = false
       }

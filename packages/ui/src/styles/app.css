@@ -2512,6 +2512,15 @@
   cursor: pointer;
 }
 
+.machine-node-action[data-quiet="true"] {
+  opacity: 0;
+}
+
+.machine-node-row:hover .machine-node-action[data-quiet="true"],
+.machine-node-action[data-quiet="true"]:focus-visible {
+  opacity: 1;
+}
+
 .machine-node-projects > .project-rail {
   padding: 4px 0 8px;
 }

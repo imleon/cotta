@@ -1,9 +1,10 @@
 import { existsSync } from 'node:fs'
+import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import type { DirectPairResponse } from '@cotta/shared'
 import { createAdaptorServer } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
-import type { DirectPairResponse } from '@cotta/shared'
 import { Hono } from 'hono'
 import { requestId } from 'hono/request-id'
 import { EnvHttpProxyAgent, setGlobalDispatcher } from 'undici'
@@ -15,9 +16,9 @@ import type { createClaudeSessionRegistry } from './claude-session-registry.js'
 import type { ClientAuthenticator } from './client-auth.js'
 import { readMachineRecord } from './cloud-registration.js'
 import { createCottaCore, createSessionMutationTarget } from './core.js'
+import { acquireServerLock, serverUrl, writePidRecord } from './cotta-home.js'
 import { DirectListener, directGuard, isDirectRequest, loadOrCreateDirectCertificate } from './direct-listener.js'
 import { type DirectPairing, registerDirectPairRoute } from './direct-pairing.js'
-import { acquireServerLock, serverUrl, writePidRecord } from './cotta-home.js'
 import { loadEnvironmentAtStart } from './environment.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
 import { LiveTurnManager } from './live-turn-manager.js'
@@ -312,16 +313,16 @@ export async function runServer(opts: { reconfigureGithub: boolean }): Promise<b
     direct: {
       pairing: core.directPairing,
       certificateFingerprint: () => directCertificate().fingerprint,
-      machine: () => ({ machineId: readMachineRecord()?.machineId ?? null, publicKey: core.machineIdentity.publicKey, fingerprint: core.machineIdentity.fingerprint }),
+      machine: () => ({ machineId: readMachineRecord()?.machineId ?? null, publicKey: core.machineIdentity.publicKey, fingerprint: core.machineIdentity.fingerprint, name: hostname() }),
     },
   })
   // Direct connections (`cotta connect`): a TLS listener on the interface the user connects to, reported in heartbeats.
-  const directListener = new DirectListener({ app, settings: core.settingsStore, certificate: directCertificate })
-  directListener.start()
+  const directListener = new DirectListener({ app, settings: core.settingsStore, certificate: directCertificate, onChange: () => core.directAddressesChanged() })
   core.setDirectAddresses(() => {
     const current = directListener.current()
     return current ? [current] : []
   })
+  directListener.start()
   const rememberedPort = Number(core.settingsStore.getAll(SERVER_SETTINGS_SCOPE).port)
   if (explicitPort === null && Number.isInteger(rememberedPort) && rememberedPort > 0) port = rememberedPort
 

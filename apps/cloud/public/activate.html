@@ -66,6 +66,12 @@
         </div>
         <ul id="machine-list"></ul>
       </section>
+
+      <section id="apps" hidden>
+        <h2>Signed-in apps</h2>
+        <p class="muted">Cotta Desktop signs in here to find your machines' latest addresses. Revoke one you no longer use.</p>
+        <ul id="app-list"></ul>
+      </section>
     </main>
     <script type="module">
       const $ = (id) => document.getElementById(id)
@@ -148,6 +154,42 @@
         }
       }
 
+      async function listApps() {
+        const { apps } = await (await fetch('/v1/auth/apps')).json()
+        const list = $('app-list')
+        list.replaceChildren()
+        if (!apps.length) {
+          const empty = document.createElement('li')
+          empty.className = 'muted'
+          empty.textContent = 'No apps signed in.'
+          list.append(empty)
+        }
+        for (const app of apps) {
+          const item = document.createElement('li')
+          const row = document.createElement('div')
+          row.className = 'row'
+          row.style.justifyContent = 'space-between'
+          const title = document.createElement('span')
+          title.textContent = app.name
+          const revoke = document.createElement('button')
+          revoke.className = 'secondary'
+          revoke.type = 'button'
+          revoke.textContent = 'Revoke'
+          revoke.addEventListener('click', async () => {
+            revoke.disabled = true
+            await fetch(`/v1/auth/apps/${encodeURIComponent(app.id)}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' } })
+            await listApps()
+          })
+          row.append(title, revoke)
+          const detail = document.createElement('div')
+          detail.className = 'muted'
+          const used = app.lastUsedAtMs ? new Date(app.lastUsedAtMs).toLocaleString() : 'never'
+          detail.textContent = `Signed in ${new Date(app.createdAtMs).toLocaleString()} · last used ${used}`
+          item.append(row, detail)
+          list.append(item)
+        }
+      }
+
       async function start() {
         const params = new URLSearchParams(location.search)
         if (params.has('login_error')) {
@@ -160,6 +202,7 @@
         $('signed-out').hidden = signedIn
         $('approve').hidden = !signedIn
         $('machines').hidden = !signedIn
+        $('apps').hidden = !signedIn
         if (!signedIn) return
         $('login').textContent = (await session.json()).account.githubLogin
         const code = new URLSearchParams(location.search).get('code')
@@ -167,7 +210,7 @@
           $('code-input').value = code
           await lookup()
         }
-        await listMachines()
+        await Promise.all([listMachines(), listApps()])
       }
 
       $('sign-in').addEventListener('click', () => signIn().catch(() => ($('sign-in').disabled = false)))

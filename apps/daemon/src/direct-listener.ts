@@ -156,6 +156,8 @@ export class DirectListener {
       intervalMs?: number
       log?: (message: string) => void
       now?: () => number
+      /** Where it listens changed (moved, paused, off). */
+      onChange?: () => void
     },
   ) {}
 
@@ -191,6 +193,7 @@ export class DirectListener {
     const previous = readDirectStatus(this.options.settings)
     if (previous && previous.url === url && previous.error === error) return
     this.options.settings.setMany(DIRECT_STATUS_SCOPE, { url, error, updatedAtMs: (this.options.now ?? Date.now)() })
+    if (previous?.url !== url) this.options.onChange?.()
   }
 
   private async stop(): Promise<void> {

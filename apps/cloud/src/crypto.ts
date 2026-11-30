@@ -47,3 +47,8 @@ export async function verifyEd25519(publicKey: string, message: string, signatur
     return false
   }
 }
+
+/** base64url SHA-256, as PKCE's S256 challenge is computed. */
+export async function sha256Base64Url(data: string): Promise<string> {
+  return base64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(data))))
+}

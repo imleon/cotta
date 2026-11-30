@@ -14,16 +14,10 @@ import {
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { StrictMode, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { type CottaDesktopBridge, LOCAL_MACHINE_ID, type MachineSummary, machinePrefix } from '../shared/machines'
+import { LOCAL_MACHINE_ID, type MachineSummary, machinePrefix } from '../shared/machines'
 import { AddMachine, MachineSetup, sshHost } from './machine-setup'
 import '@cotta/ui/styles.css'
 import './desktop.css'
-
-declare global {
-  interface Window {
-    cottaDesktop: CottaDesktopBridge
-  }
-}
 
 const desktop = window.cottaDesktop
 const ADD_MACHINE = 'add'
@@ -111,13 +105,17 @@ function App() {
   // A machine opened from the sidebar (its setup or connection state), or adding one.
   const [opened, setOpened] = useState<string | null>(null)
   // A machine that connects while its setup is open goes to the workbench: its projects are in its sidebar section.
+  // One opened while already connected (its details) stays open.
   const openedReady = machines.some((machine) => machine.id === opened && machine.state.phase === 'ready')
+  const openedWasReady = useRef<{ id: string | null; ready: boolean }>({ id: null, ready: false })
   useEffect(() => {
-    if (openedReady) setOpened(null)
-  }, [openedReady])
+    const previous = openedWasReady.current
+    openedWasReady.current = { id: opened, ready: openedReady }
+    if (openedReady && previous.id === opened && !previous.ready) setOpened(null)
+  }, [opened, openedReady])
   const directory = useMemo<MachineDirectory>(
     () => ({
-      machines: machines.map((machine) => ({ id: machine.id, label: machineLabel(machine), status: statusOf(machine), scope: scopes.get(machine.id) ?? null })),
+      machines: machines.map((machine) => ({ id: machine.id, label: machineLabel(machine), detail: machine.address, status: statusOf(machine), scope: scopes.get(machine.id) ?? null })),
       onOpenMachine: setOpened,
       onAddMachine: () => setOpened(ADD_MACHINE),
     }),
@@ -127,9 +125,19 @@ function App() {
   const primary = primaryId ? scopes.get(primaryId) : undefined
   const primaryUrl = primaryId ? daemonUrls[primaryId] : undefined
   const openedMachine = opened && opened !== ADD_MACHINE ? machines.find((machine) => machine.id === opened) : undefined
-  const setup = (machine: MachineSummary) => (
+  // Over the workbench, Escape closes the overlay too.
+  useEffect(() => {
+    if (!opened) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpened(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [opened])
+  const setup = (machine: MachineSummary, overlay = false) => (
     <MachineSetup
       machine={machine}
+      done={overlay ? () => setOpened(null) : undefined}
       act={(action) => void desktop.machineAction(machine.id, action)}
       remove={() => {
         void desktop.removeMachine(machine.id)
@@ -173,11 +181,20 @@ function App() {
     <>
       <Workbench key={primaryId} primary={primary} daemonUrl={primaryUrl} directory={directory} banners={banners} />
       {opened && (opened === ADD_MACHINE || openedMachine) ? (
-        <div className="desktop-overlay" role="dialog" aria-modal="true" aria-label={opened === ADD_MACHINE ? 'Add a machine' : (openedMachine?.label ?? 'Machine')}>
+        <div
+          className="desktop-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label={opened === ADD_MACHINE ? 'Add a machine' : (openedMachine?.label ?? 'Machine')}
+          // A click on the backdrop (outside the card) closes it.
+          onMouseDown={(event) => {
+            if ((event.target as HTMLElement).classList.contains('desktop-setup')) setOpened(null)
+          }}
+        >
           <button type="button" className="desktop-overlay-close" onClick={() => setOpened(null)} aria-label="Close">
             ×
           </button>
-          {opened === ADD_MACHINE ? add : openedMachine ? setup(openedMachine) : null}
+          {opened === ADD_MACHINE ? add : openedMachine ? setup(openedMachine, true) : null}
         </div>
       ) : null}
     </>

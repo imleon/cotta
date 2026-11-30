@@ -151,7 +151,7 @@ export function startCloudHeartbeat(input: {
   fetch?: typeof fetch
   intervalMs?: number
   log?: (message: string) => void
-}): () => void {
+}): (() => void) & { beatNow(): void } {
   const log = input.log ?? ((message: string) => console.log(message))
   let lastStatus: number | null = null
   let stopped = false
@@ -168,8 +168,10 @@ export function startCloudHeartbeat(input: {
   void beat()
   const timer = setInterval(() => void beat(), input.intervalMs ?? MACHINE_HEARTBEAT_INTERVAL_MS)
   timer.unref()
-  return () => {
+  const stop = () => {
     stopped = true
     clearInterval(timer)
   }
+  // Out of turn, when something the cloud shows changed (the direct address moved) and should not wait a minute.
+  return Object.assign(stop, { beatNow: () => void (stopped ? undefined : beat()) })
 }

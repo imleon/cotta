@@ -23,7 +23,7 @@ const desktop = window.cottaDesktop
 const ADD_MACHINE = 'add'
 
 /** The Desktop host: its own history (no page URL), the window title, share pages opened in the browser, no terminal yet. */
-function desktopHost(daemonUrl: string): WorkbenchHost {
+function desktopHost(daemonUrl: string, machineVersion: string | undefined): WorkbenchHost {
   const shareUrl = (token: string) => `${daemonUrl}/share/${token}`
   return {
     navigation: memoryNavigation('/'),
@@ -34,6 +34,7 @@ function desktopHost(daemonUrl: string): WorkbenchHost {
     shareUrl,
     openShare: async (token) => desktop.openExternal(shareUrl(await token)),
     tagline: null,
+    machineVersion,
     account: {
       state: () => desktop.cloudAccount(),
       subscribe: (listener) => desktop.onCloudAccount(listener),
@@ -49,7 +50,11 @@ function desktopHost(daemonUrl: string): WorkbenchHost {
 
 /** A workbench for every machine: one sidebar section per connected machine, panes of any of them side by side. */
 function Workbench({ primary, daemonUrl, directory, banners }: { primary: MachineScope; daemonUrl: string; directory: MachineDirectory; banners: MachineSummary[] }) {
-  const host = useMemo(() => desktopHost(daemonUrl), [daemonUrl])
+  const [machineVersion, setMachineVersion] = useState<string>()
+  useEffect(() => {
+    void desktop.machineVersion().then(setMachineVersion)
+  }, [])
+  const host = useMemo(() => desktopHost(daemonUrl, machineVersion), [daemonUrl, machineVersion])
   return (
     <WorkbenchHostProvider host={host}>
       <MachineDirectoryProvider directory={directory}>

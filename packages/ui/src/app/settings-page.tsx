@@ -244,9 +244,103 @@ function AppTab({ settings, machines }: { settings: AppSettings; machines: reado
   )
 }
 
-/** One machine: where it is, which defaults it uses, its version and Claude Code CLI. */
+/** Release versions in order (`0.2.0-alpha.6` < `0.2.0-alpha.7` < `0.2.0`); negative when `a` is older. */
+export function compareVersions(a: string, b: string): number {
+  const parse = (version: string) => {
+    const [core = '', pre] = version.split('-', 2)
+    return { core: core.split('.').map(Number), pre: pre?.split('.') ?? null }
+  }
+  const left = parse(a)
+  const right = parse(b)
+  for (let index = 0; index < 3; index += 1) {
+    const difference = (left.core[index] ?? 0) - (right.core[index] ?? 0)
+    if (difference) return difference
+  }
+  if (!left.pre || !right.pre) return left.pre ? -1 : right.pre ? 1 : 0
+  for (let index = 0; index < Math.max(left.pre.length, right.pre.length); index += 1) {
+    const x = left.pre[index]
+    const y = right.pre[index]
+    if (x === undefined || y === undefined) return x === undefined ? -1 : 1
+    const numeric = /^\d+$/.test(x) && /^\d+$/.test(y)
+    const difference = numeric ? Number(x) - Number(y) : x.localeCompare(y)
+    if (difference) return difference
+  }
+  return 0
+}
+
+const UPDATE_WAIT_MS = 5 * 60 * 1000
+
+/**
+ * Updating a machine that runs an older release than this app: the daemon installs it and restarts, the app
+ * reconnects by itself, and this waits until the machine reports the new version (or shows its installer's log).
+ */
+function MachineUpdate({ target }: { target: string }) {
+  const api = useMachineApi()
+  const queryClient = useQueryClient()
+  const buildInfo = useQuery({ queryKey: ['build-info'], queryFn: api.fetchBuildInfo, retry: false })
+  const [state, setState] = useState<{ phase: 'idle' } | { phase: 'updating'; since: number } | { phase: 'failed'; message: string; log?: string | null; command?: string }>({ phase: 'idle' })
+  const current = buildInfo.data?.version
+  useEffect(() => {
+    if (state.phase !== 'updating') return
+    const timer = setInterval(async () => {
+      // The machine restarts on the new version; asking meanwhile fails until it is back.
+      const info = await api.fetchBuildInfo().catch(() => null)
+      if (info && compareVersions(info.version, target) >= 0) {
+        queryClient.setQueryData(['build-info'], info)
+        void queryClient.invalidateQueries({ queryKey: ['settings'] })
+        setState({ phase: 'idle' })
+      } else if (Date.now() - state.since > UPDATE_WAIT_MS) {
+        setState({ phase: 'failed', message: `It still runs ${info?.version ?? 'an older version'}.`, log: await api.fetchMachineUpdateLog().catch(() => null) })
+      }
+    }, 3000)
+    return () => clearInterval(timer)
+  }, [api, queryClient, state, target])
+  if (!current || compareVersions(current, target) >= 0) return null
+  const start = async () => {
+    try {
+      await api.updateMachine(target)
+      setState({ phase: 'updating', since: Date.now() })
+    } catch (error) {
+      const code = error instanceof Error ? error.message : String(error)
+      if (code === 'update_unsupported')
+        setState({
+          phase: 'failed',
+          message: 'This version of Cotta cannot update itself yet. Run this on the machine once; later updates work from here:',
+          command: `curl -fsSL https://github.com/imleon/cotta/releases/download/v${target}/install.sh | sh -s -- --version ${target}`,
+        })
+      else
+        setState({
+          phase: 'failed',
+          message: code === 'not_an_installed_build' ? 'This machine runs Cotta from a source checkout; update it there.' : `The machine did not start the update (${code}).`,
+        })
+    }
+  }
+  return (
+    <div className="settings-row">
+      <div className="settings-card-copy">
+        <h3>Update available</h3>
+        <p className="muted">
+          {state.phase === 'updating'
+            ? `Installing ${target}; the machine restarts and reconnects by itself…`
+            : `It runs ${current}; this app goes with ${target}. Updating installs the release from GitHub there and restarts Cotta (running turns stop).`}
+        </p>
+        {state.phase === 'failed' ? <p className="error-text">{state.message}</p> : null}
+        {state.phase === 'failed' && state.log ? <pre className="settings-update-log">{state.log}</pre> : null}
+        {state.phase === 'failed' && state.command ? <pre className="settings-update-log">{state.command}</pre> : null}
+      </div>
+      <div className="settings-card-controls">
+        <button type="button" className="settings-logout" disabled={state.phase === 'updating'} onClick={() => void start()}>
+          {state.phase === 'updating' ? 'Updating…' : `Update to ${target}`}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+/** One machine: where it is, which defaults it uses, its version and Claude Code CLI, and an update when it is behind. */
 function MachineTab({ machine }: { machine: WorkbenchMachine }) {
   const api = useMachineApi()
+  const { machineVersion } = useWorkbenchHost()
   const settings = useQuery({ queryKey: ['settings'], queryFn: api.fetchSettings, retry: false })
   const version = settings.data?.settings.accountPreferencesVersion
   return (
@@ -268,6 +362,7 @@ function MachineTab({ machine }: { machine: WorkbenchMachine }) {
           </p>
         </div>
       </div>
+      {machineVersion ? <MachineUpdate target={machineVersion} /> : null}
       {settings.data ? <MachineBuildInfo timeZone={settings.data.settings.timeZone} /> : null}
     </section>
   )

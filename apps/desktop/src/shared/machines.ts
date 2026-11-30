@@ -74,6 +74,8 @@ export type CottaDesktopBridge = {
   /** The account's preferences (defaults for new sessions); null when signed out or unreachable. */
   cloudPreferences(): Promise<AccountPreferencesResponse | null>
   saveCloudPreferences(preferences: AccountPreferences): Promise<AccountPreferencesResponse>
+  /** The Cotta release this app goes with, which its machines should run. */
+  machineVersion(): Promise<string>
   /** Opens an http(s) URL in the user's browser. */
   openExternal(url: string): Promise<void>
 }

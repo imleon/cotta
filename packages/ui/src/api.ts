@@ -390,6 +390,26 @@ export function createCottaApi(transport: CottaTransport) {
     return settingsResponseSchema.parse(await response.json())
   }
 
+  /**
+   * Has the machine install release `version` and restart on it (it disconnects meanwhile). Rejects with the daemon's
+   * error code (`not_an_installed_build` for a source checkout).
+   */
+  async function updateMachine(version: string): Promise<void> {
+    const response = await transport.fetch('/api/machine/update', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version }) })
+    if (response.status === 202) return
+    // A daemon from before this endpoint (0.2.0-alpha.7 and older) has to be updated by hand.
+    if (response.status === 404) throw new Error('update_unsupported')
+    const body = (await response.json().catch(() => null)) as { error?: string } | null
+    throw new Error(body?.error ?? `Update failed: ${response.status}`)
+  }
+
+  /** The last update's log on the machine (its tail); null when it never updated this way. */
+  async function fetchMachineUpdateLog(): Promise<string | null> {
+    const response = await transport.fetch('/api/machine/update')
+    if (!response.ok) return null
+    return ((await response.json()) as { log: string | null }).log
+  }
+
   /** Has the machine fetch the account's preferences now (after a client saved them); the settings then in effect. */
   async function refreshAccountPreferences(): Promise<SettingsResponse> {
     const response = await transport.fetch('/api/machine/account-preferences/refresh', { method: 'POST' })
@@ -730,6 +750,8 @@ export function createCottaApi(transport: CottaTransport) {
     fetchSettings,
     saveSettings,
     refreshAccountPreferences,
+    updateMachine,
+    fetchMachineUpdateLog,
     refreshModelCatalog,
     fetchGitHubConfig,
     saveGitHubConfig,
@@ -804,6 +826,8 @@ export const {
   fetchSettings,
   saveSettings,
   refreshAccountPreferences,
+  updateMachine,
+  fetchMachineUpdateLog,
   refreshModelCatalog,
   fetchGitHubConfig,
   saveGitHubConfig,

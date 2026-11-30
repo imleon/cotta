@@ -2,14 +2,24 @@ import { type AppSettings, appSettingsSchema, type DefaultTurnOption, type Effor
 
 export { mergeTranscriptModelEffort, normalizeModelEffortSelection } from '@cotta/shared'
 
+import { accountSettingsOverlay, readAccountPreferences } from './account-preferences.js'
 import type { SettingsStore } from './settings-store.js'
 import type { TurnOptionsStore } from './turn-options-store.js'
 
 const DEFAULT_MODEL: DefaultTurnOption = 'default'
 const DEFAULT_EFFORT: EffortLevel = 'medium'
 
-export function readSettings(settingsStore?: SettingsStore): AppSettings {
-  return appSettingsSchema.parse(settingsStore?.getAll('global') ?? {})
+/**
+ * The settings in effect: this daemon's global settings, with the account's preferences (from the cloud) in place of
+ * the fields they set. A value the account sends that this daemon cannot use (an unknown time zone) leaves the
+ * machine's own value in place.
+ */
+export function readSettings(settingsStore?: Pick<SettingsStore, 'getAll'>): AppSettings {
+  const own = settingsStore?.getAll('global') ?? {}
+  const account = readAccountPreferences(settingsStore)
+  if (!account) return appSettingsSchema.parse(own)
+  const merged = appSettingsSchema.safeParse({ ...own, ...accountSettingsOverlay(account.preferences), accountPreferencesVersion: account.version })
+  return merged.success ? merged.data : appSettingsSchema.parse({ ...own, accountPreferencesVersion: account.version })
 }
 
 export type ResolvedTurnOptions = {

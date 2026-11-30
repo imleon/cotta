@@ -1,3 +1,4 @@
+import { readAccountPreferences, storeAccountPreferences } from './account-preferences.js'
 import { createClaudeCodeApi, projectIdFromPath, projectPathFromId } from './claude-code-api.js'
 import { createClaudeSessionRegistry } from './claude-session-registry.js'
 import { ClientAuthenticator } from './client-auth.js'
@@ -207,7 +208,16 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
   // Unregistered machines still run locally; registering (`cotta register`, or from Desktop) turns on cloud presence
   // at the next heartbeat, without a restart.
   if (!readMachineRecord()) console.log('Machine is not registered with the cloud yet; run cotta register.')
-  const stopCloudHeartbeat = startCloudHeartbeat({ identity: machineIdentity, record: () => readMachineRecord(), version: cottaVersion(), addresses: () => directAddresses() })
+  const stopCloudHeartbeat = startCloudHeartbeat({
+    identity: machineIdentity,
+    record: () => readMachineRecord(),
+    version: cottaVersion(),
+    addresses: () => directAddresses(),
+    // The account's preferences ride on every heartbeat; kept here so turns use them with no client around.
+    onAccountPreferences: (received) => {
+      if (storeAccountPreferences(settingsStore, received)) console.log(`Account preferences updated (version ${readAccountPreferences(settingsStore)?.version}).`)
+    },
+  })
   const sessionContextUsageStore = new SessionContextUsageStore(cottaDb)
   const sessionPinStore = new SessionPinStore(cottaDb)
   const turnMetaStore = new TurnMetaTranscriptStore(cottaDb, { settingsStore })
@@ -375,10 +385,12 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     },
     /** Reports the direct address to the cloud now (it moved), so clients following it need not wait a minute. */
     directAddressesChanged(): void {
-      stopCloudHeartbeat.beatNow()
+      void stopCloudHeartbeat.beatNow()
     },
     /** Everything the HTTP routes need, all backed by this core's single set of resources. */
     appInput: {
+      // A client saved new account preferences: fetch them now instead of at the next heartbeat.
+      refreshAccountPreferences: () => stopCloudHeartbeat.beatNow(),
       ...projectRoutesInput,
       projectFilesWatcherRegistry,
       claudeSessionRegistry,

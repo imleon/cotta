@@ -118,6 +118,8 @@ export async function sendHeartbeat(input: {
   addresses?: () => DirectAddress[]
   fetch?: typeof fetch
   now?: () => number
+  /** The owner's account preferences, as the cloud sent them with this heartbeat. */
+  onAccountPreferences?: (received: unknown) => void
 }): Promise<number> {
   const addresses = input.addresses?.() ?? []
   // Sent only when there are some, so a machine without direct connections sends what any cloud version accepts.
@@ -131,6 +133,10 @@ export async function sendHeartbeat(input: {
       body: text,
       signal: AbortSignal.timeout(10_000),
     })
+    if (response.ok && input.onAccountPreferences) {
+      const body = (await response.json().catch(() => null)) as { accountPreferences?: unknown } | null
+      if (body?.accountPreferences !== undefined) input.onAccountPreferences(body.accountPreferences)
+    }
     return response.status
   } catch {
     return 0
@@ -148,10 +154,11 @@ export function startCloudHeartbeat(input: {
   record: () => MachineRecord | null
   version: string
   addresses?: () => DirectAddress[]
+  onAccountPreferences?: (received: unknown) => void
   fetch?: typeof fetch
   intervalMs?: number
   log?: (message: string) => void
-}): (() => void) & { beatNow(): void } {
+}): (() => void) & { beatNow(): Promise<void> } {
   const log = input.log ?? ((message: string) => console.log(message))
   let lastStatus: number | null = null
   let stopped = false
@@ -173,5 +180,5 @@ export function startCloudHeartbeat(input: {
     clearInterval(timer)
   }
   // Out of turn, when something the cloud shows changed (the direct address moved) and should not wait a minute.
-  return Object.assign(stop, { beatNow: () => void (stopped ? undefined : beat()) })
+  return Object.assign(stop, { beatNow: () => (stopped ? Promise.resolve() : beat()) })
 }

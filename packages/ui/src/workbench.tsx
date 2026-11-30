@@ -31,7 +31,7 @@ import { WorktreeBadge } from './app/session-history'
 import { SessionPane, type SessionPaneProps } from './app/session-pane'
 import { resetSessionSearchCache, type SessionSignals, selectedSessionFromRailCache, sessionQueryKeys } from './app/session-query-refresh'
 import { SessionSearchDialog } from './app/session-search-dialog'
-import { SettingsPanel } from './app/settings-panel'
+import { SettingsPage } from './app/settings-page'
 import { ShareManagementPanel } from './app/share-management-panel'
 import { mostUrgentTabStatus } from './app/tab-status'
 import { TOOLS_TAB_LABEL, ToolsArea, ToolsTabIcon } from './app/tools-area'
@@ -1363,7 +1363,7 @@ export function WorkspaceShell() {
           {activeAppNav === 'agents' ? (
             <AgentsPage setStatus={setToast} />
           ) : activeAppNav === 'settings' ? (
-            <SettingsPanel settings={settings} authSession={authSession.data} onLogout={handleLogout} />
+            <SettingsPage settings={settings} authSession={authSession.data} onLogout={handleLogout} />
           ) : activeAppNav === 'shares' ? (
             <ShareManagementPanel onOpenTurn={handleOpenSharedTurn} sharingEnabled={!!settings.publicBaseUrl} />
           ) : (

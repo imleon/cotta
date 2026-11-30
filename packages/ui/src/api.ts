@@ -16,12 +16,8 @@ import {
   createTurnResponseSchema,
   type DeleteSessionResponse,
   type DetailResponse,
-  type DeviceConnectPoll,
-  type DeviceConnectStart,
   deleteSessionResponseSchema,
   detailResponseSchema,
-  deviceConnectPollSchema,
-  deviceConnectStartSchema,
   type ForkSessionResponse,
   forkSessionResponseSchema,
   type GitHubConfig,
@@ -42,7 +38,6 @@ import {
   type ProjectSessionsQueryResponse,
   type ProjectSessionsResponse,
   type ProjectsResponse,
-  type ProvidersResponse,
   projectFileDiffResponseSchema,
   projectFileResponseSchema,
   projectFilesGitResponseSchema,
@@ -51,7 +46,6 @@ import {
   projectSessionsQueryResponseSchema,
   projectSessionsResponseSchema,
   projectsResponseSchema,
-  providersResponseSchema,
   type RemoteBotMutationResponse,
   type RemoteBotResolveResponse,
   type RemoteBotResponse,
@@ -268,43 +262,6 @@ export function createCottaApi(transport: CottaTransport) {
     return githubDevicePollResponseSchema.parse(await response.json())
   }
 
-  // Model-backend providers (COTTA_MODEL_PROVIDERS) and the connect flow. Connecting authenticates
-  // the backend (not cotta) — same device-flow shape as GitHub login, but routes live under
-  // /api/provider/<id>/connect/ and the authorized poll carries no cotta user (GitHub login owns that).
-  async function fetchProviders(): Promise<ProvidersResponse> {
-    const response = await transport.fetch('/api/providers')
-    if (!response.ok) throw new Error(`Providers request failed: ${response.status}`)
-    return providersResponseSchema.parse(await response.json())
-  }
-
-  async function setActiveProvider(id: string | null): Promise<void> {
-    const response = await transport.fetch('/api/providers/active', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id }),
-    })
-    if (!response.ok) throw new Error(`Set active provider failed: ${response.status}`)
-  }
-
-  async function startProviderConnect(id: string): Promise<DeviceConnectStart> {
-    const response = await transport.fetch(`/api/provider/${encodeURIComponent(id)}/connect/start`, { method: 'POST' })
-    if (!response.ok) throw new Error(`Connect start failed: ${response.status}`)
-    return deviceConnectStartSchema.parse(await response.json())
-  }
-
-  async function pollProviderConnect(id: string, flowId: string): Promise<DeviceConnectPoll> {
-    const response = await transport.fetch(`/api/provider/${encodeURIComponent(id)}/connect/poll`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ flowId }),
-    })
-    if (!response.ok) {
-      const body = (await response.json().catch(() => null)) as { error?: string } | null
-      throw new Error(`Connect poll failed: ${body?.error ?? response.status}`)
-    }
-    return deviceConnectPollSchema.parse(await response.json())
-  }
-
   async function logout(): Promise<LogoutResponse> {
     const response = await transport.fetch('/api/auth/logout', { method: 'POST' })
     if (!response.ok) throw new Error(`Logout failed: ${response.status}`)
@@ -430,6 +387,13 @@ export function createCottaApi(transport: CottaTransport) {
       body: JSON.stringify({ settings }),
     })
     if (!response.ok) throw new Error(`Settings save failed: ${response.status}`)
+    return settingsResponseSchema.parse(await response.json())
+  }
+
+  /** Has the machine fetch the account's preferences now (after a client saved them); the settings then in effect. */
+  async function refreshAccountPreferences(): Promise<SettingsResponse> {
+    const response = await transport.fetch('/api/machine/account-preferences/refresh', { method: 'POST' })
+    if (!response.ok) throw new Error(`Account preferences refresh failed: ${response.status}`)
     return settingsResponseSchema.parse(await response.json())
   }
 
@@ -746,10 +710,6 @@ export function createCottaApi(transport: CottaTransport) {
     revokeShare,
     startGitHubDeviceLogin,
     pollGitHubDeviceLogin,
-    fetchProviders,
-    setActiveProvider,
-    startProviderConnect,
-    pollProviderConnect,
     logout,
     fetchProjectFiles,
     fetchProjectFile,
@@ -769,6 +729,7 @@ export function createCottaApi(transport: CottaTransport) {
     unpairRemoteBot,
     fetchSettings,
     saveSettings,
+    refreshAccountPreferences,
     refreshModelCatalog,
     fetchGitHubConfig,
     saveGitHubConfig,
@@ -823,10 +784,6 @@ export const {
   revokeShare,
   startGitHubDeviceLogin,
   pollGitHubDeviceLogin,
-  fetchProviders,
-  setActiveProvider,
-  startProviderConnect,
-  pollProviderConnect,
   logout,
   fetchProjectFiles,
   fetchProjectFile,
@@ -846,6 +803,7 @@ export const {
   unpairRemoteBot,
   fetchSettings,
   saveSettings,
+  refreshAccountPreferences,
   refreshModelCatalog,
   fetchGitHubConfig,
   saveGitHubConfig,

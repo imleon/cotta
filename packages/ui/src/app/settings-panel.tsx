@@ -2,7 +2,6 @@ import {
   type AppSettings,
   type AppSettingsUpdate,
   type AuthSessionResponse,
-  allowedOriginSchema,
   type DefaultTurnOption,
   type EffortLevel,
   isSingleUser,
@@ -15,7 +14,6 @@ import {
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from 'react'
 import { useMachineApi } from '../client/machine-scope'
-import { useWorkbenchHost } from '../host/workbench-host'
 import { DEFAULT_TURN_OPTION, effortLabel, ModelIcon, PERMISSION_MODE_OPTIONS } from './turn-option-controls'
 
 const SETTINGS_MODEL_CATALOG_QUERY_KEY = ['settings-model-catalog'] as const
@@ -82,139 +80,39 @@ function PermissionShieldIcon({ name }: { name: PermissionMode }) {
   )
 }
 
-/**
- * Model-backend provider selection + connect, always shown. With no server allowlist the dropdown
- * holds only Claude Code CLI; operators add third-party backends via COTTA_MODEL_PROVIDERS, which
- * then appear here. Choosing a provider routes turns to its backend; connecting runs the provider's
- * device flow (e.g. ByteCloud QR) to authenticate that backend — it never touches cotta's GitHub
- * session. `children` is the default model/effort picker, folded into this section.
- */
-function ProvidersSection({ children }: { children: ReactNode }) {
-  const api = useMachineApi()
-  const queryClient = useQueryClient()
-  const providersQuery = useQuery({ queryKey: ['providers'], queryFn: api.fetchProviders, retry: false })
-  const [flow, setFlow] = useState<{ id: string; flowId: string; userCode: string; verificationUri: string; verificationUriComplete?: string; interval: number } | null>(null)
-  const [connecting, setConnecting] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (!flow) return
-    let stopped = false
-    let timer: number
-    const poll = async () => {
-      try {
-        const response = await api.pollProviderConnect(flow.id, flow.flowId)
-        if (stopped) return
-        if (response.status === 'authorized') {
-          setFlow(null)
-          await queryClient.invalidateQueries({ queryKey: ['providers'] })
-          // A fresh connection may make the backend's catalog available; refresh so model menus fill.
-          api
-            .refreshModelCatalog(null)
-            .then((settings) => queryClient.setQueryData(['settings'], settings))
-            .catch(() => {})
-          return
-        }
-        timer = window.setTimeout(poll, response.interval * 1000)
-      } catch (err) {
-        if (stopped) return
-        setError(err instanceof Error ? err.message : String(err))
-        setFlow(null)
-      }
-    }
-    timer = window.setTimeout(poll, flow.interval * 1000)
-    return () => {
-      stopped = true
-      window.clearTimeout(timer)
-    }
-  }, [flow, queryClient, api.refreshModelCatalog, api.pollProviderConnect])
-
-  const providers = providersQuery.data?.providers ?? []
-  const activeId = providersQuery.data?.activeId ?? null
-  const active = providers.find((p) => p.id === activeId) ?? null
-
-  async function selectProvider(id: string | null) {
-    setError(null)
-    try {
-      await api.setActiveProvider(id)
-      await queryClient.invalidateQueries({ queryKey: ['providers'] })
-      // Switching backend invalidates the stored default model/effort — the old model rarely exists in
-      // the new backend's catalog. Reset to default so the user re-picks from the new catalog; persist
-      // it before refreshing so the catalog refresh (which must run last, it is the only call that fills
-      // the new catalog) reads the already-reset defaults.
-      await api.saveSettings({ defaultModel: DEFAULT_TURN_OPTION, defaultEffort: 'medium' })
-      const settings = await api.refreshModelCatalog(null)
-      queryClient.setQueryData(['settings'], settings)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    }
-  }
-
-  async function connect(id: string) {
-    setError(null)
-    setConnecting(true)
-    try {
-      setFlow({ id, ...(await api.startProviderConnect(id)) })
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setConnecting(false)
-    }
-  }
-
+/** The default model and effort, as one section. */
+function ModelSection({ children }: { children: ReactNode }) {
   return (
-    <section className="settings-group" aria-labelledby="settings-providers-heading">
-      <h3 className="settings-group-title" id="settings-providers-heading">
+    <section className="settings-group" aria-labelledby="settings-model-heading">
+      <h3 className="settings-group-title" id="settings-model-heading">
         Model
       </h3>
-      <div className="settings-row">
-        <div className="settings-card-copy">
-          <h3>Model backend</h3>
-          <p className="muted">
-            Route turns to a configured model backend, or follow the Claude Code CLI's own login. Add supported third-party backends via COTTA_MODEL_PROVIDERS to make them selectable here.
-          </p>
-        </div>
-        <div className="settings-card-controls">
-          <select className="settings-text-input" aria-label="Model backend" value={activeId ?? ''} onChange={(event) => void selectProvider(event.target.value || null)}>
-            <option value="">Claude Code CLI</option>
-            {providers.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label}
-                {p.connected ? ' ✓' : ''}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-      {active && !active.connected ? (
-        <div className="settings-row">
-          <div className="settings-card-copy">
-            <strong>Connect {active.label}</strong>
-            <p className="muted">Authenticate the backend to list and use its models.</p>
-          </div>
-          <div className="settings-card-controls">
-            {flow ? (
-              <div className="login-device-flow">
-                <p className="muted">Open the sign-in page and enter the code:</p>
-                <span className="login-code">{flow.userCode}</span>
-                <a className="settings-primary-action" href={flow.verificationUriComplete ?? flow.verificationUri} target="_blank" rel="noreferrer">
-                  Open sign-in page
-                </a>
-                <p className="muted login-waiting">
-                  <span className="login-spinner" aria-hidden="true" /> Waiting for authorization…
-                </p>
-              </div>
-            ) : (
-              <button type="button" className="settings-primary-action" disabled={connecting} onClick={() => void connect(active.id)}>
-                {connecting ? 'Starting…' : 'Connect'}
-              </button>
-            )}
-          </div>
-        </div>
-      ) : null}
-      {error ? <p className="error-text">{error}</p> : null}
       {children}
     </section>
+  )
+}
+
+/** This machine's Cotta version, Claude Code CLI and uptime. */
+export function MachineBuildInfo({ timeZone }: { timeZone: string }) {
+  const api = useMachineApi()
+  const buildInfo = useQuery({ queryKey: ['build-info'], queryFn: api.fetchBuildInfo, retry: false })
+  if (!buildInfo.data) return null
+  return (
+    <footer className="settings-build-info">
+      <span>
+        Cotta version {buildInfo.data.version}
+        {buildInfo.data.commit ? (
+          <>
+            {' (commit '}
+            <code>{buildInfo.data.commit}</code>)
+          </>
+        ) : null}
+      </span>
+      <ClaudeCliStatusLine />
+      <span>
+        Started {formatStartedAt(buildInfo.data.uptimeSeconds, timeZone)} ({formatUptime(buildInfo.data.uptimeSeconds)})
+      </span>
+    </footer>
   )
 }
 
@@ -260,18 +158,25 @@ function ClaudeCliStatusLine() {
   )
 }
 
-export function SettingsPanel({ settings, authSession, onLogout }: { settings: AppSettings; authSession: AuthSessionResponse | undefined; onLogout: () => Promise<void> }) {
+export type SettingsPanelProps = {
+  settings: AppSettings
+  authSession: AuthSessionResponse | undefined
+  onLogout: () => Promise<void>
+  /**
+   * Edits the account's preferences instead of this machine's settings: `settings` holds them, `save` stores them.
+   * Only the preference sections show, and the default permission cannot be bypass (the cloud may not grant it).
+   */
+  account?: { save(update: AppSettingsUpdate): Promise<void> }
+  /** In place of the page title, when the panel is one tab of a larger Settings page. */
+  header?: ReactNode
+}
+
+export function SettingsPanel({ settings, authSession, onLogout, account, header }: SettingsPanelProps) {
   const api = useMachineApi()
-  const { origin } = useWorkbenchHost()
   const queryClient = useQueryClient()
-  const buildInfo = useQuery({ queryKey: ['build-info'], queryFn: api.fetchBuildInfo, retry: false })
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(settings.defaultPermissionMode)
   const [model, setModel] = useState<ModelSelection | DefaultTurnOption>(settings.defaultModel ?? DEFAULT_TURN_OPTION)
   const [effort, setEffort] = useState<EffortLevel | DefaultTurnOption>(settings.defaultEffort ?? DEFAULT_TURN_OPTION)
-  const [publicBaseUrl, setPublicBaseUrl] = useState<string>(settings.publicBaseUrl ?? '')
-  const [sharingEnabled, setSharingEnabled] = useState<boolean>(!!settings.publicBaseUrl)
-  const [publicBaseUrlError, setPublicBaseUrlError] = useState(false)
-  const focusPublicBaseUrlRef = useRef(false)
   const [status, setStatus] = useState<ToastState | null>(null)
   const [saving, setSaving] = useState(false)
   const [permissionMenuOpen, setPermissionMenuOpen] = useState(false)
@@ -379,8 +284,8 @@ export function SettingsPanel({ settings, authSession, onLogout }: { settings: A
     setSaving(true)
     setStatus(null)
     try {
-      const response = await api.saveSettings(update)
-      queryClient.setQueryData(['settings'], response)
+      if (account) await account.save(update)
+      else queryClient.setQueryData(['settings'], await api.saveSettings(update))
       setStatus({ message: 'Saved', tone: 'success' })
     } catch (error) {
       setStatus({ message: error instanceof Error ? error.message : String(error), tone: 'error' })
@@ -445,58 +350,28 @@ export function SettingsPanel({ settings, authSession, onLogout }: { settings: A
     await save({ defaultModel: nextModel, defaultEffort: nextEffort === DEFAULT_TURN_OPTION ? 'medium' : nextEffort })
   }
 
-  async function saveUseOneMillionContext(useOneMillionContext: boolean) {
-    await save({ useOneMillionContext })
-  }
-
   async function saveAutoCompactPercent(value: string) {
     await save({ autoCompactPercent: value ? Number(value) : null })
+  }
+
+  async function saveUseOneMillionContext(useOneMillionContext: boolean) {
+    await save({ useOneMillionContext })
   }
 
   async function saveShowDebugNav(showDebugNav: boolean) {
     await save({ showDebugNav })
   }
 
-  async function savePublicBaseUrl(next: string) {
-    const trimmed = next.trim()
-    setPublicBaseUrl(trimmed)
-    setPublicBaseUrlError(false)
-    await save({ publicBaseUrl: trimmed || null })
-  }
-
-  async function toggleSharing(enabled: boolean) {
-    setSharingEnabled(enabled)
-    // Enabling reveals the input and focuses it so the user can type the URL straight away.
-    if (enabled) focusPublicBaseUrlRef.current = true
-    // Disabling clears the URL (an empty URL is the off state server-side).
-    else if (publicBaseUrl) await savePublicBaseUrl('')
-  }
-
-  async function handlePublicBaseUrlBlur() {
-    const trimmed = publicBaseUrl.trim()
-    // An empty field means the user backed out of enabling sharing — flip the switch back off.
-    if (!trimmed) {
-      setPublicBaseUrlError(false)
-      await savePublicBaseUrl('')
-      setSharingEnabled(false)
-      return
-    }
-    // Reject anything that is not a canonical http(s) origin before it reaches the server.
-    if (!allowedOriginSchema.safeParse(trimmed).success) {
-      setPublicBaseUrlError(true)
-      return
-    }
-    await savePublicBaseUrl(trimmed)
-  }
-
   return (
     <section className="detail-panel settings-panel" aria-label="Settings">
-      <div className="settings-section">
-        <h2>Settings</h2>
-        <p className="muted">Tune how Cotta works so every session fits the way you work.</p>
-      </div>
+      {header ?? (
+        <div className="settings-section">
+          <h2>Settings</h2>
+          <p className="muted">Tune how Cotta works so every session fits the way you work.</p>
+        </div>
+      )}
 
-      <ProvidersSection>
+      <ModelSection>
         <form className="settings-row" onSubmit={(event) => event.preventDefault()}>
           <div className="settings-card-copy">
             <h3>Default model / effort</h3>
@@ -621,7 +496,7 @@ export function SettingsPanel({ settings, authSession, onLogout }: { settings: A
             </select>
           </div>
         </form>
-      </ProvidersSection>
+      </ModelSection>
 
       <section className="settings-group">
         <h3 className="settings-group-title">Permission</h3>
@@ -645,7 +520,7 @@ export function SettingsPanel({ settings, authSession, onLogout }: { settings: A
               </button>
               {permissionMenuOpen ? (
                 <div className="permission-mode-menu settings-menu" role="menu" aria-label="Default permission mode">
-                  {PERMISSION_MODE_OPTIONS.map((option) => (
+                  {PERMISSION_MODE_OPTIONS.filter((option) => !account || option.value !== 'bypassPermissions').map((option) => (
                     <button
                       key={option.value}
                       type="button"
@@ -689,92 +564,22 @@ export function SettingsPanel({ settings, authSession, onLogout }: { settings: A
           </div>
         </form>
 
-        <form className="settings-row" onSubmit={(event) => event.preventDefault()}>
-          <div className="settings-card-copy">
-            <h3>Show Debug</h3>
-            <p className="muted">Show the Debug entry in the app navigation.</p>
-          </div>
-          <div className="settings-card-controls">
-            <button type="button" className="settings-switch" role="switch" aria-checked={settings.showDebugNav} disabled={saving} onClick={() => void saveShowDebugNav(!settings.showDebugNav)}>
-              <span className="settings-switch-thumb" />
-            </button>
-          </div>
-        </form>
-      </section>
-
-      <section className="settings-group">
-        <h3 className="settings-group-title">Sharing</h3>
-        <form className="settings-row" onSubmit={(event) => event.preventDefault()}>
-          <div className="settings-card-copy">
-            <h3>Enable sharing</h3>
-            <p className="muted">Turn on to share Turns through public links and show Detail links on Lark cards. Needs a public base URL below.</p>
-          </div>
-          <div className="settings-card-controls">
-            <button
-              type="button"
-              className="settings-switch"
-              role="switch"
-              aria-label="Enable sharing"
-              aria-checked={sharingEnabled}
-              disabled={saving}
-              onClick={() => void toggleSharing(!sharingEnabled)}
-            >
-              <span className="settings-switch-thumb" />
-            </button>
-          </div>
-        </form>
-        {sharingEnabled ? (
-          <form className="settings-row settings-row-stacked" onSubmit={(event) => event.preventDefault()}>
+        {account ? null : (
+          <form className="settings-row" onSubmit={(event) => event.preventDefault()}>
             <div className="settings-card-copy">
-              <h3>Public base URL</h3>
-              <p className="muted">Origin used to build Lark Detail links. Sharing stays off until this is set.</p>
+              <h3>Show Debug</h3>
+              <p className="muted">Show the Debug entry in the app navigation.</p>
             </div>
-            <div className="settings-origins">
-              <div className="settings-origin-field">
-                <input
-                  type="text"
-                  className={`settings-text-input settings-origin-input${publicBaseUrlError ? ' settings-input-invalid' : ''}`}
-                  aria-label="Public base URL"
-                  aria-invalid={publicBaseUrlError}
-                  placeholder="https://cotta.example.com"
-                  ref={(node) => {
-                    if (node && focusPublicBaseUrlRef.current) {
-                      focusPublicBaseUrlRef.current = false
-                      node.focus()
-                    }
-                  }}
-                  value={publicBaseUrl}
-                  disabled={saving}
-                  onChange={(event) => {
-                    setPublicBaseUrl(event.target.value)
-                    if (publicBaseUrlError) setPublicBaseUrlError(false)
-                  }}
-                  onBlur={() => void handlePublicBaseUrlBlur()}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') event.currentTarget.blur()
-                  }}
-                />
-                {origin ? (
-                  <button
-                    type="button"
-                    className="settings-origin-pill"
-                    disabled={saving}
-                    // Keep focus on the input so its blur (which would flip the switch off on an empty field) never fires before this fills it.
-                    onMouseDown={(event) => event.preventDefault()}
-                    onClick={() => void savePublicBaseUrl(origin)}
-                    title={`Use ${origin}`}
-                  >
-                    Use {origin}
-                  </button>
-                ) : null}
-              </div>
-              {publicBaseUrlError ? <p className="settings-input-error">Enter a canonical http(s) origin, e.g. https://cotta.example.com — no path, query, or trailing slash.</p> : null}
+            <div className="settings-card-controls">
+              <button type="button" className="settings-switch" role="switch" aria-checked={settings.showDebugNav} disabled={saving} onClick={() => void saveShowDebugNav(!settings.showDebugNav)}>
+                <span className="settings-switch-thumb" />
+              </button>
             </div>
           </form>
-        ) : null}
+        )}
       </section>
 
-      {authSession?.authenticated && authSession.user ? (
+      {!account && authSession?.authenticated && authSession.user ? (
         <section className="settings-group" aria-labelledby="settings-account-heading">
           <h3 className="settings-group-title" id="settings-account-heading">
             Account
@@ -871,23 +676,7 @@ export function SettingsPanel({ settings, authSession, onLogout }: { settings: A
         </div>
       ) : null}
 
-      {buildInfo.data ? (
-        <footer className="settings-build-info">
-          <span>
-            Cotta version {buildInfo.data.version}
-            {buildInfo.data.commit ? (
-              <>
-                {' (commit '}
-                <code>{buildInfo.data.commit}</code>)
-              </>
-            ) : null}
-          </span>
-          <ClaudeCliStatusLine />
-          <span>
-            Started {formatStartedAt(buildInfo.data.uptimeSeconds, settings.timeZone)} ({formatUptime(buildInfo.data.uptimeSeconds)})
-          </span>
-        </footer>
-      ) : null}
+      {account ? null : <MachineBuildInfo timeZone={settings.timeZone} />}
     </section>
   )
 }

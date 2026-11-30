@@ -1,8 +1,8 @@
-import type { TokenUsageDay, TokenUsageRange } from '@cotta/shared'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import type { TokenUsageDailyResponse, TokenUsageDay, TokenUsageRange, TokenUsageResponse } from '@cotta/shared'
+import { useMutation, useQueries } from '@tanstack/react-query'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { useMachineApi } from '../client/machine-scope'
+import { type MachineScope, useMachineDirectory } from '../client/machine-scope'
 
 const ranges: Array<{ value: TokenUsageRange; label: string; accessibleLabel: string }> = [
   { value: 'today', label: 'Today', accessibleLabel: 'Today' },
@@ -399,9 +399,52 @@ function ActivityHeatmap({ values, loading, error, refreshError, onRetry }: { va
   )
 }
 
+/** Usage of several machines as one: their totals added up, the cache hit rate taken over the sum. */
+export function mergeUsage(responses: readonly TokenUsageResponse[]): TokenUsageResponse | undefined {
+  const first = responses[0]
+  if (!first) return undefined
+  const totals = { totalTokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheHitRate: 0, sessions: 0, userMessages: 0 }
+  for (const response of responses) {
+    totals.totalTokens += response.totals.totalTokens
+    totals.inputTokens += response.totals.inputTokens
+    totals.outputTokens += response.totals.outputTokens
+    totals.cacheReadTokens += response.totals.cacheReadTokens
+    totals.sessions += response.totals.sessions
+    totals.userMessages += response.totals.userMessages
+  }
+  totals.cacheHitRate = totals.inputTokens === 0 ? 0 : totals.cacheReadTokens / totals.inputTokens
+  return { ...first, totals }
+}
+
+/** Daily usage of several machines as one, day by day (all asked for the same days in the same time zone). */
+export function mergeDailyUsage(responses: readonly TokenUsageDailyResponse[]): TokenUsageDailyResponse | undefined {
+  const first = responses[0]
+  if (!first) return undefined
+  const byDate = new Map<string, TokenUsageDay>()
+  for (const response of responses) {
+    for (const day of response.daily) {
+      const sum = byDate.get(day.date) ?? { date: day.date, uncachedInputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0, outputTokens: 0, totalTokens: 0 }
+      sum.uncachedInputTokens += day.uncachedInputTokens
+      sum.cacheCreationInputTokens += day.cacheCreationInputTokens
+      sum.cacheReadInputTokens += day.cacheReadInputTokens
+      sum.outputTokens += day.outputTokens
+      sum.totalTokens += day.totalTokens
+      byDate.set(day.date, sum)
+    }
+  }
+  return { ...first, daily: [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)) }
+}
+
+const ALL_MACHINES = 'all'
+
+/**
+ * Token usage of every connected machine together, or of one picked from the filter. Each machine is asked on its own
+ * and the answers added up; a machine that is offline or fails is named as missing, the others still show.
+ */
 export function UsageOverview({ timeZone }: { timeZone: string }) {
-  const api = useMachineApi()
+  const { machines } = useMachineDirectory()
   const [range, setRange] = useState<TokenUsageRange>('30d')
+  const [machineFilter, setMachineFilter] = useState(ALL_MACHINES)
   const [, setNow] = useState(Date.now)
   const today = usageBoundary(timeZone)
   useEffect(() => {
@@ -413,18 +456,50 @@ export function UsageOverview({ timeZone }: { timeZone: string }) {
       window.removeEventListener('focus', refreshBoundary)
     }
   }, [])
-  const summaryQuery = useQuery({ queryKey: ['usage', range, timeZone, today], queryFn: () => api.fetchUsage(range, timeZone), retry: false, refetchOnMount: false })
-  const calendarQuery = useQuery({ queryKey: ['usage-daily', calendarDayCount, timeZone, today], queryFn: () => api.fetchDailyUsage(calendarDayCount, timeZone), retry: false, refetchOnMount: false })
+  const connected = machines.filter((machine) => machine.scope)
+  const filter = machineFilter === ALL_MACHINES || connected.some((machine) => machine.id === machineFilter) ? machineFilter : ALL_MACHINES
+  const chosen = filter === ALL_MACHINES ? connected : connected.filter((machine) => machine.id === filter)
+  const sources = chosen.filter((machine) => machine.status === 'online')
+  const offline = chosen.filter((machine) => machine.status !== 'online')
+  const summaries = useQueries({
+    queries: sources.map((machine) => ({
+      queryKey: ['usage', machine.id, range, timeZone, today],
+      queryFn: () => (machine.scope as MachineScope).api.fetchUsage(range, timeZone),
+      retry: false,
+      refetchOnMount: false,
+    })),
+  })
+  const calendars = useQueries({
+    queries: sources.map((machine) => ({
+      queryKey: ['usage-daily', machine.id, calendarDayCount, timeZone, today],
+      queryFn: () => (machine.scope as MachineScope).api.fetchDailyUsage(calendarDayCount, timeZone),
+      retry: false,
+      refetchOnMount: false,
+    })),
+  })
   const refreshMutation = useMutation({
-    mutationFn: api.refreshUsage,
+    mutationFn: () => Promise.all(sources.map((machine) => (machine.scope as MachineScope).api.refreshUsage())),
     onSuccess: async () => {
-      await Promise.allSettled([summaryQuery.refetch(), calendarQuery.refetch()])
+      await Promise.allSettled([...summaries, ...calendars].map((query) => query.refetch()))
     },
   })
-  const retryCalendar = useCallback(() => void calendarQuery.refetch(), [calendarQuery.refetch])
+  const retryCalendar = useCallback(() => {
+    for (const query of calendars) if (query.isError) void query.refetch()
+  }, [calendars])
+  const failed = sources.filter((_machine, index) => summaries[index]?.isError)
+  const missing = [...offline.map((machine) => `${machine.label} (offline)`), ...failed.map((machine) => `${machine.label} (failed to load)`)]
 
-  const data = summaryQuery.data
-  const calendar = calendarQuery.data
+  const summaryQuery = {
+    isLoading: summaries.some((query) => query.isLoading),
+    isLoadingError: summaries.length > 0 && summaries.every((query) => query.isLoadingError),
+    isRefetchError: summaries.some((query) => query.isRefetchError),
+    refetch: () => Promise.allSettled(summaries.map((query) => query.refetch())),
+  }
+  const data = summaryQuery.isLoading ? undefined : mergeUsage(summaries.flatMap((query) => (query.data ? [query.data] : [])))
+  const calendarLoading = calendars.some((query) => query.isLoading)
+  const calendar = calendarLoading ? undefined : mergeDailyUsage(calendars.flatMap((query) => (query.data ? [query.data] : [])))
+  const calendarError = calendars.length > 0 && calendars.every((query) => query.isLoadingError)
+  const calendarRefreshError = calendars.some((query) => query.isRefetchError)
   const refreshing = refreshMutation.isPending
 
   return (
@@ -458,6 +533,16 @@ export function UsageOverview({ timeZone }: { timeZone: string }) {
             <span className="usage-refresh-error" role="alert">
               Refresh failed
             </span>
+          ) : null}
+          {connected.length > 1 ? (
+            <fieldset className="usage-range">
+              <legend className="sr-only">Machine</legend>
+              {[{ id: ALL_MACHINES, label: 'All machines' }, ...connected.map((machine) => ({ id: machine.id, label: machine.label }))].map((item) => (
+                <button type="button" key={item.id} aria-pressed={filter === item.id} onClick={() => setMachineFilter(item.id)}>
+                  {item.label}
+                </button>
+              ))}
+            </fieldset>
           ) : null}
           <fieldset className="usage-range">
             <legend className="sr-only">Date range</legend>
@@ -504,7 +589,12 @@ export function UsageOverview({ timeZone }: { timeZone: string }) {
           Failed to refresh usage
         </div>
       ) : null}
-      <ActivityHeatmap values={calendar?.daily ?? []} loading={calendarQuery.isLoading} error={calendarQuery.isLoadingError} refreshError={calendarQuery.isRefetchError} onRetry={retryCalendar} />
+      {missing.length ? (
+        <div className="usage-missing" role="status">
+          Not included: {missing.join(', ')}
+        </div>
+      ) : null}
+      <ActivityHeatmap values={calendar?.daily ?? []} loading={calendarLoading} error={calendarError} refreshError={calendarRefreshError} onRetry={retryCalendar} />
     </section>
   )
 }

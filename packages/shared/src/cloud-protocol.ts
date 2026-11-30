@@ -73,7 +73,12 @@ export const machineHeartbeatRequestSchema = z.strictObject({
 })
 export type MachineHeartbeatRequest = z.infer<typeof machineHeartbeatRequestSchema>
 
-export const machineHeartbeatResponseSchema = z.object({ ok: z.literal(true), serverTimeMs: z.number() })
+export const machineHeartbeatResponseSchema = z.object({
+  ok: z.literal(true),
+  serverTimeMs: z.number(),
+  /** The owner's account preferences (stage 4, step 5d); absent from older clouds. Parsed separately by the daemon. */
+  accountPreferences: z.unknown().optional(),
+})
 export type MachineHeartbeatResponse = z.infer<typeof machineHeartbeatResponseSchema>
 
 export const cloudMachineSchema = z.object({
@@ -136,3 +141,24 @@ export function isLoopbackCallback(value: string): boolean {
     !url.password
   )
 }
+
+/**
+ * Account preferences (stage 4, step 5d): the user's defaults for new sessions, kept in the cloud per account and
+ * synced to every app and machine. Every field is optional: one left out falls back to the machine's own setting.
+ * The default permission can be anything but `bypassPermissions` — the cloud may not switch a machine to unrestricted
+ * execution; bypass is only ever chosen per session, in the composer.
+ */
+export const ACCOUNT_PERMISSION_MODES = ['default', 'acceptEdits', 'plan', 'dontAsk', 'auto'] as const
+export const accountPreferencesSchema = z.strictObject({
+  defaultModel: z.string().trim().min(1).max(200).optional(),
+  defaultEffort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).nullable().optional(),
+  useOneMillionContext: z.boolean().optional(),
+  defaultPermissionMode: z.enum(ACCOUNT_PERMISSION_MODES).optional(),
+  autoCompactPercent: z.number().int().min(1).max(100).nullable().optional(),
+  timeZone: z.string().min(1).max(64).optional(),
+})
+export type AccountPreferences = z.infer<typeof accountPreferencesSchema>
+
+/** The account's preferences and their version (0 before the first save); `updatedAtMs` null until then. */
+export const accountPreferencesResponseSchema = z.object({ preferences: accountPreferencesSchema, version: z.number().int().nonnegative(), updatedAtMs: z.number().nullable() })
+export type AccountPreferencesResponse = z.infer<typeof accountPreferencesResponseSchema>

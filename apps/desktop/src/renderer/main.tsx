@@ -33,7 +33,16 @@ function desktopHost(daemonUrl: string): WorkbenchHost {
     setStatusIcon() {},
     shareUrl,
     openShare: async (token) => desktop.openExternal(shareUrl(await token)),
-    origin: null,
+    tagline: null,
+    account: {
+      state: () => desktop.cloudAccount(),
+      subscribe: (listener) => desktop.onCloudAccount(listener),
+      signIn: () => desktop.cloudSignIn(),
+      cancelSignIn: () => desktop.cancelCloudSignIn(),
+      signOut: () => desktop.cloudSignOut(),
+      preferences: () => desktop.cloudPreferences(),
+      savePreferences: (preferences) => desktop.saveCloudPreferences(preferences),
+    },
     terminal: false,
   }
 }

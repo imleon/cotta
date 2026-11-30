@@ -14,5 +14,16 @@ export {
   type WorkbenchMachine,
 } from './client/machine-scope'
 export { type CottaTransport, createPrefixedTransport } from './client/transport'
-export { browserHost, browserNavigation, type HostLocation, type HostNavigation, memoryNavigation, useWorkbenchHost, type WorkbenchHost, WorkbenchHostProvider } from './host/workbench-host'
+export {
+  browserHost,
+  browserNavigation,
+  type CloudAccountState,
+  type HostAccount,
+  type HostLocation,
+  type HostNavigation,
+  memoryNavigation,
+  useWorkbenchHost,
+  type WorkbenchHost,
+  WorkbenchHostProvider,
+} from './host/workbench-host'
 export { WorkspaceShell } from './workbench'

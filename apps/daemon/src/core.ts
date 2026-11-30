@@ -1,16 +1,16 @@
+import { readAccountPreferences, storeAccountPreferences } from './account-preferences.js'
 import { createClaudeCodeApi, projectIdFromPath, projectPathFromId } from './claude-code-api.js'
 import { createClaudeSessionRegistry } from './claude-session-registry.js'
 import { ClientAuthenticator } from './client-auth.js'
 import { type DirectAddress, readMachineRecord, startCloudHeartbeat } from './cloud-registration.js'
-import { DirectPairing } from './direct-pairing.js'
 import { assertNoLegacyDatabase, cottaVersion } from './cotta-home.js'
 import { createCottaDatabase } from './database.js'
 import { loadDetailTokenKey } from './detail-token.js'
+import { DirectPairing } from './direct-pairing.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
 import { LiveTurnManager } from './live-turn-manager.js'
 import { loadOrCreateMachineIdentity } from './machine-identity.js'
-import { defaultModelCatalogProvider, type ModelCatalogProvider, modelCatalogProvider } from './model-catalog.js'
-import { loadProviderAllowlist, resolveActiveProvider } from './model-provider.js'
+import { defaultModelCatalogProvider, type ModelCatalogProvider } from './model-catalog.js'
 import { ProjectFilesWatcherRegistry } from './project-files-watcher-registry.js'
 import { RawTranscriptCoordinator } from './raw-transcript-coordinator.js'
 import { RemoteBotManager } from './remote-bot-manager.js'
@@ -190,21 +190,9 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
   const cottaDb = createCottaDatabase()
   const indexChangeNotifier = new IndexChangeNotifier()
   const settingsStore = new SqliteSettingsStore(cottaDb)
-  const providerAllowlist = await loadProviderAllowlist()
-  // Resolve the active provider at call time: the operator can switch it at runtime via PUT /api/providers/active.
-  const activeProvider = () => resolveActiveProvider(providerAllowlist, settingsStore)
-  // catalog source follows the active provider: its own catalog wins; else if it only redirects turns
-  // via env, query the SDK catalog through that env so the list matches what the backend serves.
-  const catalogProvider: ModelCatalogProvider = async (cwd) => {
-    const active = activeProvider()
-    const resolved = active?.modelCatalogProvider ?? (active ? modelCatalogProvider(await active.envForTurn()) : defaultModelCatalogProvider)
-    return resolved(cwd)
-  }
+  const catalogProvider: ModelCatalogProvider = defaultModelCatalogProvider
   await options.onSettingsReady?.(settingsStore)
-  // With any provider configured, the selected backend isn't authenticated until the user connects via
-  // the web UI (and on a fresh DB none is even selected yet), so the boot-time catalog query would fail;
-  // defer to the post-connect lazy refresh instead of crashing. Only the stock no-provider path is fatal.
-  await ensureModelCatalog(settingsStore, catalogProvider, { required: providerAllowlist.size === 0 })
+  await ensureModelCatalog(settingsStore, catalogProvider, { required: true })
   const detailTokenKey = loadDetailTokenKey(settingsStore)
   const shareStore = new ShareStore(cottaDb)
   const turnOptionsStore = new TurnOptionsStore(cottaDb)
@@ -220,7 +208,16 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
   // Unregistered machines still run locally; registering (`cotta register`, or from Desktop) turns on cloud presence
   // at the next heartbeat, without a restart.
   if (!readMachineRecord()) console.log('Machine is not registered with the cloud yet; run cotta register.')
-  const stopCloudHeartbeat = startCloudHeartbeat({ identity: machineIdentity, record: () => readMachineRecord(), version: cottaVersion(), addresses: () => directAddresses() })
+  const stopCloudHeartbeat = startCloudHeartbeat({
+    identity: machineIdentity,
+    record: () => readMachineRecord(),
+    version: cottaVersion(),
+    addresses: () => directAddresses(),
+    // The account's preferences ride on every heartbeat; kept here so turns use them with no client around.
+    onAccountPreferences: (received) => {
+      if (storeAccountPreferences(settingsStore, received)) console.log(`Account preferences updated (version ${readAccountPreferences(settingsStore)?.version}).`)
+    },
+  })
   const sessionContextUsageStore = new SessionContextUsageStore(cottaDb)
   const sessionPinStore = new SessionPinStore(cottaDb)
   const turnMetaStore = new TurnMetaTranscriptStore(cottaDb, { settingsStore })
@@ -284,7 +281,6 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     settingsStore,
     (sessionId) => claudeSessionRegistry.cliSessionMetadata(sessionId),
     (sessionId) => turnOptionsStore.getPrePlanPermissionMode(sessionId),
-    providerAllowlist.size ? async (sessionId) => (await activeProvider()?.envForTurn({ sessionId })) ?? {} : undefined,
   )
   activityVersion = (sessionId) => {
     const runState = liveTurnManager.sessionRunState(sessionId)
@@ -379,7 +375,6 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
 
   return {
     settingsStore,
-    providerAllowlist,
     terminalRegistry,
     machineIdentity,
     clientAuthenticator,
@@ -390,10 +385,12 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     },
     /** Reports the direct address to the cloud now (it moved), so clients following it need not wait a minute. */
     directAddressesChanged(): void {
-      stopCloudHeartbeat.beatNow()
+      void stopCloudHeartbeat.beatNow()
     },
     /** Everything the HTTP routes need, all backed by this core's single set of resources. */
     appInput: {
+      // A client saved new account preferences: fetch them now instead of at the next heartbeat.
+      refreshAccountPreferences: () => stopCloudHeartbeat.beatNow(),
       ...projectRoutesInput,
       projectFilesWatcherRegistry,
       claudeSessionRegistry,
@@ -405,7 +402,6 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
       remoteBotConnectionStatus: (botId: string) => remoteBotManager.connectionStatus(botId),
       remoteBotProjectExists: async (projectId: string) => (await claudeCodeApi.getProject(projectId)) !== null,
       terminalRegistry,
-      providerAllowlist,
     },
     /** Releases every owned resource in the established order. Idempotent: later calls share the first close. */
     close(): Promise<void> {

@@ -119,8 +119,15 @@ tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
 rm -rf "$COTTA_HOME/versions/$version"
 mv "$tmp/$name" "$COTTA_HOME/versions/$version"
 # Switch versions with one rename, so `current` always points at a complete install.
+# Replace the link itself: a plain `mv` onto the old link follows it and drops the new link inside the old version's
+# directory (GNU takes -T, BSD/macOS -h for this; otherwise remove, then move). Earlier installers left such links
+# behind; they go too.
+rm -f "$COTTA_HOME/current.new" "$COTTA_HOME"/versions/*/current.new
 ln -s "versions/$version" "$COTTA_HOME/current.new"
-mv -f "$COTTA_HOME/current.new" "$COTTA_HOME/current" 2>/dev/null || { rm -f "$COTTA_HOME/current"; mv "$COTTA_HOME/current.new" "$COTTA_HOME/current"; }
+mv -fT "$COTTA_HOME/current.new" "$COTTA_HOME/current" 2>/dev/null \
+  || mv -fh "$COTTA_HOME/current.new" "$COTTA_HOME/current" 2>/dev/null \
+  || { rm -f "$COTTA_HOME/current"; mv "$COTTA_HOME/current.new" "$COTTA_HOME/current"; }
+[ "$(readlink "$COTTA_HOME/current")" = "versions/$version" ] || fail "could not switch $COTTA_HOME/current to $version"
 ln -sf "$COTTA_HOME/current/bin/cotta" "$BIN_DIR/cotta"
 cotta="$COTTA_HOME/current/bin/cotta"
 say "Installed Cotta $("$cotta" --version) to $COTTA_HOME/versions/$version"
@@ -139,7 +146,10 @@ else
 fi
 
 if [ -z "$connect" ]; then
-  say "Next: \`cotta register\` links this machine to your Cotta account."
+  # An upgrade of a registered machine has nothing left to do.
+  if ! "$cotta" status --json 2>/dev/null | grep -q '"machineId":"'; then
+    say "Next: \`cotta register\` links this machine to your Cotta account."
+  fi
   exit 0
 fi
 

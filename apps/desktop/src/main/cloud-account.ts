@@ -3,7 +3,15 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { dirname } from 'node:path'
-import { APP_LOGIN_CALLBACK_PATH, appLoginExchangeResponseSchema, type CloudMachine, cloudMachineSchema } from '@cotta/shared/cloud-protocol'
+import {
+  type AccountPreferences,
+  type AccountPreferencesResponse,
+  APP_LOGIN_CALLBACK_PATH,
+  accountPreferencesResponseSchema,
+  appLoginExchangeResponseSchema,
+  type CloudMachine,
+  cloudMachineSchema,
+} from '@cotta/shared/cloud-protocol'
 import { z } from 'zod'
 import type { CloudAccountState } from '../shared/machines.js'
 import type { SecretBox } from './client-identity.js'
@@ -165,23 +173,52 @@ export class CloudAccount {
       }).catch(() => {})
   }
 
-  /** The account's machines; null when signed out or the cloud cannot be reached. A revoked token signs this app out. */
-  async machines(): Promise<CloudMachine[] | null> {
+  /** A signed-in call to the cloud; null when signed out. A revoked or expired token signs this app out. */
+  private async request(path: string, init: RequestInit = {}): Promise<Response | null> {
     const stored = await this.load()
     if (!stored) return null
+    const response = await this.fetch(new URL(path, this.options.cloudUrl), {
+      ...init,
+      headers: { ...(init.headers as Record<string, string>), Authorization: `Bearer ${stored.token}` },
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (response.status === 401) {
+      await this.persist(null)
+      this.error = 'Signed out: this app’s access was revoked or expired.'
+      void this.emit()
+      return null
+    }
+    return response
+  }
+
+  /** The account's machines; null when signed out or the cloud cannot be reached. */
+  async machines(): Promise<CloudMachine[] | null> {
     try {
-      const response = await this.fetch(new URL('/v1/machines', this.options.cloudUrl), { headers: { Authorization: `Bearer ${stored.token}` }, signal: AbortSignal.timeout(10_000) })
-      if (response.status === 401) {
-        await this.persist(null)
-        this.error = 'Signed out: this app’s access was revoked or expired.'
-        void this.emit()
-        return null
-      }
-      if (!response.ok) return null
+      const response = await this.request('/v1/machines')
+      if (!response?.ok) return null
       const parsed = z.object({ machines: z.array(cloudMachineSchema) }).safeParse(await response.json())
       return parsed.success ? parsed.data.machines : null
     } catch {
       return null
     }
+  }
+
+  /** The account's preferences; null when signed out or the cloud cannot be reached. */
+  async preferences(): Promise<AccountPreferencesResponse | null> {
+    try {
+      const response = await this.request('/v1/account/preferences')
+      if (!response?.ok) return null
+      const parsed = accountPreferencesResponseSchema.safeParse(await response.json())
+      return parsed.success ? parsed.data : null
+    } catch {
+      return null
+    }
+  }
+
+  async savePreferences(preferences: AccountPreferences): Promise<AccountPreferencesResponse> {
+    const response = await this.request('/v1/account/preferences', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ preferences }) })
+    if (!response) throw new Error('Sign in to your Cotta account to save these.')
+    if (!response.ok) throw new Error(`Saving to your Cotta account failed (${response.status}).`)
+    return accountPreferencesResponseSchema.parse(await response.json())
   }
 }

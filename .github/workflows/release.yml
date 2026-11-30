@@ -27,7 +27,7 @@ jobs:
           # npm pack won't create the destination dir; make it first or it ENOENTs.
           mkdir -p dist-release
           npm pack --workspace cotta --pack-destination dist-release
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: npm-package
           path: dist-release/*.tgz
@@ -53,7 +53,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node apps/daemon/scripts/build-dist.mjs --out dist-release
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: daemon-${{ matrix.platform }}
           path: |
@@ -98,7 +98,7 @@ jobs:
         run: |
           codesign --verify --deep --strict apps/desktop/release/mac-arm64/Cotta.app
           codesign -dvv apps/desktop/release/mac-arm64/Cotta.app 2>&1 | grep -E '^(Identifier|Authority)='
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: desktop-darwin-arm64
           path: apps/desktop/release/*.dmg
@@ -112,7 +112,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           path: dist-release
           merge-multiple: true

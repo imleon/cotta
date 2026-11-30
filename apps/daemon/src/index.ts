@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { DirectPairResponse } from '@cotta/shared'
+import { type DirectPairResponse, settingsResponseSchema } from '@cotta/shared'
 import { createAdaptorServer } from '@hono/node-server'
 import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
@@ -23,7 +23,6 @@ import { loadEnvironmentAtStart } from './environment.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
 import { LiveTurnManager } from './live-turn-manager.js'
 import { defaultModelCatalogProvider, type ModelCatalogProvider } from './model-catalog.js'
-import { type ModelProvider, registerProviderRoutes } from './model-provider.js'
 import { ProjectFilesWatcherRegistry } from './project-files-watcher-registry.js'
 import type { RequestLedger } from './request-ledger.js'
 import { registerHealthRoute } from './routes/health.js'
@@ -51,6 +50,7 @@ import type { TerminalRegistry } from './terminal-registry.js'
 import { attachTerminalWebSocket, isAllowedTerminalOrigin } from './terminal-websocket.js'
 import type { TokenUsageStore } from './token-usage-store.js'
 import type { TranscriptIndexStore } from './transcript-index-store.js'
+import { readSettings } from './turn-options.js'
 import type { TurnOptionsStore } from './turn-options-store.js'
 
 // Existing importers (tests, scripts) keep resolving these from the server entry.
@@ -99,8 +99,9 @@ type CreateAppOptions = {
   clientAuthenticator?: ClientAuthenticator
   /** Direct connections: pairing over the direct listener (see direct-listener). */
   direct?: { pairing: DirectPairing; certificateFingerprint: () => string; machine: () => DirectPairResponse['machine'] }
+  /** Asks the cloud for the account's preferences now (they otherwise arrive with the next heartbeat). */
+  refreshAccountPreferences?: () => Promise<void>
   webRoot?: string
-  providerAllowlist?: Map<string, ModelProvider>
 }
 
 type CreateAppInput =
@@ -176,7 +177,14 @@ export function createApp(input: CreateAppInput): Hono {
   auth.registerRoutes(app)
   input.clientAuthenticator?.registerRoutes(app)
   if (input.direct) registerDirectPairRoute(app, { ...input.direct, isDirect: isDirectRequest })
-  if (input.providerAllowlist?.size) registerProviderRoutes(app, { allowlist: input.providerAllowlist, settingsStore })
+  // After a client saves account preferences; answers with the settings now in effect.
+  if (input.refreshAccountPreferences) {
+    const refresh = input.refreshAccountPreferences
+    app.post('/api/machine/account-preferences/refresh', async (c) => {
+      await refresh()
+      return c.json(settingsResponseSchema.parse({ settings: readSettings(settingsStore) }))
+    })
+  }
   registerShareAdminRoutes(app, input.shareStore, auth, input.transcriptIndex)
   registerProjectFileRoutes(app, { claudeCodeApi, watcherRegistry: projectFilesWatcherRegistry })
   if (input.terminalRegistry) {

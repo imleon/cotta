@@ -8,10 +8,12 @@ type Props = {
   openExternal: (url: string) => void
   /** For an SSH machine that cannot be reached: switch to a direct connection to the same host. */
   connectWithoutSsh?: () => void
+  /** Shown over the workbench: back to it. */
+  done?: () => void
 }
 
 /** One screen per setup step of a machine's Cotta daemon, with the step's action. */
-export function MachineSetup({ machine, act, remove, openExternal, connectWithoutSsh }: Props) {
+export function MachineSetup({ machine, act, remove, openExternal, connectWithoutSsh, done }: Props) {
   const name = machine.kind === 'local' ? 'this Mac' : machine.label
   return (
     <main className="desktop-setup">
@@ -35,6 +37,11 @@ export function MachineSetup({ machine, act, remove, openExternal, connectWithou
               Connect without SSH
             </button>
           </>
+        ) : null}
+        {done && machine.state.phase === 'ready' ? (
+          <button type="button" onClick={done}>
+            Back to workbench
+          </button>
         ) : null}
         {machine.kind === 'ssh' || machine.kind === 'direct' ? (
           <button type="button" className="link" onClick={remove}>

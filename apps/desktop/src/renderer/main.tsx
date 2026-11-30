@@ -125,9 +125,19 @@ function App() {
   const primary = primaryId ? scopes.get(primaryId) : undefined
   const primaryUrl = primaryId ? daemonUrls[primaryId] : undefined
   const openedMachine = opened && opened !== ADD_MACHINE ? machines.find((machine) => machine.id === opened) : undefined
-  const setup = (machine: MachineSummary) => (
+  // Over the workbench, Escape closes the overlay too.
+  useEffect(() => {
+    if (!opened) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpened(null)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [opened])
+  const setup = (machine: MachineSummary, overlay = false) => (
     <MachineSetup
       machine={machine}
+      done={overlay ? () => setOpened(null) : undefined}
       act={(action) => void desktop.machineAction(machine.id, action)}
       remove={() => {
         void desktop.removeMachine(machine.id)
@@ -171,11 +181,20 @@ function App() {
     <>
       <Workbench key={primaryId} primary={primary} daemonUrl={primaryUrl} directory={directory} banners={banners} />
       {opened && (opened === ADD_MACHINE || openedMachine) ? (
-        <div className="desktop-overlay" role="dialog" aria-modal="true" aria-label={opened === ADD_MACHINE ? 'Add a machine' : (openedMachine?.label ?? 'Machine')}>
+        <div
+          className="desktop-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label={opened === ADD_MACHINE ? 'Add a machine' : (openedMachine?.label ?? 'Machine')}
+          // A click on the backdrop (outside the card) closes it.
+          onMouseDown={(event) => {
+            if ((event.target as HTMLElement).classList.contains('desktop-setup')) setOpened(null)
+          }}
+        >
           <button type="button" className="desktop-overlay-close" onClick={() => setOpened(null)} aria-label="Close">
             ×
           </button>
-          {opened === ADD_MACHINE ? add : openedMachine ? setup(openedMachine) : null}
+          {opened === ADD_MACHINE ? add : openedMachine ? setup(openedMachine, true) : null}
         </div>
       ) : null}
     </>

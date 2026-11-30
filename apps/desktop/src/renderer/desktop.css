@@ -198,6 +198,19 @@
   background: var(--surface-base, #faf7f4);
 }
 
+.desktop-overlay .desktop-setup {
+  /* Over the workbench the backdrop closes the overlay on click, so only a strip at the top drags the window. */
+  -webkit-app-region: no-drag;
+}
+
+.desktop-overlay::before {
+  content: "";
+  position: fixed;
+  inset: 0 0 auto;
+  height: 40px;
+  -webkit-app-region: drag;
+}
+
 .desktop-overlay-close {
   position: absolute;
   z-index: 1;

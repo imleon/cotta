@@ -95,6 +95,8 @@ vi.mock('./app/terminal-panel', () => ({
       </button>
     </div>
   ),
+  // Every terminal tab is named "Terminal" here; the real names (directory, machine) are tested with the panel.
+  terminalTitle: () => 'Terminal',
 }))
 vi.mock('./app/session-search-dialog', () => ({ SessionSearchDialog: () => null }))
 

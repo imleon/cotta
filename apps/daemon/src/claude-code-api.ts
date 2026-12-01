@@ -1,3 +1,5 @@
+import { statSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
 import type { ProjectSummary, SessionSummary } from '@cotta/shared'
 import { createKeysetListCursor, resolveKeysetListCursor } from './list-cursor.js'
 import { normalizeProjectPath, projectIdFromPath, projectPathFromId } from './project-path.js'
@@ -51,6 +53,21 @@ function toProjectSummary(project: IndexedProject): ProjectSummary {
     path: project.projectPath,
     lastActivityAt: project.lastActivityAtMs ?? 0,
   }
+}
+
+/**
+ * A directory with no sessions yet, as a project: where a first session starts when the user picks a folder (stage 4,
+ * P7). It joins the project list once Claude Code writes the session's transcript.
+ */
+function emptyProjectAt(projectId: string): ProjectSummary | null {
+  const path = projectPathFromId(projectId)
+  if (!path || !isAbsolute(path) || projectIdFromPath(path) !== projectId) return null
+  try {
+    if (!statSync(path).isDirectory()) return null
+  } catch {
+    return null
+  }
+  return { id: projectId, ...projectDisplayMetadataFromPath(path), path, lastActivityAt: 0 }
 }
 
 export function toSessionSummary(session: IndexedSession): SessionSummary {
@@ -122,13 +139,16 @@ export function createClaudeCodeApi(options: ClaudeCodeApiOptions = {}): ClaudeC
     async getProject(projectId) {
       await options.beforeList?.()
       const project = options.transcriptIndex?.getProject(projectId)
-      return project ? toProjectSummary(project) : null
+      return project ? toProjectSummary(project) : emptyProjectAt(projectId)
     },
 
     async listProjectSessions(projectId, listOptions = {}) {
       await options.beforeList?.()
       const project = options.transcriptIndex?.getProject(projectId)
-      if (!project) return null
+      if (!project) {
+        const empty = emptyProjectAt(projectId)
+        return empty ? { project: empty, sessions: [], defaultSessionId: null, hasMore: false, nextCursor: null } : null
+      }
       const limit = Math.max(1, Math.min(10_000, Math.trunc(listOptions.limit ?? 10)))
       const after = listOptions.cursor ? resolveKeysetListCursor({ cursor: listOptions.cursor, kind: 'project-sessions', projectId }) : null
       const page = options.transcriptIndex?.listProjectSessionsPage(projectId, { limit, after }) ?? { items: [], hasMore: false, nextKey: null, defaultSessionId: null }

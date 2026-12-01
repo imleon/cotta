@@ -78,4 +78,16 @@ export type CottaDesktopBridge = {
   machineVersion(): Promise<string>
   /** Opens an http(s) URL in the user's browser. */
   openExternal(url: string): Promise<void>
+  /**
+   * Opens a WebSocket to a machine (a terminal's), relayed by the main process, which holds the session. Data from the
+   * machine arrives as text or bytes; the page sends text.
+   */
+  openMachineSocket(machineId: string, path: string, handlers: MachineSocketHandlers): MachineSocketControl
 }
+
+export type MachineSocketHandlers = {
+  onOpen(): void
+  onMessage(data: string | ArrayBuffer): void
+  onClose(code: number, reason: string): void
+}
+export type MachineSocketControl = { send(data: string): void; close(): void }

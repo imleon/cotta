@@ -874,6 +874,7 @@ describe('project list routes', () => {
     expect(projectSessionsQueryResponseSchema.parse(await response.json())).toEqual({
       sessionsByProject: {
         [project.id]: {
+          project,
           sessions: [{ ...sessions[0], occupiedBy: 'cotta', occupiedStatus: 'busy' }, sessions[1]],
           hasMore: false,
           nextCursor: null,

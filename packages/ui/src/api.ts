@@ -16,8 +16,10 @@ import {
   createTurnResponseSchema,
   type DeleteSessionResponse,
   type DetailResponse,
+  type DirectoryListing,
   deleteSessionResponseSchema,
   detailResponseSchema,
+  directoryListingSchema,
   type ForkSessionResponse,
   forkSessionResponseSchema,
   type GitHubConfig,
@@ -76,6 +78,7 @@ import {
   sessionTimelineResponseSchema,
   settingsResponseSchema,
   shareListResponseSchema,
+  type TerminalInfo,
   type TokenUsageDailyResponse,
   type TokenUsageRange,
   type TokenUsageResponse,
@@ -85,6 +88,8 @@ import {
   type TurnSubagentsTreeResponse,
   type TurnSubagentTranscriptResponse,
   type TurnSubmissionStatusResponse,
+  terminalCreateResponseSchema,
+  terminalsResponseSchema,
   tokenUsageDailyResponseSchema,
   tokenUsageResponseSchema,
   toolApprovalDecisionRequestSchema,
@@ -678,23 +683,46 @@ export function createCottaApi(transport: CottaTransport) {
     return transport.eventSource(`/api/projects/${encodeURIComponent(projectId)}/files/events${params.size ? `?${params}` : ''}`)
   }
 
-  /** Opens the backend's single terminal session. The caller owns the socket and must close it. */
-  function connectTerminal(): WebSocket {
-    return transport.webSocket('/api/terminal')
+  /** The machine's terminals (only an app such as Desktop may use them). */
+  async function listTerminals(): Promise<TerminalInfo[]> {
+    const response = await transport.fetch('/api/terminals')
+    if (!response.ok) throw new Error(`Terminal list failed: ${response.status}`)
+    return terminalsResponseSchema.parse(await response.json()).terminals
   }
 
-  /** Whether the backend can start a sandboxed terminal. */
-  async function fetchTerminalAvailability(): Promise<boolean> {
-    const response = await transport.fetch('/api/terminal')
-    if (!response.ok) throw new Error(`Terminal availability request failed: ${response.status}`)
-    const body = (await response.json()) as { available?: unknown }
-    if (typeof body.available !== 'boolean') throw new Error('Terminal availability response is invalid')
-    return body.available
+  /** Starts a shell in `cwd` (the machine's home when null). */
+  async function createTerminal(input: { cwd: string | null; cols?: number; rows?: number }): Promise<TerminalInfo> {
+    const response = await transport.fetch('/api/terminals', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) })
+    if (!response.ok) {
+      const body = (await response.json().catch(() => null)) as { message?: string } | null
+      // A daemon from before terminals (0.2.0-alpha.8 and earlier) has no such route.
+      if (response.status === 404) throw new Error('This machine runs a Cotta without terminals. Update it from its tab in Settings.')
+      throw new Error(body?.message ?? `Could not start a terminal (${response.status}).`)
+    }
+    return terminalCreateResponseSchema.parse(await response.json()).terminal
   }
 
-  async function terminateTerminal(): Promise<void> {
-    const response = await transport.fetch('/api/terminal', { method: 'DELETE' })
-    if (!response.ok) throw new Error(`Terminal terminate failed: ${response.status}`)
+  /** Hangs up a terminal; one that already ended is not an error. */
+  async function closeTerminal(id: string): Promise<void> {
+    const response = await transport.fetch(`/api/terminals/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    if (!response.ok && response.status !== 404) throw new Error(`Terminal close failed: ${response.status}`)
+  }
+
+  /** A terminal's input and output. The caller owns the socket and must close it. */
+  function connectTerminal(id: string): WebSocket {
+    return transport.webSocket(`/api/terminals/${encodeURIComponent(id)}/socket`)
+  }
+
+  /** The subdirectories of `path` on the machine (its home when absent). */
+  async function listDirectory(path?: string): Promise<DirectoryListing> {
+    const response = await transport.fetch(`/api/directories${path ? `?path=${encodeURIComponent(path)}` : ''}`)
+    if (!response.ok) {
+      const body = (await response.json().catch(() => null)) as { error?: string } | null
+      throw new Error(
+        body?.error === 'not_readable' ? 'This folder cannot be read.' : body?.error === 'not_a_directory' ? 'This folder does not exist.' : `Could not list the folder (${response.status}).`,
+      )
+    }
+    return directoryListingSchema.parse(await response.json())
   }
 
   /** Backend path of a token-bound anonymous (detail/share) image asset. */
@@ -712,9 +740,11 @@ export function createCottaApi(transport: CottaTransport) {
     interruptTurn,
     connectSessionEvents,
     connectProjectFileEvents,
+    listTerminals,
+    createTerminal,
+    closeTerminal,
     connectTerminal,
-    fetchTerminalAvailability,
-    terminateTerminal,
+    listDirectory,
     anonymousAssetPath,
     fetchAnonymousAsset,
     fetchBuildInfo,
@@ -788,9 +818,11 @@ export const {
   interruptTurn,
   connectSessionEvents,
   connectProjectFileEvents,
+  listTerminals,
+  createTerminal,
+  closeTerminal,
   connectTerminal,
-  fetchTerminalAvailability,
-  terminateTerminal,
+  listDirectory,
   anonymousAssetPath,
   fetchAnonymousAsset,
   fetchBuildInfo,

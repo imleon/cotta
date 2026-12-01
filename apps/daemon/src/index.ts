@@ -19,6 +19,7 @@ import { createCottaCore, createSessionMutationTarget } from './core.js'
 import { acquireServerLock, serverUrl, writePidRecord } from './cotta-home.js'
 import { DirectListener, directGuard, isDirectRequest, loadOrCreateDirectCertificate } from './direct-listener.js'
 import { type DirectPairing, registerDirectPairRoute } from './direct-pairing.js'
+import { registerDirectoryRoutes } from './directory-routes.js'
 import { loadEnvironmentAtStart } from './environment.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
 import { LiveTurnManager } from './live-turn-manager.js'
@@ -48,7 +49,7 @@ import type { SettingsStore } from './settings-store.js'
 import type { ShareStore } from './share-store.js'
 import { ensureGithubConfig } from './startup-config.js'
 import type { TerminalRegistry } from './terminal-registry.js'
-import { attachTerminalWebSocket, isAllowedTerminalOrigin } from './terminal-websocket.js'
+import { attachTerminalWebSocket, registerTerminalRoutes } from './terminal-websocket.js'
 import type { TokenUsageStore } from './token-usage-store.js'
 import type { TranscriptIndexStore } from './transcript-index-store.js'
 import { readSettings } from './turn-options.js'
@@ -86,7 +87,7 @@ type CreateAppOptions = {
   tokenUsageReady?: () => Promise<void>
   tokenUsageRefresh?: () => Promise<void>
   projectFilesWatcherRegistry?: Pick<ProjectFilesWatcherRegistry, 'acquire'>
-  terminalRegistry?: Pick<TerminalRegistry, 'available' | 'terminate'>
+  terminalRegistry?: TerminalRegistry
   remoteBotStore?: ReturnType<typeof createRemoteBotStore>
   reconcileRemoteBots?: RemoteBotReconcile
   remoteBotConnectionStatus?: RemoteBotConnectionStatus
@@ -189,15 +190,8 @@ export function createApp(input: CreateAppInput): Hono {
   }
   registerShareAdminRoutes(app, input.shareStore, auth, input.transcriptIndex)
   registerProjectFileRoutes(app, { claudeCodeApi, watcherRegistry: projectFilesWatcherRegistry })
-  if (input.terminalRegistry) {
-    app.get('/api/terminal', (context) => context.json({ available: input.terminalRegistry!.available() }))
-    app.delete('/api/terminal', (context) => {
-      const requestHost = context.req.header('x-forwarded-host')?.split(',')[0]?.trim() || context.req.header('host')
-      if (!isAllowedTerminalOrigin(context.req.header('Origin'), requestHost)) return context.json({ error: 'forbidden' }, 403)
-      if (!input.terminalRegistry!.terminate()) return context.json({ error: 'terminal_not_found' }, 404)
-      return context.json({ ok: true })
-    })
-  }
+  registerDirectoryRoutes(app)
+  if (input.terminalRegistry) registerTerminalRoutes(app, { registry: input.terminalRegistry, trustedClient: auth.trustedClient })
   registerTokenUsageRoutes(app, input.tokenUsageStore, input.tokenUsageReady, input.tokenUsageRefresh)
   if (input.remoteBotStore) registerRemoteBotRoutes(app, input.remoteBotStore, input.reconcileRemoteBots, input.remoteBotConnectionStatus, input.remoteBotProjectExists)
   const projectRoutesInput = {
@@ -327,7 +321,8 @@ export async function runServer(opts: { reconfigureGithub: boolean }): Promise<b
     },
   })
   // Direct connections (`cotta connect`): a TLS listener on the interface the user connects to, reported in heartbeats.
-  const directListener = new DirectListener({ app, settings: core.settingsStore, certificate: directCertificate, onChange: () => core.directAddressesChanged() })
+  const terminalSockets = (server: Pick<import('node:http').Server, 'on'>) => attachTerminalWebSocket({ server, registry: core.terminalRegistry, trustedClient: auth.trustedClient })
+  const directListener = new DirectListener({ app, settings: core.settingsStore, certificate: directCertificate, onChange: () => core.directAddressesChanged(), onServer: terminalSockets })
   core.setDirectAddresses(() => {
     const current = directListener.current()
     return current ? [current] : []
@@ -337,7 +332,7 @@ export async function runServer(opts: { reconfigureGithub: boolean }): Promise<b
   if (explicitPort === null && Number.isInteger(rememberedPort) && rememberedPort > 0) port = rememberedPort
 
   const server = createAdaptorServer({ fetch: app.fetch })
-  attachTerminalWebSocket({ server: server as import('node:http').Server, auth, registry: core.terminalRegistry })
+  terminalSockets(server as import('node:http').Server)
 
   const shutdown = () => shutdownServer(server, () => directListener.close().then(() => core.close()))
   process.once('SIGINT', shutdown)

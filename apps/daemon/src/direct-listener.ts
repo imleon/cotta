@@ -158,6 +158,8 @@ export class DirectListener {
       now?: () => number
       /** Where it listens changed (moved, paused, off). */
       onChange?: () => void
+      /** Each server it starts, before it listens: for what the app's fetch does not serve (terminal WebSockets). */
+      onServer?: (server: Server) => void
     },
   ) {}
 
@@ -227,6 +229,7 @@ export class DirectListener {
       createServer,
       serverOptions: { key: certificate.keyPem, cert: certificate.certificatePem },
     }) as Server
+    this.options.onServer?.(server)
     try {
       await new Promise<void>((resolve, reject) => {
         server.once('error', reject)

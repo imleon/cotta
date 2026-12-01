@@ -1,6 +1,6 @@
 import type { ProjectSessionsResponse, ProjectSummary, SessionPin, SessionSummary } from '@cotta/shared'
 import { keepPreviousData, useInfiniteQuery, useQuery } from '@tanstack/react-query'
-import { type FormEvent, type UIEvent as ReactUIEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createContext, type FormEvent, type UIEvent as ReactUIEvent, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { PaginationCursorStaleError } from '../api'
 import { useMachineApi } from '../client/machine-scope'
 import { formatAge } from '../format-age'
@@ -114,6 +114,43 @@ function ProjectCard({
           </svg>
         </span>
       </span>
+    </button>
+  )
+}
+
+/** What a machine's rail can start besides sessions; each is absent when the host or machine does not offer it. */
+export type RailActions = {
+  /** Opens a terminal in a directory (null: the machine's home). */
+  openTerminal?: (cwd: string | null) => void
+  /** Chooses a folder to start a first session in. */
+  startInFolder?: () => void
+}
+const RailActionsContext = createContext<RailActions>({})
+export const RailActionsProvider = RailActionsContext.Provider
+
+function ProjectTerminalButton({ project }: { project: ProjectSummary }) {
+  const { openTerminal } = useContext(RailActionsContext)
+  if (!openTerminal || !project.path) return null
+  const path = project.path
+  return (
+    <button type="button" className="project-card-action" onClick={() => openTerminal(path)} aria-label={`Open a terminal in ${project.name}`} title={`Open a terminal in ${path}`}>
+      <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+        <rect x="1.5" y="2.5" width="13" height="11" rx="2" />
+        <path d="M4.5 6.5 6.5 8l-2 1.5M8 10h3" />
+      </svg>
+    </button>
+  )
+}
+
+function StartInFolderButton() {
+  const { startInFolder } = useContext(RailActionsContext)
+  if (!startInFolder) return null
+  return (
+    <button className="project-rail-header-action" type="button" onClick={startInFolder} aria-label="Start a session in a folder" title="Start a session in a folder">
+      <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z" />
+        <path d="M8 7v4M6 9h4" />
+      </svg>
     </button>
   )
 }
@@ -704,7 +741,10 @@ function ProjectSessionBranch({
 
   return (
     <div className="project-tree-item">
-      <ProjectCard project={project} selected={selected} expanded={expanded} sessionsRegionId={sessionsRegionId} onToggleExpanded={onToggleExpanded} onSelectProject={onSelectProject} />
+      <div className="project-card-row">
+        <ProjectCard project={project} selected={selected} expanded={expanded} sessionsRegionId={sessionsRegionId} onToggleExpanded={onToggleExpanded} onSelectProject={onSelectProject} />
+        <ProjectTerminalButton project={project} />
+      </div>
       {expanded ? (
         <ProjectSessionList
           project={project}
@@ -739,6 +779,7 @@ function RefreshListsButton({ refreshing, reconnecting, onRefresh }: { refreshin
           Live updates reconnecting…
         </span>
       ) : null}
+      <StartInFolderButton />
       <button className="project-rail-header-action" type="button" onClick={onRefresh} disabled={refreshing} aria-label="Refresh project and session lists" title="Refresh project and session lists">
         {refreshing ? (
           <span className="turn-spinner session-age-spinner" aria-hidden="true" />

@@ -1,12 +1,13 @@
 import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { type MachineScope, MachineScopeProvider, useMachineDirectory } from '../client/machine-scope'
 import { AreaView } from '../layout/area-view'
-import { AREA_MAX_PANES, type Area, activateTab, closeTab, focusPane, type LayoutTab, mergePane, moveTabToSplit, type PaneNode, paneCount, panes, setSplitSizes } from '../layout/layout-model'
+import { AREA_MAX_PANES, type Area, activateTab, focusPane, type LayoutTab, mergePane, moveTabToSplit, paneCount, panes, setSplitSizes } from '../layout/layout-model'
 import { HostSlot, StablePortals, useStableHosts } from '../layout/stable-host'
 import { ExplorerPanel, type ProjectFileTabs } from './project-files'
-import { TerminalPanel } from './terminal-panel'
+import { TerminalPanel, terminalTitle } from './terminal-panel'
 
-/** The focused session's project; view tools (Files, Changes) follow it. */
-export type ToolsProjectContext = { projectId: string | null; projectName?: string; currentCwd: string | null }
+/** The focused session's project, on the machine `scope` reaches; view tools (Files, Changes) follow it. */
+export type ToolsProjectContext = { scope: MachineScope | null; projectId: string | null; projectName?: string; currentCwd: string | null }
 
 export const TOOLS_TAB_LABEL: Record<LayoutTab['kind'], string> = { session: 'Session', files: 'Files', changes: 'Changes', terminal: 'Terminal' }
 
@@ -70,6 +71,8 @@ export function ToolsArea({
   visible,
   project,
   onTerminalConnectedChange,
+  onTerminalIdChange,
+  onCloseTab,
 }: {
   area: Area
   /** `null` when the last tab was closed. */
@@ -77,34 +80,56 @@ export function ToolsArea({
   visible: boolean
   project: ToolsProjectContext
   onTerminalConnectedChange: (connected: boolean) => void
+  /** A terminal tab started (or lost) its shell; applied to the latest layout, as it arrives after other changes. */
+  onTerminalIdChange: (tabId: string, terminalId: string | null) => void
+  /** Closes a tab in the latest layout. */
+  onCloseTab: (tabId: string) => void
 }) {
+  const { machines } = useMachineDirectory()
+  const machineLabel = (machineId: string) => (machines.length > 1 ? (machines.find((machine) => machine.id === machineId)?.label ?? machineId) : null)
+  const tabLabel = (tab: LayoutTab) => (tab.kind === 'terminal' ? terminalTitle(tab.cwd, machineLabel(tab.machineId)) : TOOLS_TAB_LABEL[tab.kind])
   // Open-file tabs per project, shared by the Files and Changes views.
   const [openFiles, setOpenFiles] = useState<ProjectFileTabs>({})
   const hosts = useStableHosts()
   const split = paneCount(area) > 1
   const canSplit = paneCount(area) < AREA_MAX_PANES.tools
 
-  function renderTab(pane: PaneNode, tab: LayoutTab, active: boolean) {
+  function renderTab(tab: LayoutTab, active: boolean) {
     const shown = visible && active
     switch (tab.kind) {
       case 'files':
       case 'changes':
+        // Keyed by machine: their queries are bound to the cache they first rendered with.
+        return project.scope ? (
+          <MachineScopeProvider key={project.scope.machineId} scope={project.scope}>
+            <ExplorerPanel
+              projectId={project.projectId}
+              projectName={project.projectName}
+              currentCwd={project.currentCwd}
+              openFiles={openFiles}
+              onOpenFilesChange={setOpenFiles}
+              previewWidth={null}
+              onPreviewLayoutChange={() => {}}
+              onFilesLayoutChange={() => {}}
+              section={tab.kind}
+              active={shown}
+            />
+          </MachineScopeProvider>
+        ) : null
+      case 'terminal':
         return (
-          <ExplorerPanel
-            projectId={project.projectId}
-            projectName={project.projectName}
-            currentCwd={project.currentCwd}
-            openFiles={openFiles}
-            onOpenFilesChange={setOpenFiles}
-            previewWidth={null}
-            onPreviewLayoutChange={() => {}}
-            onFilesLayoutChange={() => {}}
-            section={tab.kind}
-            active={shown}
+          <TerminalPanel
+            className="terminal-panel"
+            open={shown}
+            machineId={tab.machineId}
+            cwd={tab.cwd}
+            terminalId={tab.terminalId ?? null}
+            title={tabLabel(tab)}
+            onTerminalId={(terminalId) => onTerminalIdChange(tab.id, terminalId)}
+            onClose={() => onCloseTab(tab.id)}
+            onConnectedChange={onTerminalConnectedChange}
           />
         )
-      case 'terminal':
-        return <TerminalPanel className="terminal-panel" open={shown} onClose={() => onAreaChange(closeTab(area, pane.id, tab.id))} onConnectedChange={onTerminalConnectedChange} />
       default:
         return null
     }
@@ -130,7 +155,7 @@ export function ToolsArea({
                     aria-controls={`tools-tab-${tab.id}`}
                     onClick={() => onAreaChange(activateTab(area, pane.id, tab.id))}
                   >
-                    {TOOLS_TAB_LABEL[tab.kind]}
+                    {tabLabel(tab)}
                   </button>
                 ))}
               </div>
@@ -167,7 +192,7 @@ export function ToolsArea({
             id: tab.id,
             content: (
               <div id={`tools-tab-${tab.id}`} role="tabpanel" className="tools-tab-content">
-                {renderTab(pane, tab, tab.id === pane.activeTabId)}
+                {renderTab(tab, tab.id === pane.activeTabId)}
               </div>
             ),
           })),

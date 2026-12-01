@@ -96,7 +96,7 @@ export function noopAuth(): CottaAuth {
     },
     registerRoutes: () => {},
     currentUser: () => null,
-    terminalAuthorized: () => true,
+    trustedClient: () => true,
   }
 }
 
@@ -372,20 +372,10 @@ export function createAuth(input: { github?: GitHubAuthConfig; settingsStore?: S
     middleware,
     registerRoutes,
     currentUser,
-    terminalAuthorized: (cookie: string | undefined) => {
-      const signedSession = cookie
-        ?.split(';')
-        .map((value) => value.trim().split('='))
-        .find(([name]) => name === SESSION_COOKIE)?.[1]
-      if (!signedSession) return false
-      const [sessionId, signature] = signedSession.split('.')
-      if (!sessionId || !signature || !safeEqual(signature, sign(sessionId))) return false
-      const session = getSession(sessionId)
-      if (!session || session.expiresAt <= Date.now()) {
-        deleteSession(sessionId)
-        return false
-      }
-      return true
+    /** Whether an `Authorization` header carries a trusted client's session (Desktop and other apps, never a browser login). */
+    trustedClient: (authorization: string | undefined) => {
+      const token = bearerToken(authorization)
+      return Boolean(token && input.clientAuthenticator?.authenticate(token))
     },
   }
 }

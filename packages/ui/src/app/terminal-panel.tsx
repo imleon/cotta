@@ -112,7 +112,7 @@ export function TerminalPanel({ className, open = true, machineId, cwd, terminal
     const sendSize = () => {
       timer = null
       const socket = socketRef.current
-      if (socket?.readyState !== WebSocket.OPEN || (sent?.cols === terminal.cols && sent.rows === terminal.rows)) return
+      if (socket?.readyState !== WebSocket.OPEN || !measured(terminal) || (sent?.cols === terminal.cols && sent.rows === terminal.rows)) return
       sent = { cols: terminal.cols, rows: terminal.rows }
       socket.send(JSON.stringify({ type: 'resize', ...sent }))
     }
@@ -211,7 +211,9 @@ export function TerminalPanel({ className, open = true, machineId, cwd, terminal
     const { terminal, fit } = xtermRef.current
     fit.fit()
     try {
-      const created = await api.createTerminal({ cwd, cols: terminal.cols, rows: terminal.rows })
+      // Before the pane is laid out the screen measures a few columns; the daemon then starts at 80×24 and gets the real
+      // size once it is known.
+      const created = await api.createTerminal({ cwd, ...(measured(terminal) ? { cols: terminal.cols, rows: terminal.rows } : {}) })
       terminalIdRef.current = created.id
       callbacksRef.current.onTerminalId(created.id)
       attach(created.id)
@@ -290,6 +292,11 @@ export function TerminalPanel({ className, open = true, machineId, cwd, terminal
       </div>
     </aside>
   )
+}
+
+/** Whether the screen has a real size yet (not one fitted to a pane still being laid out, or hidden). */
+function measured(terminal: { cols: number; rows: number }): boolean {
+  return terminal.cols >= 20 && terminal.rows >= 5
 }
 
 /** A terminal tab's name: the machine (when there are several) and the directory's last part, `~` for home. */

@@ -10,6 +10,7 @@ import {
   DirectMachineConnection,
   type DirectMachineOptions,
   directCommands,
+  newPairCode,
   pairDirect,
   parseDirectAddress,
   peerFingerprint,
@@ -245,5 +246,11 @@ describe('DirectMachineConnection', () => {
     expect(again.stored().pending?.code).toBe(code)
     await again.created.act('new_code')
     expect(again.stored().pending?.code).not.toBe(code)
+  })
+})
+
+describe('pairing codes', () => {
+  it('never start with a dash, which the command line would read as an option', () => {
+    for (let i = 0; i < 2000; i++) expect(newPairCode().startsWith('-')).toBe(false)
   })
 })

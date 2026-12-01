@@ -107,7 +107,9 @@ const hmac = (code: string, text: string) => createHmac('sha256', code).update(t
 
 /** A fresh pairing code: 16 random bytes, base64url, as the daemon expects. */
 export function newPairCode(): string {
-  const code = randomBytes(16).toString('base64url')
+  let code = randomBytes(16).toString('base64url')
+  // A code starting with `-` reads as an option in `cotta connect --pair <code>` (one in 64 would): draw another.
+  while (code.startsWith('-')) code = randomBytes(16).toString('base64url')
   if (!DIRECT_PAIR_CODE_PATTERN.test(code)) throw new Error('bad pairing code')
   return code
 }

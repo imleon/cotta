@@ -183,6 +183,7 @@ app.whenReady().then(() => {
   ipcMain.handle('cloud:preferences', () => cloudAccount.preferences())
   ipcMain.handle('cloud:save-preferences', (_event, preferences: unknown) => cloudAccount.savePreferences(accountPreferencesSchema.parse(preferences)))
   cloudAccount.subscribe((state) => {
+    if (state.status === 'signed_out') machines.forgetAccount()
     for (const window of BrowserWindow.getAllWindows()) window.webContents.send('cloud:changed', state)
   })
   machines.subscribe((list) => {

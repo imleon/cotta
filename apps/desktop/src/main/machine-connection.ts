@@ -350,6 +350,11 @@ export class MachineConnection {
     }
   }
 
+  /** The machine's identity fingerprint, once this app has seen its daemon. */
+  knownFingerprint(): string | null {
+    return this.state.phase === 'ready' ? this.state.machine.fingerprint : (this.known()?.fingerprint ?? null)
+  }
+
   private known(): KnownMachine | null {
     try {
       return JSON.parse(readFileSync(this.options.knownMachineFile, 'utf8')) as KnownMachine

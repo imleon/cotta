@@ -69,6 +69,11 @@ describe('detected environment', () => {
     expect(carriedVariable('NVM_DIR')).toBe(true)
   })
 
+  it('leaves out the variables of a Claude Code session the install ran inside, not Claude Code settings', () => {
+    for (const name of ['CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_TOKEN', 'GIT_EDITOR', 'AI_AGENT', 'HC_TERMINAL_SOCKET']) expect(carriedVariable(name), name).toBe(false)
+    for (const name of ['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY']) expect(carriedVariable(name), name).toBe(true)
+  })
+
   it('reads the shell afresh on start, and falls back to the saved environment when it cannot', async () => {
     const file = await tempFile()
     const saved = await detectEnvironment({ shell: '/bin/sh', file, probe: async () => ({ PATH: '/saved/bin', HTTP_PROXY: 'saved' }) })

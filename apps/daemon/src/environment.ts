@@ -63,13 +63,34 @@ const SESSION_VARIABLES = new Set([
   'MANAGERPID',
   'NOTIFY_SOCKET',
 ])
-const SESSION_PREFIXES = ['SSH_', 'XDG_SESSION_', 'TERM_', 'ITERM_', 'VSCODE_', 'KITTY_', 'WEZTERM_', 'GHOSTTY_', 'ALACRITTY_', '__CF', 'Apple_', 'COTTA_', 'npm_']
+/**
+ * Set by a Claude Code (or other agent) session the install ran inside, for that session only: carried into the daemon
+ * they would reach every Claude Code it starts (`CLAUDECODE` marks it nested, `GIT_EDITOR=true` skips commit editors).
+ * Named one by one, since `CLAUDE_CODE_*` also holds real settings such as `CLAUDE_CODE_USE_BEDROCK`.
+ */
+const AGENT_SESSION_VARIABLES = new Set([
+  'CLAUDECODE',
+  'CLAUDE_PID',
+  'CLAUDE_EFFORT',
+  'CLAUDE_CODE_ENTRYPOINT',
+  'CLAUDE_CODE_EXECPATH',
+  'CLAUDE_CODE_SESSION_ID',
+  'CLAUDE_CODE_SESSION_ATTENDED',
+  'CLAUDE_CODE_CHILD_SESSION',
+  'CLAUDE_CODE_CHILD_NOTES_DIR',
+  'CLAUDE_CODE_MESSAGING_SOCKET',
+  'CLAUDE_CODE_MESSAGING_TOKEN',
+  'AI_AGENT',
+  'GIT_EDITOR',
+  'COREPACK_ENABLE_AUTO_PIN',
+])
+const SESSION_PREFIXES = ['SSH_', 'HC_', 'XDG_SESSION_', 'TERM_', 'ITERM_', 'VSCODE_', 'KITTY_', 'WEZTERM_', 'GHOSTTY_', 'ALACRITTY_', '__CF', 'Apple_', 'COTTA_', 'npm_']
 /** Set by the service for the daemon itself (address, data): the shell never overrides them. */
 const DAEMON_VARIABLES = new Set(['PORT', 'HOST', 'NODE_ENV'])
 
 /** Whether a variable from the user's shell is part of their setup, to carry into the daemon. */
 export function carriedVariable(name: string): boolean {
-  return !SESSION_VARIABLES.has(name) && !DAEMON_VARIABLES.has(name) && !SESSION_PREFIXES.some((prefix) => name.startsWith(prefix))
+  return !SESSION_VARIABLES.has(name) && !AGENT_SESSION_VARIABLES.has(name) && !DAEMON_VARIABLES.has(name) && !SESSION_PREFIXES.some((prefix) => name.startsWith(prefix))
 }
 
 function carriedVariables(env: Record<string, string>): Record<string, string> {

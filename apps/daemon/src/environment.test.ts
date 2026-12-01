@@ -8,6 +8,7 @@ import {
   carriedVariable,
   detectEnvironment,
   loadEnvironmentAtStart,
+  loginEnvironment,
   mergePath,
   probeShellEnvironment,
   probeShellPath,
@@ -44,12 +45,12 @@ describe('detected environment', () => {
       HTTPS_PROXY: 'http://proxy:8080',
       ANTHROPIC_BASE_URL: 'https://gw.example',
       PWD: '/home/u',
-      SSH_CONNECTION: 'x',
+      SHLVL: '1',
       PORT: '9',
       COTTA_DB_PATH: '/x',
     }
     const saved = await detectEnvironment({ shell: '/bin/zsh', file, now, probe: async () => shellEnv })
-    // The user's setup is kept; the shell's session (PWD, SSH_*) and the daemon's own variables are not.
+    // The user's setup is kept; what the shell sets while running (PWD, SHLVL) and the daemon's own variables are not.
     expect(saved).toEqual({
       version: 2,
       shell: '/bin/zsh',
@@ -65,13 +66,10 @@ describe('detected environment', () => {
     const env: NodeJS.ProcessEnv = { PATH: '/usr/bin', PORT: '3100', HTTPS_PROXY: 'http://old' }
     applyDetectedEnvironment({ version: 2, shell: '/bin/bash', path: '/home/u/bin', env: { HTTPS_PROXY: 'http://proxy:8080', ANTHROPIC_AUTH_TOKEN: 't', PORT: '1' }, detectedAt: 'x' }, env)
     expect(env).toEqual({ PATH: '/home/u/bin:/usr/bin', PORT: '3100', HTTPS_PROXY: 'http://proxy:8080', ANTHROPIC_AUTH_TOKEN: 't' })
-    expect(carriedVariable('XDG_SESSION_ID')).toBe(false)
+    expect(carriedVariable('SHLVL')).toBe(false)
+    expect(carriedVariable('COTTA_DB_PATH')).toBe(false)
     expect(carriedVariable('NVM_DIR')).toBe(true)
-  })
-
-  it('leaves out the variables of a Claude Code session the install ran inside, not Claude Code settings', () => {
-    for (const name of ['CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_MESSAGING_TOKEN', 'GIT_EDITOR', 'AI_AGENT', 'HC_TERMINAL_SOCKET']) expect(carriedVariable(name), name).toBe(false)
-    for (const name of ['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY']) expect(carriedVariable(name), name).toBe(true)
+    expect(carriedVariable('SSH_AUTH_SOCK')).toBe(true)
   })
 
   it('reads the shell afresh on start, and falls back to the saved environment when it cannot', async () => {
@@ -142,18 +140,38 @@ describe('detected environment', () => {
 
   it('reads the environment from a real shell between markers, multi-line values intact', async () => {
     // /bin/sh reads no rc file non-interactively; -l -i is still accepted. Values must come back verbatim.
-    const previous = process.env.COTTA_TEST_MULTILINE
     // Like CI runners that keep the command line in a variable: a value holding the marker's parts must not cut it short.
-    process.env.COTTA_TEST_MULTILINE = 'line one\nline "two" __COTTA_ENV_ ünï __'
-    try {
-      const env = await probeShellEnvironment('/bin/sh')
-      expect(env?.PATH).toBeTruthy()
-      expect(env?.COTTA_TEST_MULTILINE).toBe('line one\nline "two" __COTTA_ENV_ ünï __')
-    } finally {
-      if (previous === undefined) delete process.env.COTTA_TEST_MULTILINE
-      else process.env.COTTA_TEST_MULTILINE = previous
-    }
+    const value = 'line one\nline "two" __COTTA_ENV_ ünï __'
+    const env = await probeShellEnvironment('/bin/sh', undefined, { ...loginEnvironment('/bin/sh'), TEST_MULTILINE: value })
+    expect(env?.PATH).toBeTruthy()
+    expect(env?.TEST_MULTILINE).toBe(value)
     expect(await probeShellPath('/bin/sh')).toBeTruthy()
     expect(await probeShellPath('/nonexistent/shell')).toBeNull()
+  })
+
+  it('starts the shell like a fresh login: nothing of the session the detection runs in', async () => {
+    const previous = { CLAUDECODE: process.env.CLAUDECODE, GIT_EDITOR: process.env.GIT_EDITOR }
+    process.env.CLAUDECODE = '1'
+    process.env.GIT_EDITOR = 'true'
+    try {
+      const env = await probeShellEnvironment('/bin/sh')
+      expect(env?.HOME).toBe(process.env.HOME)
+      expect(env?.CLAUDECODE).toBeUndefined()
+      expect(env?.GIT_EDITOR).toBeUndefined()
+    } finally {
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+    }
+    expect(loginEnvironment('/bin/zsh', { HOME: '/home/u', USER: 'u', LANG: 'en_US.UTF-8', LC_ALL: 'C', TERM: 'xterm', SSH_TTY: '/dev/pts/1' })).toEqual({
+      HOME: '/home/u',
+      USER: 'u',
+      LOGNAME: 'u',
+      SHELL: '/bin/zsh',
+      PATH: '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+      LANG: 'en_US.UTF-8',
+      LC_ALL: 'C',
+    })
   })
 })

@@ -29,68 +29,19 @@ const DETECT_TIMEOUT_MS = 15_000
 /** On start a slow shell must not hold the daemon up for long; the saved environment covers it. */
 export const START_DETECT_TIMEOUT_MS = 10_000
 
-/** Variables of the shell's session or terminal, not of the user's setup: never carried over. */
-const SESSION_VARIABLES = new Set([
-  'PWD',
-  'OLDPWD',
-  'SHLVL',
-  '_',
-  'TERM',
-  'COLORTERM',
-  'COLUMNS',
-  'LINES',
-  'DISPLAY',
-  'WAYLAND_DISPLAY',
-  'DBUS_SESSION_BUS_ADDRESS',
-  'XDG_RUNTIME_DIR',
-  'TMPDIR',
-  'TMUX',
-  'TMUX_PANE',
-  'STY',
-  'WINDOWID',
-  'PS1',
-  'PS2',
-  'PS3',
-  'PS4',
-  'PROMPT',
-  'RPROMPT',
-  'HISTFILE',
-  'MAIL',
-  'SECURITYSESSIONID',
-  'LaunchInstanceID',
-  'INVOCATION_ID',
-  'JOURNAL_STREAM',
-  'MANAGERPID',
-  'NOTIFY_SOCKET',
-])
 /**
- * Set by a Claude Code (or other agent) session the install ran inside, for that session only: carried into the daemon
- * they would reach every Claude Code it starts (`CLAUDECODE` marks it nested, `GIT_EDITOR=true` skips commit editors).
- * Named one by one, since `CLAUDE_CODE_*` also holds real settings such as `CLAUDE_CODE_USE_BEDROCK`.
+ * Variables the shell itself sets while running (or an interactive rc file sets for its terminal), not the user's
+ * setup. Nothing else needs leaving out: the shell starts from `loginEnvironment`, so what it reports is what its
+ * profile and rc files set, whatever session the detection ran from.
  */
-const AGENT_SESSION_VARIABLES = new Set([
-  'CLAUDECODE',
-  'CLAUDE_PID',
-  'CLAUDE_EFFORT',
-  'CLAUDE_CODE_ENTRYPOINT',
-  'CLAUDE_CODE_EXECPATH',
-  'CLAUDE_CODE_SESSION_ID',
-  'CLAUDE_CODE_SESSION_ATTENDED',
-  'CLAUDE_CODE_CHILD_SESSION',
-  'CLAUDE_CODE_CHILD_NOTES_DIR',
-  'CLAUDE_CODE_MESSAGING_SOCKET',
-  'CLAUDE_CODE_MESSAGING_TOKEN',
-  'AI_AGENT',
-  'GIT_EDITOR',
-  'COREPACK_ENABLE_AUTO_PIN',
-])
-const SESSION_PREFIXES = ['SSH_', 'HC_', 'XDG_SESSION_', 'TERM_', 'ITERM_', 'VSCODE_', 'KITTY_', 'WEZTERM_', 'GHOSTTY_', 'ALACRITTY_', '__CF', 'Apple_', 'COTTA_', 'npm_']
+const SHELL_VARIABLES = new Set(['PWD', 'OLDPWD', 'SHLVL', '_', 'TERM', 'COLORTERM', 'COLUMNS', 'LINES', 'PS1', 'PS2', 'PS3', 'PS4', 'PROMPT', 'RPROMPT', 'HISTFILE'])
 /** Set by the service for the daemon itself (address, data): the shell never overrides them. */
 const DAEMON_VARIABLES = new Set(['PORT', 'HOST', 'NODE_ENV'])
+const DAEMON_PREFIX = 'COTTA_'
 
 /** Whether a variable from the user's shell is part of their setup, to carry into the daemon. */
 export function carriedVariable(name: string): boolean {
-  return !SESSION_VARIABLES.has(name) && !AGENT_SESSION_VARIABLES.has(name) && !DAEMON_VARIABLES.has(name) && !SESSION_PREFIXES.some((prefix) => name.startsWith(prefix))
+  return !SHELL_VARIABLES.has(name) && !DAEMON_VARIABLES.has(name) && !name.startsWith(DAEMON_PREFIX)
 }
 
 function carriedVariables(env: Record<string, string>): Record<string, string> {
@@ -112,11 +63,30 @@ export function userShell(env: NodeJS.ProcessEnv = process.env): string {
   return process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh'
 }
 
+/** The PATH a login starts from before the profile adds to it, as sshd and login(1) give it. */
+const LOGIN_PATH = '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+
 /**
- * Runs `shell` as a login + interactive shell and reads its whole environment, printed as JSON by this process's own
- * Node (exact for any value, multi-line included); null when it fails or prints none.
+ * What a login hands the shell, as sshd does: who and where the user is, a system PATH and the locale; nothing of the
+ * process running the detection (a terminal, an editor, a Claude Code session the install ran in).
  */
-export function probeShellEnvironment(shell: string, timeoutMs = DETECT_TIMEOUT_MS): Promise<Record<string, string> | null> {
+export function loginEnvironment(shell: string, env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  let user: { username: string; homedir: string } | null = null
+  try {
+    user = userInfo()
+  } catch {}
+  const name = env.USER || env.LOGNAME || user?.username || ''
+  const base: Record<string, string> = { HOME: env.HOME || user?.homedir || '/', USER: name, LOGNAME: name, SHELL: shell, PATH: LOGIN_PATH }
+  for (const [key, value] of Object.entries(env)) if (value && (key === 'LANG' || key.startsWith('LC_'))) base[key] = value
+  return base
+}
+
+/**
+ * Runs `shell` as a login + interactive shell, started from `base` (a fresh login's environment), and reads its whole
+ * environment, printed as JSON by this process's own Node (exact for any value, multi-line included); null when it
+ * fails or prints none.
+ */
+export function probeShellEnvironment(shell: string, timeoutMs = DETECT_TIMEOUT_MS, base: Record<string, string> = loginEnvironment(shell)): Promise<Record<string, string> | null> {
   return new Promise((resolve) => {
     // Node prints the environment as base64 JSON between markers it assembles from two arguments, so the marker never
     // appears whole in the command line (some environments keep the command line in a variable) and cannot occur in
@@ -126,7 +96,7 @@ export function probeShellEnvironment(shell: string, timeoutMs = DETECT_TIMEOUT_
     const node = `'${process.execPath.replaceAll("'", `'\\''`)}'`
     const code = 'const m=process.argv[1]+process.argv[2]+"__";process.stdout.write("\\n"+m+Buffer.from(JSON.stringify(process.env)).toString("base64")+m+"\\n")'
     const script = `${node} -e '${code}' __COTTA_ENV_ ${nonce}`
-    const child = spawn(shell, ['-l', '-i', '-c', script], { stdio: ['ignore', 'pipe', 'ignore'], detached: false })
+    const child = spawn(shell, ['-l', '-i', '-c', script], { env: base, stdio: ['ignore', 'pipe', 'ignore'], detached: false })
     let output = ''
     const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs)
     child.stdout.setEncoding('utf8')

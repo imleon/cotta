@@ -25,9 +25,10 @@ import {
 const HELP = `Usage: cotta <command> [options]
 
 Commands:
-  start [-f|--foreground] [--reconfigure-github]   Start the server (background by default)
+  start [-f|--foreground] [--web-sign-in]          Start the server (background by default); --web-sign-in sets up
+                                                   or changes the GitHub user who may open it in a browser
   stop                                             Stop the running server
-  restart [--reconfigure-github]                   Restart the server in the background
+  restart [--web-sign-in]                          Restart the server in the background
   status [--json]                                  Show whether the server is running (--json: for clients such as Desktop)
   identity                                         Show this machine's identity fingerprint
   clients list|approve|revoke                      Manage clients trusted to use this machine
@@ -350,6 +351,8 @@ export async function main(argv: string[]): Promise<number> {
     allowPositionals: true,
     options: {
       foreground: { type: 'boolean', short: 'f' },
+      'web-sign-in': { type: 'boolean' },
+      // The earlier name of --web-sign-in.
       'reconfigure-github': { type: 'boolean' },
       yes: { type: 'boolean', short: 'y' },
       all: { type: 'boolean', short: 'a' },
@@ -368,7 +371,7 @@ export async function main(argv: string[]): Promise<number> {
     return 0
   }
   const [command] = positionals
-  const reconfigureGithub = values['reconfigure-github'] ?? false
+  const reconfigureGithub = Boolean(values['web-sign-in'] || values['reconfigure-github'])
   switch (command) {
     case 'start':
       return values.foreground ? startForeground(reconfigureGithub) : startBackground(reconfigureGithub)

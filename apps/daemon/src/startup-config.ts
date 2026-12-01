@@ -37,43 +37,29 @@ export async function ensureModelCatalog(store: SettingsStore, provider: ModelCa
 }
 
 /**
- * Ensures GitHub login config exists before the server starts. Cotta is GitHub-login-only
- * and stores config in the database (not env). On a TTY, prompt for the single allowed GitHub user and
- * persist it; without a TTY, abort with guidance. The createAuth guard is the final backstop.
- *
- * With `force`, re-run the interactive prompt even when config already exists (the
- * `cotta start --reconfigure-github` flag), pre-filling the current user so a blank answer keeps
- * it — this is also the recovery path if an operator locks themselves out of the allowlist.
+ * Browser sign-in with GitHub, for the Web UI this server serves. It is opt-in: apps reach a machine as trusted
+ * clients with their own keys, so a server with no allowed GitHub user simply refuses browser logins and starts
+ * without asking anything. `force` (`cotta start --web-sign-in`) sets it up or changes the user, pre-filling the
+ * current one so a blank answer keeps it; it is also the recovery path if an operator locks themselves out.
+ * Only a stored config that is no longer valid (more than one user) still asks without being told to.
  */
 export async function ensureGithubConfig(store: SettingsStore, opts: { force?: boolean; prompt?: Prompt; isTTY?: boolean } = {}): Promise<void> {
   const existing = loadGithubConfig(store)
   const validUser = isSingleUser(existing.allowedUsers) ? existing.allowedUsers : null
-  if (!opts.force && validUser) return
+  if (!opts.force && (validUser || !existing.allowedUsers)) return
   const isTTY = opts.isTTY ?? stdin.isTTY
-  // GitHub sign-in serves only the legacy same-origin Web. A server started without a terminal (a service, Desktop's
-  // own install) runs without it; trusted clients sign in with their keys regardless.
-  if (!opts.prompt && !isTTY && !opts.force && !existing.allowedUsers) {
-    console.log(
-      'Web sign-in (GitHub) is not configured, so the browser UI served by this server accepts no logins; trusted clients such as Desktop are unaffected. Run `cotta start` in a terminal to set it up.',
-    )
-    return
-  }
   if (!opts.prompt && !isTTY) {
     console.error(
       opts.force
-        ? 'Cannot reconfigure GitHub login without an interactive terminal. Run `cotta start --reconfigure-github` from a TTY.'
-        : existing.allowedUsers && !validUser
-          ? `Stored GitHub allowed user "${existing.allowedUsers}" is invalid: Cotta now allows exactly one GitHub user. Run \`cotta start --reconfigure-github\` from an interactive terminal to fix it.`
-          : 'GitHub login is not configured. Run `cotta start` in an interactive terminal to set it up.',
+        ? 'Setting up Web sign-in needs an interactive terminal. Run `cotta start --web-sign-in` in one.'
+        : `Stored GitHub allowed user "${existing.allowedUsers}" is invalid: Cotta now allows exactly one GitHub user. Run \`cotta start --web-sign-in\` in an interactive terminal to fix it.`,
     )
     process.exit(1)
   }
   const rl = opts.prompt ? null : createInterface({ input: stdin, output: stdout })
   const prompt: Prompt = opts.prompt ?? ((question) => rl!.question(question))
   try {
-    if (!opts.force) {
-      console.log('Cotta uses GitHub sign-in restricted to a single user.\n')
-    }
+    console.log('Web sign-in lets one GitHub user open this server in a browser. Apps such as Desktop do not need it.\n')
     const allowedUser = (await prompt(`GitHub username allowed to sign in (not email)${validUser ? ` [${validUser}]` : ''}: `)).trim() || validUser || ''
     if (!allowedUser) {
       console.error('A GitHub username is required.')

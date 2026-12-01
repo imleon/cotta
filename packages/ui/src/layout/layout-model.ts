@@ -14,8 +14,11 @@ export type AreaKind = 'main' | 'tools'
 export type SessionTab = { kind: 'session'; id: string; machineId: string; projectId: string | null; sessionId: string | null }
 /** Views of the focused session's project: they follow the main area's focus. */
 export type ProjectViewTab = { kind: 'files' | 'changes'; id: string }
-/** An instance with a fixed target chosen at creation; never re-targeted by focus. `cwd` null is the machine's home. */
-export type TerminalTab = { kind: 'terminal'; id: string; machineId: string; cwd: string | null }
+/**
+ * An instance with a fixed target chosen at creation; never re-targeted by focus. `cwd` null is the machine's home.
+ * `terminalId` is the daemon's terminal once started, so a reload reattaches to the same shell.
+ */
+export type TerminalTab = { kind: 'terminal'; id: string; machineId: string; cwd: string | null; terminalId?: string | null }
 
 export type LayoutTab = SessionTab | ProjectViewTab | TerminalTab
 export type TabKind = LayoutTab['kind']
@@ -227,12 +230,27 @@ export function mergePane(area: Area, paneId: string): Area | null {
   return root ? { ...closed, root, focusedPaneId: target.id } : null
 }
 
+/** Records the daemon terminal a terminal tab started (or null when it ended), wherever the tab is. */
+export function setTerminalId(area: Area, tabId: string, terminalId: string | null): Area {
+  const root = mapNode(area.root, (node) =>
+    node.type === 'pane' && node.tabs.some((tab) => tab.id === tabId && tab.kind === 'terminal' && tab.terminalId !== terminalId)
+      ? { ...node, tabs: node.tabs.map((tab) => (tab.id === tabId && tab.kind === 'terminal' ? { ...tab, terminalId } : tab)) }
+      : node,
+  )
+  return root && root !== area.root ? { ...area, root } : area
+}
+
+/** Every terminal tab in the area, with its pane. */
+export function terminalTabs(area: Area): Array<{ pane: PaneNode; tab: TerminalTab }> {
+  return panes(area.root).flatMap((pane) => pane.tabs.flatMap((tab) => (tab.kind === 'terminal' ? [{ pane, tab }] : [])))
+}
+
 // ---- Persistence (P4: layouts are saved locally and restored on reload) ----
 
 const tabSchema: z.ZodType<LayoutTab> = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('session'), id: z.string().min(1), machineId: z.string().min(1), projectId: z.string().nullable(), sessionId: z.string().nullable() }),
   z.strictObject({ kind: z.enum(['files', 'changes']), id: z.string().min(1) }),
-  z.strictObject({ kind: z.literal('terminal'), id: z.string().min(1), machineId: z.string().min(1), cwd: z.string().nullable() }),
+  z.strictObject({ kind: z.literal('terminal'), id: z.string().min(1), machineId: z.string().min(1), cwd: z.string().nullable(), terminalId: z.string().nullable().optional() }),
 ])
 
 const nodeSchema: z.ZodType<LayoutNode> = z.lazy(() =>

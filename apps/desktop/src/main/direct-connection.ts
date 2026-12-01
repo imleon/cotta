@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { hostname } from 'node:os'
 import { connect, type TLSSocket } from 'node:tls'
 import { clientAuthMessageText, DIRECT_PAIR_CODE_PATTERN, directPairProofText, directPairResponseSchema } from '@cotta/shared'
-import { Agent, buildConnector, fetch as undiciFetch } from 'undici'
+import { Agent, buildConnector, type Dispatcher, fetch as undiciFetch } from 'undici'
 import type { MachineAction, MachineState } from '../shared/machines.js'
 import type { ClientIdentity } from './client-identity.js'
 
@@ -77,7 +77,9 @@ export function peerFingerprint(host: string, port: number, timeoutMs = 4000): P
  * `fetch` that only talks to the certificate `fingerprint`: the check runs once TLS is up and before any request byte
  * is sent, so a token never reaches another machine. Responses are the runtime's own `Response`, like `fetch`.
  */
-export function pinnedFetch(fingerprint: string): typeof fetch & { close(): Promise<void> } {
+export type PinnedFetch = typeof fetch & { close(): Promise<void> /** For WebSockets to the same machine. */; dispatcher: Dispatcher }
+
+export function pinnedFetch(fingerprint: string): PinnedFetch {
   // No session resumption: a resumed TLS session shows no certificate to check, so every connection presents it.
   const connector = buildConnector({ rejectUnauthorized: false, maxCachedSessions: 0 })
   const agent = new Agent({
@@ -98,7 +100,7 @@ export function pinnedFetch(fingerprint: string): typeof fetch & { close(): Prom
     const noBody = response.status === 101 || response.status === 204 || response.status === 304
     return new Response(noBody ? null : (response.body as ReadableStream | null), { status: response.status, statusText: response.statusText, headers: new Headers([...response.headers]) })
   }
-  return Object.assign(pinned as typeof fetch, { close: () => agent.close() })
+  return Object.assign(pinned as typeof fetch, { close: () => agent.close(), dispatcher: agent })
 }
 
 const hmac = (code: string, text: string) => createHmac('sha256', code).update(text, 'utf8').digest('base64url')
@@ -199,7 +201,7 @@ export class DirectMachineConnection {
   private state: MachineState = { phase: 'checking' }
   private readonly listeners = new Set<(state: MachineState) => void>()
   private session: Session | null = null
-  private request: (typeof fetch & { close(): Promise<void> }) | null = null
+  private request: PinnedFetch | null = null
   private requestFingerprint: string | null = null
   private refreshing: Promise<void> | null = null
   private pairTimer: ReturnType<typeof setInterval> | null = null
@@ -234,6 +236,13 @@ export class DirectMachineConnection {
       this.requestFingerprint = pin.certificateFingerprint
     }
     return this.request
+  }
+
+  /** The pinned connection for WebSockets (terminals); one that connects nowhere until the machine is paired. */
+  dispatcher(): Dispatcher {
+    if (!this.options.saved().pin) return new Agent({ connect: (_options, callback) => callback(new Error('not paired'), null) })
+    this.transport()
+    return (this.request as PinnedFetch).dispatcher
   }
 
   private get label(): string {

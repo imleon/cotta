@@ -16,13 +16,14 @@ import { StrictMode, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { LOCAL_MACHINE_ID, type MachineSummary, machinePrefix } from '../shared/machines'
 import { AddMachine, MachineSetup, sshHost } from './machine-setup'
+import { withRelayedSockets } from './machine-socket'
 import '@cotta/ui/styles.css'
 import './desktop.css'
 
 const desktop = window.cottaDesktop
 const ADD_MACHINE = 'add'
 
-/** The Desktop host: its own history (no page URL), the window title, share pages opened in the browser, no terminal yet. */
+/** The Desktop host: its own history (no page URL), the window title, share pages opened in the browser, terminals. */
 function desktopHost(daemonUrl: string, machineVersion: string | undefined): WorkbenchHost {
   const shareUrl = (token: string) => `${daemonUrl}/share/${token}`
   return {
@@ -44,7 +45,7 @@ function desktopHost(daemonUrl: string, machineVersion: string | undefined): Wor
       preferences: () => desktop.cloudPreferences(),
       savePreferences: (preferences) => desktop.saveCloudPreferences(preferences),
     },
-    terminal: false,
+    terminal: true,
   }
 }
 
@@ -103,7 +104,7 @@ function App() {
   const scopes = useMemo(() => {
     const cache = scopeCache.current
     for (const id of cache.keys()) if (!(id in daemonUrls)) cache.delete(id)
-    for (const id of Object.keys(daemonUrls)) if (!cache.has(id)) cache.set(id, createMachineScope(id, createPrefixedTransport(machinePrefix(id))))
+    for (const id of Object.keys(daemonUrls)) if (!cache.has(id)) cache.set(id, createMachineScope(id, withRelayedSockets(createPrefixedTransport(machinePrefix(id)), id, desktop.openMachineSocket)))
     return new Map(cache)
   }, [daemonUrls])
 

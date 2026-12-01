@@ -26,6 +26,32 @@ const bridge: CottaDesktopBridge = {
   cloudSignOut: () => ipcRenderer.invoke('cloud:sign-out'),
   cloudPreferences: () => ipcRenderer.invoke('cloud:preferences'),
   saveCloudPreferences: (preferences) => ipcRenderer.invoke('cloud:save-preferences', preferences),
+  openMachineSocket(machineId, path, handlers) {
+    const { port1, port2 } = new MessageChannel()
+    ipcRenderer.postMessage('machines:socket', { machineId, path }, [port2])
+    let closed = false
+    port1.onmessage = (event) => {
+      const message = event.data as { type: string; data?: string | ArrayBuffer; code?: number; reason?: string }
+      if (message.type === 'open') handlers.onOpen()
+      else if (message.type === 'message' && message.data !== undefined) handlers.onMessage(message.data)
+      else if (message.type === 'close' && !closed) {
+        closed = true
+        port1.close()
+        handlers.onClose(message.code ?? 1006, message.reason ?? '')
+      }
+    }
+    return {
+      send: (data) => {
+        if (!closed) port1.postMessage({ type: 'send', data: String(data) })
+      },
+      close: () => {
+        if (closed) return
+        closed = true
+        port1.postMessage({ type: 'close' })
+        port1.close()
+      },
+    }
+  },
 }
 
 contextBridge.exposeInMainWorld('cottaDesktop', bridge)

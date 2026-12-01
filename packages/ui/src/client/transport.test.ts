@@ -54,17 +54,17 @@ describe('createCottaApi', () => {
     await api.interruptTurn('s/1', 'u1')
     expect(api.connectSessionEvents('s/1')).toBe(target.eventSource)
     expect(api.connectProjectFileEvents('p/1', new URLSearchParams({ file: 'a b' }))).toBe(target.eventSource)
-    expect(api.connectTerminal()).toBe(target.webSocket)
-    target.respond(Response.json({ available: true }))
-    await expect(api.fetchTerminalAvailability()).resolves.toBe(true)
+    expect(api.connectTerminal('t/1')).toBe(target.webSocket)
+    target.respond(Response.json({ terminals: [] }))
+    await expect(api.listTerminals()).resolves.toEqual([])
 
     expect(target.calls.map(({ kind, path, init }) => [kind, path, init?.method ?? null])).toEqual([
       ['fetch', '/api/sessions/s%2F1/turns', 'POST'],
       ['fetch', '/api/sessions/s%2F1/interrupt', 'POST'],
       ['eventSource', '/api/sessions/s%2F1/events', null],
       ['eventSource', '/api/projects/p%2F1/files/events?file=a+b', null],
-      ['webSocket', '/api/terminal', null],
-      ['fetch', '/api/terminal', null],
+      ['webSocket', '/api/terminals/t%2F1/socket', null],
+      ['fetch', '/api/terminals', null],
     ])
     expect(globalFetch).not.toHaveBeenCalled()
     expect(GlobalEventSource).not.toHaveBeenCalled()
@@ -76,13 +76,13 @@ describe('createCottaApi', () => {
     const second = recordingTransport()
     const firstApi = createCottaApi(first.transport)
     const secondApi = createCottaApi(second.transport)
-    second.respond(Response.json({ available: false }))
+    second.respond(Response.json({ terminals: [] }))
 
-    await expect(secondApi.fetchTerminalAvailability()).resolves.toBe(false)
+    await expect(secondApi.listTerminals()).resolves.toEqual([])
     firstApi.connectSessionEvents('s1')
 
     expect(first.calls.map((call) => call.path)).toEqual(['/api/sessions/s1/events'])
-    expect(second.calls.map((call) => call.path)).toEqual(['/api/terminal'])
+    expect(second.calls.map((call) => call.path)).toEqual(['/api/terminals'])
   })
 
   it('reports the server error message when a turn is rejected', async () => {

@@ -13,6 +13,7 @@ const terminalMocks = vi.hoisted(() => ({
     write: ReturnType<typeof vi.fn>
     dispose: ReturnType<typeof vi.fn>
     onData: ReturnType<typeof vi.fn>
+    reset: ReturnType<typeof vi.fn>
     cols: number
     rows: number
   }>,
@@ -36,6 +37,7 @@ vi.mock('@xterm/xterm', () => ({
     rows = 24
     open = vi.fn()
     write = vi.fn()
+    reset = vi.fn()
     dispose = vi.fn()
     loadAddon = vi.fn()
     onData = vi.fn().mockReturnValue({ dispose: vi.fn() })
@@ -112,14 +114,6 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-async function establishTerminal() {
-  await userEvent.click(screen.getByRole('button', { name: 'Connect' }))
-  expect(terminalMocks.sockets).toHaveLength(0)
-  await act(async () => {})
-  act(() => terminalMocks.resizeObservers.at(-1)!.callback([{ contentRect: { width: 400, height: 800 } } as ResizeObserverEntry], {} as ResizeObserver))
-  return { socket: terminalMocks.sockets.at(-1)!, terminal: terminalMocks.terminals.at(-1)! }
-}
-
 function renderPane(openFiles: ProjectFileTabs, onOpenFilesChange = vi.fn(), currentCwd: string | null = null, section: ExplorerSection = 'files') {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   render(
@@ -141,29 +135,110 @@ function renderPane(openFiles: ProjectFileTabs, onOpenFilesChange = vi.fn(), cur
   return onOpenFilesChange
 }
 
-describe('TerminalPanel', () => {
-  it('uses the top-level terminal panel container', () => {
-    render(<TerminalPanel onClose={vi.fn()} />)
+type FetchCall = { url: string; method: string; body: unknown }
 
-    expect(screen.getByLabelText('Terminal').className).toContain('terminal-panel')
-    expect(screen.getByLabelText('Terminal').id).toBe('terminal-panel')
+/** Answers the terminal routes; records every call. */
+function terminalServer(options: { terminals?: string[] } = {}) {
+  const calls: FetchCall[] = []
+  const alive = new Set(options.terminals ?? [])
+  let next = 0
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      calls.push({ url, method, body: init?.body ? JSON.parse(String(init.body)) : undefined })
+      if (url === '/api/terminals' && method === 'POST') {
+        const id = `t${++next}`
+        alive.add(id)
+        const cwd = (JSON.parse(String(init?.body)) as { cwd: string | null }).cwd ?? '/home/u'
+        return Response.json({ terminal: { id, cwd, createdAtMs: 1, attached: false } }, { status: 201 })
+      }
+      if (url === '/api/terminals') return Response.json({ terminals: [...alive].map((id) => ({ id, cwd: '/p', createdAtMs: 1, attached: false })) })
+      if (method === 'DELETE') {
+        alive.delete(url.split('/').pop() ?? '')
+        return Response.json({ ok: true })
+      }
+      return Response.json({}, { status: 404 })
+    }),
+  )
+  return { calls, alive }
+}
+
+function renderTerminal(props: Partial<Parameters<typeof TerminalPanel>[0]> = {}) {
+  const handlers = { onTerminalId: vi.fn(), onClose: vi.fn(), onConnectedChange: vi.fn() }
+  const element = (overrides: Partial<Parameters<typeof TerminalPanel>[0]> = {}) => (
+    <TerminalPanel machineId="same-origin" cwd="/p" terminalId={null} title="p" {...handlers} {...props} {...overrides} />
+  )
+  const view = render(element())
+  return { ...handlers, rerender: (overrides: Partial<Parameters<typeof TerminalPanel>[0]>) => view.rerender(element(overrides)) }
+}
+
+const lastSocket = () => terminalMocks.sockets.at(-1)!
+
+describe('a terminal tab', () => {
+  it('starts a shell in its directory the first time it is shown, and carries input and output', async () => {
+    const { calls } = terminalServer()
+    const { onTerminalId, onConnectedChange } = renderTerminal()
+    await waitFor(() => expect(terminalMocks.sockets).toHaveLength(1))
+    expect(calls[0]).toMatchObject({ url: '/api/terminals', method: 'POST', body: { cwd: '/p', cols: 80, rows: 24 } })
+    expect(onTerminalId).toHaveBeenCalledWith('t1')
+    expect(lastSocket().url).toMatch(/\/api\/terminals\/t1\/socket$/)
+
+    act(() => lastSocket().onopen?.())
+    expect(onConnectedChange).toHaveBeenCalledWith(true)
+    const terminal = terminalMocks.terminals.at(-1)!
+    const sendInput = terminal.onData.mock.calls[0]?.[0] as (data: string) => void
+    act(() => sendInput('ls\r'))
+    expect(lastSocket().send).toHaveBeenCalledWith(JSON.stringify({ type: 'input', data: 'ls\r' }))
+    const output = new TextEncoder().encode('hello').buffer
+    act(() => lastSocket().onmessage?.({ data: output } as MessageEvent))
+    expect(terminal.write).toHaveBeenCalledWith(new Uint8Array(output))
   })
 
-  it('opens idle and closes without terminating the terminal', async () => {
-    const onClose = vi.fn()
-    render(<TerminalPanel onClose={onClose} />)
-
-    const connect = screen.getByRole('button', { name: 'Connect' })
-    expect(connect).toBeTruthy()
-    expect(screen.getByText('Sandboxed Terminal')).toBeTruthy()
-    expect(screen.getByText('Checking Bubblewrap…')).toBeTruthy()
-    await waitFor(() => expect((connect as HTMLButtonElement).disabled).toBe(false))
+  it('reattaches to its shell after a reload, and only once it is shown', async () => {
+    const { calls } = terminalServer({ terminals: ['t9'] })
+    const { rerender } = renderTerminal({ terminalId: 't9', open: false })
+    await act(async () => {})
     expect(terminalMocks.sockets).toHaveLength(0)
+    rerender({ open: true })
+    await waitFor(() => expect(terminalMocks.sockets).toHaveLength(1))
+    expect(lastSocket().url).toMatch(/\/api\/terminals\/t9\/socket$/)
+    expect(calls.filter((call) => call.method === 'POST')).toEqual([])
+  })
 
+  it('offers a new shell once the shell exits', async () => {
+    terminalServer()
+    const { onTerminalId } = renderTerminal()
+    await waitFor(() => expect(terminalMocks.sockets).toHaveLength(1))
+    act(() => lastSocket().onclose?.({ code: 1000, reason: 'terminal exited' } as CloseEvent))
+    expect(onTerminalId).toHaveBeenLastCalledWith(null)
+    expect(screen.getByText('The shell exited.')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: 'Start a new shell' }))
+    await waitFor(() => expect(terminalMocks.sockets).toHaveLength(2))
+    expect(onTerminalId).toHaveBeenLastCalledWith('t2')
+  })
+
+  it('reconnects after a lost connection while the machine still has the shell, and says when it does not', async () => {
+    const { alive } = terminalServer()
+    renderTerminal()
+    await waitFor(() => expect(terminalMocks.sockets).toHaveLength(1))
+    act(() => lastSocket().onclose?.({ code: 1006, reason: '' } as CloseEvent))
+    expect(screen.getByText('The connection to the machine was lost.')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
+    expect(terminalMocks.sockets).toHaveLength(2)
+
+    alive.clear()
+    act(() => lastSocket().onclose?.({ code: 1006, reason: '' } as CloseEvent))
+    expect(await screen.findByText('This terminal has ended on the machine.')).toBeTruthy()
+  })
+
+  it('hangs up its shell when the tab is closed', async () => {
+    const { calls } = terminalServer()
+    const { onClose } = renderTerminal()
+    await waitFor(() => expect(terminalMocks.sockets).toHaveLength(1))
     await userEvent.click(screen.getByRole('button', { name: 'Close terminal' }))
-
+    expect(calls.at(-1)).toMatchObject({ url: '/api/terminals/t1', method: 'DELETE' })
     expect(onClose).toHaveBeenCalledOnce()
-    expect(globalThis.fetch).toHaveBeenCalledWith('/api/terminal')
   })
 })
 
@@ -204,215 +279,5 @@ describe('project file tabs', () => {
     expect(screen.getByLabelText('Project changes')).toBeTruthy()
     expect(await screen.findByLabelText('Branch: main')).toBeTruthy()
     expect(screen.queryByText('Directory')).toBeNull()
-  })
-
-  it('shows Bubblewrap as a warning when it is missing', async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValueOnce({ ok: true, json: async () => ({ available: false, active: false }) } as Response)
-    render(<TerminalPanel onClose={vi.fn()} />)
-
-    const connect = screen.getByRole('button', { name: 'Connect' }) as HTMLButtonElement
-    const message = await screen.findByText(/Bubblewrap isn’t installed/)
-
-    expect(screen.getByText('Bubblewrap required')).toBeTruthy()
-    expect(message.getAttribute('data-tone')).toBeNull()
-    expect(connect.disabled).toBe(true)
-    await userEvent.click(connect)
-    expect(terminalMocks.sockets).toHaveLength(0)
-  })
-
-  it.each([() => Promise.reject(new Error('offline')), () => Promise.resolve({ ok: false } as Response), () => Promise.resolve({ ok: true, json: async () => ({}) } as Response)])(
-    'shows an error when Bubblewrap availability cannot be checked',
-    async (response) => {
-      vi.mocked(globalThis.fetch).mockImplementationOnce(response)
-      render(<TerminalPanel onClose={vi.fn()} />)
-
-      const connect = screen.getByRole('button', { name: 'Connect' }) as HTMLButtonElement
-      const message = await screen.findByText('We couldn’t check Bubblewrap. Reopen Terminal and try again.')
-
-      expect(message.getAttribute('data-tone')).toBeNull()
-      expect(connect.disabled).toBe(true)
-      expect(terminalMocks.sockets).toHaveLength(0)
-    },
-  )
-
-  it('connects Terminal, forwards input and resize, writes output, and cleans up', async () => {
-    const onConnectedChange = vi.fn()
-    render(<TerminalPanel onClose={vi.fn()} onConnectedChange={onConnectedChange} />)
-
-    const { socket, terminal } = await establishTerminal()
-    expect(socket.url).toBe(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/terminal`)
-    const body = document.querySelector('.terminal-panel-header + .terminal-panel-body')
-    expect(body?.querySelector('.terminal-panel-controls + .terminal-panel-screen')).toBeTruthy()
-    act(() => socket.onopen?.())
-    expect(onConnectedChange).toHaveBeenCalledWith(true)
-    expect(socket.send).toHaveBeenCalledWith(JSON.stringify({ type: 'resize', cols: 80, rows: 24 }))
-    act(() => socket.onopen?.())
-    expect(socket.send).toHaveBeenCalledTimes(1)
-    act(() => terminal.onData.mock.calls[0][0]('pwd\r'))
-    expect(socket.send).toHaveBeenCalledWith(JSON.stringify({ type: 'input', data: 'pwd\r' }))
-    act(() => socket.onmessage?.({ data: new Uint8Array([112, 119, 100]).buffer } as MessageEvent))
-    expect(terminal.write).toHaveBeenCalledWith(new Uint8Array([112, 119, 100]))
-    expect(screen.getByLabelText('Terminal input unfocused')).toBeTruthy()
-    expect(document.querySelector('.terminal-panel-screen')?.getAttribute('data-input-focused')).toBe('false')
-
-    const mount = document.querySelector('.terminal-panel-mount')!
-    act(() => mount.dispatchEvent(new FocusEvent('focusin', { bubbles: true })))
-    expect(screen.getByLabelText('Terminal input focused')).toBeTruthy()
-    expect(document.querySelector('.terminal-panel-screen')?.getAttribute('data-input-focused')).toBe('true')
-
-    act(() => mount.dispatchEvent(new FocusEvent('focusout', { bubbles: true })))
-    expect(screen.getByLabelText('Terminal input unfocused')).toBeTruthy()
-    expect(document.querySelector('.terminal-panel-screen')?.getAttribute('data-input-focused')).toBe('false')
-
-    cleanup()
-    expect(socket.close).toHaveBeenCalledOnce()
-    expect(onConnectedChange).not.toHaveBeenCalledWith(false)
-    expect(terminal.dispose).toHaveBeenCalledOnce()
-  })
-
-  it('ignores resize observer notifications for unchanged host dimensions', async () => {
-    render(<TerminalPanel onClose={vi.fn()} />)
-    const { socket } = await establishTerminal()
-    act(() => socket.onopen?.())
-    const fitCalls = terminalMocks.fit.mock.calls.length
-
-    act(() => terminalMocks.resizeObservers.at(-1)!.callback([{ contentRect: { width: 400, height: 800 } } as ResizeObserverEntry], {} as ResizeObserver))
-
-    expect(terminalMocks.fit).toHaveBeenCalledTimes(fitCalls)
-  })
-
-  it('sends a resize after the host content box changes', async () => {
-    render(<TerminalPanel onClose={vi.fn()} />)
-    const { socket, terminal } = await establishTerminal()
-    vi.useFakeTimers()
-    try {
-      act(() => socket.onopen?.())
-      socket.send.mockClear()
-      const fitCalls = terminalMocks.fit.mock.calls.length
-      terminal.cols = 81
-
-      act(() => terminalMocks.resizeObservers.at(-1)!.callback([{ contentRect: { width: 500, height: 800 } } as ResizeObserverEntry], {} as ResizeObserver))
-      act(() => vi.runAllTimers())
-
-      expect(terminalMocks.fit).toHaveBeenCalledTimes(fitCalls + 1)
-      expect(socket.send).toHaveBeenCalledWith(JSON.stringify({ type: 'resize', cols: 81, rows: 24 }))
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('keeps the live terminal connection while hidden', async () => {
-    const onConnectedChange = vi.fn()
-    const { rerender } = render(<TerminalPanel onClose={vi.fn()} onConnectedChange={onConnectedChange} />)
-    const { socket, terminal } = await establishTerminal()
-    act(() => socket.onopen?.())
-
-    rerender(<TerminalPanel open={false} onClose={vi.fn()} onConnectedChange={onConnectedChange} />)
-
-    expect(screen.getByLabelText('Terminal').hidden).toBe(true)
-    expect(socket.close).not.toHaveBeenCalled()
-    expect(terminal.dispose).not.toHaveBeenCalled()
-    expect(terminalMocks.sockets).toHaveLength(1)
-
-    rerender(<TerminalPanel open onClose={vi.fn()} onConnectedChange={onConnectedChange} />)
-
-    expect(screen.getByLabelText('Terminal').hidden).toBe(false)
-    expect(terminalMocks.sockets).toHaveLength(1)
-    expect(onConnectedChange).toHaveBeenLastCalledWith(true)
-  })
-
-  it('terminates the global terminal and returns to Connect', async () => {
-    const onClose = vi.fn()
-    const onConnectedChange = vi.fn()
-    render(<TerminalPanel onClose={onClose} onConnectedChange={onConnectedChange} />)
-    const { socket } = await establishTerminal()
-    act(() => socket.onopen?.())
-
-    await userEvent.click(screen.getByRole('button', { name: 'Exit' }))
-
-    await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith('/api/terminal', { method: 'DELETE' }))
-    expect(onClose).not.toHaveBeenCalled()
-    expect(socket.close).not.toHaveBeenCalled()
-    expect(onConnectedChange).toHaveBeenLastCalledWith(false)
-    expect(screen.getByRole('button', { name: 'Connect' })).toBeTruthy()
-  })
-
-  it('keeps Terminal open when termination fails', async () => {
-    vi.mocked(globalThis.fetch)
-      .mockResolvedValueOnce({ ok: true, json: async () => ({ available: true, active: false }) } as Response)
-      .mockResolvedValueOnce({ ok: false } as Response)
-    render(<TerminalPanel onClose={vi.fn()} />)
-    const connect = screen.getByRole('button', { name: 'Connect' }) as HTMLButtonElement
-    await waitFor(() => expect(connect.disabled).toBe(false))
-    const { socket } = await establishTerminal()
-    act(() => socket.onopen?.())
-
-    await userEvent.click(screen.getByRole('button', { name: 'Exit' }))
-
-    expect(await screen.findByText('Could not terminate terminal.')).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Exit' })).toBeTruthy()
-  })
-
-  it('returns to Connect when the terminal exits', async () => {
-    const onConnectedChange = vi.fn()
-    render(<TerminalPanel onClose={vi.fn()} onConnectedChange={onConnectedChange} />)
-    const { socket } = await establishTerminal()
-    act(() => socket.onopen?.())
-
-    act(() => socket.onmessage?.({ data: JSON.stringify({ type: 'exit', exitCode: 0 }) } as MessageEvent))
-
-    expect(onConnectedChange).toHaveBeenLastCalledWith(false)
-    expect(screen.getByText('Terminal exited (0).')).toBeTruthy()
-    expect(screen.getByRole('button', { name: 'Connect' })).toBeTruthy()
-  })
-
-  it('returns to Connect when another client terminates the terminal', async () => {
-    const onConnectedChange = vi.fn()
-    render(<TerminalPanel onClose={vi.fn()} onConnectedChange={onConnectedChange} />)
-    const connect = screen.getByRole('button', { name: 'Connect' }) as HTMLButtonElement
-    await waitFor(() => expect(connect.disabled).toBe(false))
-    const { socket } = await establishTerminal()
-
-    act(() => socket.onclose?.({ code: 1000, reason: 'terminal terminated' } as CloseEvent))
-
-    expect(screen.getByRole('button', { name: 'Connect' })).toBeTruthy()
-    expect(screen.getByText('Terminal exited.')).toBeTruthy()
-    expect(onConnectedChange).toHaveBeenLastCalledWith(false)
-  })
-
-  it('keeps the terminal connection error after disconnect', async () => {
-    render(<TerminalPanel onClose={vi.fn()} />)
-    const connect = screen.getByRole('button', { name: 'Connect' }) as HTMLButtonElement
-    await waitFor(() => expect(connect.disabled).toBe(false))
-    const { socket } = await establishTerminal()
-
-    act(() => socket.onerror?.())
-
-    const message = await screen.findByText('Terminal connection failed.')
-    expect(screen.getByText('Terminal disconnected')).toBeTruthy()
-    expect(message.getAttribute('data-tone')).toBeNull()
-  })
-
-  it('shows the server close reason after disconnect', async () => {
-    render(<TerminalPanel onClose={vi.fn()} />)
-    const connect = screen.getByRole('button', { name: 'Connect' }) as HTMLButtonElement
-    await waitFor(() => expect(connect.disabled).toBe(false))
-    const { socket } = await establishTerminal()
-
-    act(() => socket.onclose?.({ code: 1011, reason: 'terminal unavailable' } as CloseEvent))
-
-    expect(screen.getByText('terminal unavailable')).toBeTruthy()
-  })
-
-  it('ignores errors from a disposed terminal socket', async () => {
-    render(<TerminalPanel onClose={vi.fn()} />)
-    const connect = screen.getByRole('button', { name: 'Connect' }) as HTMLButtonElement
-    await waitFor(() => expect(connect.disabled).toBe(false))
-    const { socket } = await establishTerminal()
-
-    cleanup()
-    act(() => socket.onerror?.())
-
-    expect(screen.queryByText('Terminal connection failed.')).toBeNull()
   })
 })

@@ -3,6 +3,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { useEffect } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { CottaApi } from '../api'
 import { type Area, addTab, createArea, focusedPane, paneCount, panes } from '../layout/layout-model'
 import { ToolsArea } from './tools-area'
 
@@ -26,7 +27,9 @@ vi.mock('./terminal-panel', () => ({
       </button>
     )
   },
+  terminalTitle: (cwd: string | null) => cwd ?? '~',
 }))
+const scope = { machineId: 'm1', api: {} as CottaApi }
 
 afterEach(cleanup)
 
@@ -42,17 +45,30 @@ function toolsArea(): Area {
   return addTab(changes, changes.focusedPaneId, { kind: 'terminal', id: 'term', machineId: 'm1', cwd: null }) ?? changes
 }
 
+const onCloseTab = vi.fn()
+
 function renderTools(area: Area, visible = true) {
   const onAreaChange = vi.fn()
-  const view = render(<ToolsArea area={area} onAreaChange={onAreaChange} visible={visible} project={{ projectId: 'p1', currentCwd: null }} onTerminalConnectedChange={vi.fn()} />)
-  return { onAreaChange, view }
+  const view = render(
+    <ToolsArea
+      area={area}
+      onAreaChange={onAreaChange}
+      visible={visible}
+      project={{ scope, projectId: 'p1', currentCwd: null }}
+      onTerminalConnectedChange={vi.fn()}
+      onTerminalIdChange={vi.fn()}
+      onCloseTab={onCloseTab}
+    />,
+  )
+  return { onAreaChange, onCloseTab, view }
 }
 
 describe('ToolsArea', () => {
   it('keeps every tab mounted and marks only the active one as live', () => {
     renderTools(toolsArea())
 
-    expect(screen.getByRole('tab', { name: 'Terminal' }).getAttribute('aria-selected')).toBe('true')
+    // A terminal tab is named after its directory (and its machine, when there are several).
+    expect(screen.getByRole('tab', { name: '~' }).getAttribute('aria-selected')).toBe('true')
     expect(screen.getByRole('button', { name: 'terminal', hidden: true }).getAttribute('data-open')).toBe('true')
     // Hidden tabs stay mounted (their state survives) but pause their subscriptions.
     expect(screen.getByLabelText('explorer files', { selector: 'output' }).getAttribute('data-active')).toBe('false')
@@ -72,8 +88,7 @@ describe('ToolsArea', () => {
     expect(focusedPane(onAreaChange.mock.calls.at(-1)?.[0] as Area).activeTabId).toBe('changes')
 
     fireEvent.click(screen.getByRole('button', { name: 'terminal', hidden: true }))
-    const closed = onAreaChange.mock.calls.at(-1)?.[0] as Area
-    expect(focusedPane(closed).tabs.map((tab) => tab.kind)).toEqual(['files', 'changes'])
+    expect(onCloseTab).toHaveBeenCalledWith('term')
   })
 
   it('moves the terminal into its own pane and back without reconnecting it', () => {
@@ -83,7 +98,17 @@ describe('ToolsArea', () => {
     const onAreaChange = vi.fn((next: Area | null) => {
       if (next) area = next
     })
-    const tools = () => <ToolsArea area={area} onAreaChange={onAreaChange} visible project={{ projectId: 'p1', currentCwd: null }} onTerminalConnectedChange={vi.fn()} />
+    const tools = () => (
+      <ToolsArea
+        area={area}
+        onAreaChange={onAreaChange}
+        visible
+        project={{ scope, projectId: 'p1', currentCwd: null }}
+        onTerminalConnectedChange={vi.fn()}
+        onTerminalIdChange={vi.fn()}
+        onCloseTab={onCloseTab}
+      />
+    )
     const view = render(tools())
 
     fireEvent.click(screen.getByRole('button', { name: 'Move tab to a pane below' }))
@@ -102,7 +127,9 @@ describe('ToolsArea', () => {
     terminalLife.mounts = 0
     terminalLife.unmounts = 0
     const area = toolsArea()
-    const tools = (projectId: string) => <ToolsArea area={area} onAreaChange={vi.fn()} visible project={{ projectId, currentCwd: null }} onTerminalConnectedChange={vi.fn()} />
+    const tools = (projectId: string) => (
+      <ToolsArea area={area} onAreaChange={vi.fn()} visible project={{ scope, projectId, currentCwd: null }} onTerminalConnectedChange={vi.fn()} onTerminalIdChange={vi.fn()} onCloseTab={vi.fn()} />
+    )
     const view = render(tools('p1'))
     view.rerender(tools('p2'))
 

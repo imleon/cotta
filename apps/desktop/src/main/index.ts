@@ -10,6 +10,7 @@ import { CloudAccount, DEFAULT_CLOUD_URL } from './cloud-account.js'
 import { createDaemonCli, MachineConnection } from './machine-connection.js'
 import { MachineDirectory } from './machine-directory.js'
 import { createMachineProxy } from './machine-proxy.js'
+import { relayMachineSocket } from './machine-socket.js'
 import { DIAGNOSE_COMMAND, installCommand } from './ssh.js'
 
 // The page and the machines it talks to share one privileged origin, cotta://app: the page's files, and
@@ -162,6 +163,12 @@ app.whenReady().then(() => {
   ipcMain.handle('machines:add-ssh', (_event, destination: string) => machines.addSsh(String(destination)))
   ipcMain.handle('machines:add-direct', (_event, address: string) => machines.addDirect(String(address)))
   ipcMain.handle('machines:remove', (_event, id: string) => machines.remove(String(id)))
+  // A terminal's WebSocket, relayed over the MessagePort the page sends with the request.
+  ipcMain.on('machines:socket', (event, request: { machineId?: unknown; path?: unknown }) => {
+    const port = event.ports[0]
+    if (!port) return
+    void relayMachineSocket(machines.get(String(request?.machineId)), String(request?.path), port)
+  })
   ipcMain.handle('open-external', (_event, url: string) => {
     if (typeof url === 'string' && /^https?:\/\//.test(url)) return shell.openExternal(url)
   })

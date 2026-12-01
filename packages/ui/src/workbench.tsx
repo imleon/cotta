@@ -34,6 +34,7 @@ import { SessionSearchDialog } from './app/session-search-dialog'
 import { SettingsPage } from './app/settings-page'
 import { ShareManagementPanel } from './app/share-management-panel'
 import { mostUrgentTabStatus } from './app/tab-status'
+import { terminalTitle } from './app/terminal-panel'
 import { TOOLS_TAB_LABEL, ToolsArea, ToolsTabIcon } from './app/tools-area'
 import type { ToastState } from './app/turn-composer'
 import { WorkspacePaneToggleIcon } from './app/workspace-panel'
@@ -59,7 +60,9 @@ import {
   type SessionTab,
   type SplitSide,
   setSplitSizes,
+  setTerminalId,
   splitPane,
+  terminalTabs,
 } from './layout/layout-model'
 import { readWorkbenchLayout, writeWorkbenchLayout } from './layout/layout-storage'
 import { type DraggedSession, type DropZone, PaneDropTarget } from './layout/session-drag'
@@ -147,13 +150,14 @@ function withoutTerminals(area: Area): Area | null {
  * The tab's remembered tools area, or Files and Changes. Opening the page with `?terminal=1` also shows the machine
  * terminal, added to the focused tools pane when the remembered layout has none.
  */
+function defaultToolsArea(): Area {
+  const files = createArea('tools', { kind: 'files', id: 'files' })
+  const withChanges = addTab(files, files.focusedPaneId, { kind: 'changes', id: 'changes' }) ?? files
+  return activateTab(withChanges, withChanges.focusedPaneId, 'files')
+}
+
 function initialToolsArea(stored: Area | null, withTerminal: boolean, terminalAvailable: boolean, machineId: string): Area {
-  let area = stored && !terminalAvailable ? withoutTerminals(stored) : stored
-  if (!area) {
-    const files = createArea('tools', { kind: 'files', id: 'files' })
-    const withChanges = addTab(files, files.focusedPaneId, { kind: 'changes', id: 'changes' }) ?? files
-    area = activateTab(withChanges, withChanges.focusedPaneId, 'files')
-  }
+  const area = (stored && !terminalAvailable ? withoutTerminals(stored) : stored) ?? defaultToolsArea()
   if (!withTerminal) return area
   const terminalPane = panes(area.root).find((pane) => pane.tabs.some((tab) => tab.kind === 'terminal'))
   if (terminalPane) {
@@ -449,25 +453,45 @@ export function WorkspaceShell() {
     setActiveAppNav('chat')
   }
 
-  /** The machine terminal is a single tools tab; opening it again just shows it. */
-  function openTerminal() {
-    if (!host.terminal) return
+  /** Shows the tools area with one of its tabs. */
+  function revealTools() {
     setActiveAppNav('chat')
-    setToolsArea((current) => {
-      const existing = panes(current.root)
-        .flatMap((pane) => pane.tabs.map((tab) => ({ pane, tab })))
-        .find(({ tab }) => tab.kind === 'terminal')
-      if (existing) return activateTab({ ...current, focusedPaneId: existing.pane.id }, existing.pane.id, existing.tab.id)
-      return addTab(current, current.focusedPaneId, { kind: 'terminal', id: 'machine-terminal', machineId: ownMachineId, cwd: null }) ?? current
-    })
     setToolsOpen(true)
     setToolsOverlayOpen(true)
   }
 
+  /** Opens a new terminal tab on a machine, in a directory (its home when null); every call is another shell. */
+  function openTerminal(onMachineId: string, cwd: string | null) {
+    if (!host.terminal) return
+    setToolsArea((current) => addTab(current, current.focusedPaneId, { kind: 'terminal', id: defaultIdFactory(), machineId: onMachineId, cwd, terminalId: null }) ?? current)
+    revealTools()
+  }
+
+  /** The sidebar's Terminal entry: shows the latest terminal tab, or opens one where the focused session works. */
   function toggleTerminal() {
-    if (!terminalShown) openTerminal()
-    else if (toolsMode === 'rail') setToolsOverlayOpen(false)
-    else setToolsOpen(false)
+    if (terminalShown) {
+      if (toolsMode === 'rail') setToolsOverlayOpen(false)
+      else setToolsOpen(false)
+      return
+    }
+    const latest = terminalTabs(toolsArea).at(-1)
+    if (!latest) return openTerminal(machineId, selectedSession?.currentCwd ?? selectedProject?.path ?? null)
+    setToolsArea((current) => activateTab(focusPane(current, latest.pane.id), latest.pane.id, latest.tab.id))
+    revealTools()
+  }
+
+  /** Closes a tools tab wherever it is now; closing the last one leaves Files and Changes for next time. */
+  function closeToolsTab(tabId: string) {
+    let closedLast = false
+    setToolsArea((current) => {
+      const pane = panes(current.root).find((candidate) => candidate.tabs.some((tab) => tab.id === tabId))
+      if (!pane) return current
+      const next = closeTab(current, pane.id, tabId)
+      if (next) return next
+      closedLast = true
+      return defaultToolsArea()
+    })
+    if (closedLast) setToolsOpen(false)
   }
 
   /** The main-area header control: docked, it opens or closes the tools area; as an icon bar, it opens or closes the overlay. */
@@ -1201,6 +1225,7 @@ export function WorkspaceShell() {
               onView={callbacks.onView}
               handleRef={callbacks.handleRef}
               onOpenMachine={directory.onOpenMachine ? () => directory.onOpenMachine?.(machine.id) : undefined}
+              onOpenTerminal={host.terminal ? (cwd) => openTerminal(machine.id, cwd) : undefined}
             />
           </MachineScopeProvider>
         )
@@ -1318,8 +1343,8 @@ export function WorkspaceShell() {
                         key={tab.id}
                         type="button"
                         className="tools-rail-button"
-                        aria-label={TOOLS_TAB_LABEL[tab.kind]}
-                        title={TOOLS_TAB_LABEL[tab.kind]}
+                        aria-label={tab.kind === 'terminal' ? `Terminal ${terminalTitle(tab.cwd, null)}` : TOOLS_TAB_LABEL[tab.kind]}
+                        title={tab.kind === 'terminal' ? `Terminal ${tab.cwd ?? '~'}` : TOOLS_TAB_LABEL[tab.kind]}
                         aria-pressed={pressed}
                         onClick={() => (pressed ? setToolsOverlayOpen(false) : showToolsTab(pane.id, tab.id))}
                       >
@@ -1341,20 +1366,25 @@ export function WorkspaceShell() {
                 id: 'tools',
                 // Files and Changes follow the focused pane, so they belong to the selection's machine; keyed by
                 // machine because their queries are bound to the cache they first rendered with.
-                content: selectedScope ? (
-                  <MachineScopeProvider key={machineId} scope={selectedScope}>
-                    <ToolsArea
-                      area={toolsArea}
-                      onAreaChange={(next) => {
-                        if (next) setToolsArea(next)
-                        else setToolsOpen(false)
-                      }}
-                      visible={toolsShown}
-                      project={{ projectId: selectedProjectId, projectName: selectedProject?.name, currentCwd: selectedSession?.currentCwd ?? selectedProject?.path ?? null }}
-                      onTerminalConnectedChange={setTerminalConnected}
-                    />
-                  </MachineScopeProvider>
-                ) : null,
+                content: (
+                  <ToolsArea
+                    area={toolsArea}
+                    onAreaChange={(next) => {
+                      if (next) setToolsArea(next)
+                      else setToolsOpen(false)
+                    }}
+                    visible={toolsShown}
+                    project={{
+                      scope: selectedScope ?? null,
+                      projectId: selectedProjectId,
+                      projectName: selectedProject?.name,
+                      currentCwd: selectedSession?.currentCwd ?? selectedProject?.path ?? null,
+                    }}
+                    onTerminalConnectedChange={setTerminalConnected}
+                    onTerminalIdChange={(tabId, terminalId) => setToolsArea((current) => setTerminalId(current, tabId, terminalId))}
+                    onCloseTab={closeToolsTab}
+                  />
+                ),
               },
             ]}
           />

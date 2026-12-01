@@ -2060,3 +2060,21 @@ export const turnSubmissionStatusResponseSchema = z.object({
   outcome: z.enum(['success', 'error']).optional(),
 })
 export type TurnSubmissionStatusResponse = z.infer<typeof turnSubmissionStatusResponseSchema>
+
+/** A terminal on a machine (stage 4, step 6): a shell started in `cwd`, kept by the daemon under `id`. */
+export const terminalInfoSchema = z.object({ id: z.string(), cwd: z.string(), createdAtMs: z.number(), attached: z.boolean() })
+export type TerminalInfo = z.infer<typeof terminalInfoSchema>
+export const terminalsResponseSchema = z.object({ terminals: z.array(terminalInfoSchema) })
+export const terminalCreateResponseSchema = z.object({ terminal: terminalInfoSchema })
+
+/** One directory on a machine and its subdirectories, for choosing where a first session starts. */
+export const directoryListingSchema = z.object({
+  path: z.string(),
+  parent: z.string().nullable(),
+  home: z.string(),
+  projectId: z.string(),
+  usable: z.boolean(),
+  directories: z.array(z.object({ name: z.string(), path: z.string(), hidden: z.boolean() })),
+  truncated: z.boolean(),
+})
+export type DirectoryListing = z.infer<typeof directoryListingSchema>

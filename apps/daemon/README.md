@@ -23,24 +23,22 @@ prebuilt binaries.
 
 ## First run
 
-Run `cotta start` in an interactive terminal. On first launch it prompts for the single GitHub
-username allowed to sign in, stores it (in the local database, not env), then starts the server in
-the background:
+Start the server in the background:
 
 ```bash
 cotta start
 ```
 
-When it prints `Cotta started at http://127.0.0.1:3000`, open that URL, sign in via the
-GitHub device flow, and you're in.
-
-To change the allowed user later, either use **Settings → Change account** in the UI,
-or restart with:
+Apps such as Cotta Desktop connect with their own keys and need nothing more. To also open this
+server in a browser, set up Web sign-in once: it asks for the single GitHub username allowed to
+sign in and stores it in the local database (not env).
 
 ```bash
-cotta stop
-cotta start --reconfigure-github
+cotta start --web-sign-in
 ```
+
+Then open the URL it prints and sign in via the GitHub device flow. Run the same command again (after
+`cotta stop`) or use **Settings → Change account** in the browser UI to change the allowed user.
 
 ## Commands
 

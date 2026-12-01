@@ -124,6 +124,7 @@ export function registerProjectListRoutes(app: Hono, input: ProjectRoutesInput):
             },
             input.sessionMetadataReader,
           )
+          // The project goes with its window: a folder with no sessions yet is known only from here.
           const window: ProjectSessionsQueryResponse['sessionsByProject'][string] = selectedSessionId
             ? {
                 ...baseWindow,
@@ -131,7 +132,7 @@ export function registerProjectListRoutes(app: Hono, input: ProjectRoutesInput):
                 selectedSessionExists: selectedSessionDetail?.projectId === projectId,
                 selectedSessionDetail,
               }
-            : baseWindow
+            : { ...baseWindow, project: result.project }
           sessionsByProject[projectId] = window
         }),
       )

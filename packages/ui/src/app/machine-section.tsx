@@ -4,7 +4,8 @@ import { type MutableRefObject, useCallback, useEffect, useLayoutEffect, useRef,
 import { PaginationCursorStaleError } from '../api'
 import { type MachineStatus, useMachineApi } from '../client/machine-scope'
 import { type DraggedSession, RailPanesProvider } from '../layout/session-drag'
-import { ProjectListSkeleton, ProjectSessionRail, useProjectSessionData } from './session-history'
+import { FolderPicker } from './folder-picker'
+import { ProjectListSkeleton, ProjectSessionRail, RailActionsProvider, useProjectSessionData } from './session-history'
 import {
   acknowledgeListRefresh,
   createListVersionState,
@@ -87,6 +88,8 @@ export type MachineSectionProps = {
   onView(view: MachineSelectionView | null): void
   handleRef(handle: MachineSectionHandle | null): void
   onOpenMachine?: () => void
+  /** Opens a terminal on this machine in a directory (null: home); absent when the host has no terminals. */
+  onOpenTerminal?: (cwd: string | null) => void
 }
 
 const STATUS_LABEL: Record<MachineStatus, string> = { online: 'Online', connecting: 'Connecting', offline: 'Disconnected', attention: 'Needs attention' }
@@ -119,6 +122,7 @@ export function MachineSection(props: MachineSectionProps) {
   const { projectsQuery, projectList, selectedProjectSessionsQuery } = useProjectSessionData({ selectedProjectId, selectedSessionId })
   const sessionPins = useQuery({ queryKey: sessionQueryKeys.sessionPins, queryFn: api.fetchSessionPins, retry: false })
   const [expanded, setExpanded] = useState(true)
+  const [pickingFolder, setPickingFolder] = useState(false)
   const [refreshingLists, setRefreshingLists] = useState(false)
   const [listUpdatesReconnecting, setListUpdatesReconnecting] = useState(false)
   const [visibleSessionStates, setVisibleSessionStates] = useState<Record<string, { generation: number; loading: boolean; error: boolean }>>({})
@@ -456,7 +460,23 @@ export function MachineSection(props: MachineSectionProps) {
     canOpenInSplit: props.panes.canOpenInSplit,
     openInSplit: (session: DraggedSession) => props.panes.openInSplit({ ...session, machineId: machine.id }),
   }
-  const content = <RailPanesProvider value={railPanes}>{rail}</RailPanesProvider>
+  const railActions = { openTerminal: props.onOpenTerminal, startInFolder: () => setPickingFolder(true) }
+  const content = (
+    <RailPanesProvider value={railPanes}>
+      <RailActionsProvider value={railActions}>{rail}</RailActionsProvider>
+      {pickingFolder ? (
+        <FolderPicker
+          machineLabel={props.showHeader ? machine.label : null}
+          onClose={() => setPickingFolder(false)}
+          onPick={(folder) => {
+            setPickingFolder(false)
+            // A folder with no sessions is an empty project on the daemon; its first session is drafted in the pane.
+            props.onSelectProject(folder.projectId)
+          }}
+        />
+      ) : null}
+    </RailPanesProvider>
+  )
   if (!props.showHeader) return content
   return (
     <div className="machine-node" data-selected={isSelected ? 'true' : undefined}>
@@ -473,6 +493,11 @@ export function MachineSection(props: MachineSectionProps) {
           <span className="machine-node-label">{machine.label}</span>
           <span className="sr-only">, {STATUS_LABEL[machine.status]}</span>
         </button>
+        {props.onOpenTerminal ? (
+          <button type="button" className="machine-node-action" data-quiet="true" onClick={() => props.onOpenTerminal?.(null)} title={`Open a terminal on ${machine.label}`}>
+            Terminal
+          </button>
+        ) : null}
         {props.onOpenMachine ? (
           <button type="button" className="machine-node-action" data-quiet={machine.status === 'online' ? 'true' : undefined} onClick={props.onOpenMachine}>
             Details

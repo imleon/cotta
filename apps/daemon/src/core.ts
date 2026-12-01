@@ -61,7 +61,7 @@ export async function closeServerResources(input: {
   cottaDb: { close(): void }
   projectFilesWatcherRegistry?: { close(): void }
   sessionWatcherRegistry?: { close(): void }
-  terminalRegistry?: { close(): void }
+  terminalRegistry?: { closeAll(): void }
   remoteBotManager?: { close(): void | Promise<void> }
 }): Promise<void> {
   await input.liveTurnManager.closeAll()
@@ -69,7 +69,7 @@ export async function closeServerResources(input: {
   input.indexChangeNotifier.close()
   input.projectFilesWatcherRegistry?.close()
   input.sessionWatcherRegistry?.close()
-  input.terminalRegistry?.close()
+  input.terminalRegistry?.closeAll()
   try {
     try {
       await input.remoteBotManager?.close()

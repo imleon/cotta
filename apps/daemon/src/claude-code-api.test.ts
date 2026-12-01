@@ -141,3 +141,16 @@ describe('createClaudeCodeApi', () => {
     await expect(api.deleteSession('project', sessionId)).resolves.toBe(false)
   })
 })
+
+describe('a folder with no sessions yet', () => {
+  it('is an empty project, so a first session can start there', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cotta-new-project-'))
+    const api = createClaudeCodeApi()
+    const projectId = projectIdFromPath(dir)
+    expect(await api.getProject(projectId)).toMatchObject({ id: projectId, path: dir })
+    expect(await api.listProjectSessions(projectId)).toMatchObject({ project: { id: projectId, path: dir }, sessions: [], hasMore: false })
+    expect(await api.getProject(projectIdFromPath(join(dir, 'missing')))).toBeNull()
+    expect(await api.getProject(projectIdFromPath('relative/dir'))).toBeNull()
+    await rm(dir, { recursive: true })
+  })
+})

@@ -10,16 +10,24 @@ type Props = {
   connectWithoutSsh?: () => void
   /** Shown over the workbench: back to it. */
   done?: () => void
+  /** An account machine with a direct address: pair this app with it there. */
+  pair?: () => void
+  /** Add the machine another way (over SSH, or at an address the user enters). */
+  addMachine?: () => void
 }
 
 /** One screen per setup step of a machine's Cotta daemon, with the step's action. */
-export function MachineSetup({ machine, act, remove, openExternal, connectWithoutSsh, done }: Props) {
+export function MachineSetup({ machine, act, remove, openExternal, connectWithoutSsh, done, pair, addMachine }: Props) {
   const name = machine.kind === 'local' ? 'this Mac' : machine.label
   return (
     <main className="desktop-setup">
       <section className="desktop-setup-card" aria-live="polite">
         <h1>Cotta on {machine.kind === 'local' ? 'this Mac' : <span className="mono-title">{machine.label}</span>}</h1>
-        <Step state={machine.state} name={name} remote={machine.kind === 'ssh'} act={act} openExternal={openExternal} />
+        {machine.state.phase === 'unpaired' ? (
+          <Unpaired state={machine.state} name={name} pair={pair} addMachine={addMachine} />
+        ) : (
+          <Step state={machine.state} name={name} remote={machine.kind === 'ssh'} act={act} openExternal={openExternal} />
+        )}
         {machine.kind === 'direct' && machine.address && machine.state.phase !== 'awaiting_connect' ? (
           <>
             <p className="muted">
@@ -50,6 +58,41 @@ export function MachineSetup({ machine, act, remove, openExternal, connectWithou
         ) : null}
       </section>
     </main>
+  )
+}
+
+/** A machine on the user's account that this app has not paired with yet. */
+function Unpaired({ state, name, pair, addMachine }: { state: Extract<MachineState, { phase: 'unpaired' }>; name: string; pair?: () => void; addMachine?: () => void }) {
+  return (
+    <>
+      <p>
+        {name} is on your Cotta account{state.online ? '' : ' (not seen recently)'}, but this app is not paired with it yet. Pairing needs one command on {name}, so that only you can let an app in.
+      </p>
+      {state.address ? (
+        <>
+          <p className="muted">
+            It accepts direct connections at <span className="mono">{state.address}</span>.
+          </p>
+          <div className="actions">
+            <button type="button" onClick={pair}>
+              Pair with {name}
+            </button>
+            <button type="button" className="secondary" onClick={addMachine}>
+              Add another way
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <p className="muted">
+            It does not accept direct connections. Add it over SSH, or run <code>cotta connect</code> on it and connect without SSH.
+          </p>
+          <button type="button" onClick={addMachine}>
+            Add {name}
+          </button>
+        </>
+      )}
+    </>
   )
 }
 

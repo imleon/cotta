@@ -153,6 +153,15 @@ function App() {
     <MachineSetup
       machine={machine}
       done={overlay ? () => setOpened(null) : undefined}
+      pair={
+        machine.state.phase === 'unpaired' && machine.state.address
+          ? async () => {
+              const result = await desktop.addDirectMachine(machine.state.phase === 'unpaired' ? (machine.state.address ?? '') : '')
+              if ('id' in result) setOpened(result.id)
+            }
+          : undefined
+      }
+      addMachine={() => setOpened(ADD_MACHINE)}
       act={(action) => void desktop.machineAction(machine.id, action)}
       remove={() => {
         void desktop.removeMachine(machine.id)

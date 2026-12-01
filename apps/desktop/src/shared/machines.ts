@@ -39,12 +39,18 @@ export type MachineState =
   | { phase: 'reconnecting'; message: string; retryAtMs: number }
   /** `details`: what the machine said about it (service status, the daemon's last log lines). */
   | { phase: 'error'; message: string; details?: string }
+  /**
+   * On the user's Cotta account but not paired with this app (a new install, another Mac). `address`: where it accepts
+   * direct connections (`host:port`), null when it has none; `online`: it sent a heartbeat recently.
+   */
+  | { phase: 'unpaired'; address: string | null; online: boolean }
 
 export type MachineAction = 'retry' | 'trust_host' | 'install' | 'start' | 'register' | 'cancel_register' | 'new_code'
 
 export type MachineSummary = {
   id: string
-  kind: 'local' | 'ssh' | 'direct'
+  /** `account`: on the user's Cotta account, not added to this app yet (see the `unpaired` phase). */
+  kind: 'local' | 'ssh' | 'direct' | 'account'
   /** What the user calls it: "This Mac", the SSH destination; a direct machine's name (or its address until known). */
   label: string
   /** Direct machines: where this app reaches it now (`host:port`), which follows the machine when it moves. */

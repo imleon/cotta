@@ -27,6 +27,14 @@ export type MachineDirectoryOptions = {
 type Connection = MachineConnection | DirectMachineConnection
 type Entry = { summary: () => Omit<MachineSummary, 'state'>; connection: Connection; close(): void }
 
+/** An account machine's direct address as `host:port`, or null when it has none. */
+function directAddressOf(machine: CloudMachine): string | null {
+  const address = machine.addresses[0]
+  if (!address) return null
+  const url = new URL(address.url)
+  return `${url.hostname.replace(/^\[|\]$/g, '')}:${Number(url.port) || 443}`
+}
+
 /** The account's record of a paired machine: same machine key. */
 function cloudRecordFor(machines: readonly CloudMachine[], pin: DirectPin): CloudMachine | undefined {
   return machines.find((machine) => machine.fingerprint === pin.machineFingerprint)
@@ -58,6 +66,33 @@ export class MachineDirectory {
 
   /** Direct machines as saved (pin, pending code); entries read and update them here. */
   private direct = new Map<string, SavedDirectMachine>()
+  /** The user's account's machines, as last read (empty when signed out). */
+  private account: CloudMachine[] = []
+
+  /**
+   * The account's machines this app has not added: not this Mac, not an SSH or direct machine here (by machine key),
+   * and not one being paired at its address. A new install, or another Mac, shows them so each can be paired.
+   */
+  private unpaired(): MachineSummary[] {
+    const known = new Set<string>()
+    const addresses = new Set<string>()
+    for (const entry of this.entries.values()) {
+      const connection = entry.connection as Partial<Pick<MachineConnection, 'knownFingerprint'>>
+      const fingerprint = connection.knownFingerprint?.() ?? null
+      if (fingerprint) known.add(fingerprint)
+    }
+    for (const machine of this.direct.values()) {
+      if (machine.pin) known.add(machine.pin.machineFingerprint)
+      addresses.add(`${machine.host}:${machine.port}`)
+    }
+    return this.account
+      .filter((machine) => !known.has(machine.fingerprint))
+      .flatMap((machine) => {
+        const address = directAddressOf(machine)
+        if (address && addresses.has(address)) return []
+        return [{ id: `account-${machine.machineId}`, kind: 'account' as const, label: machine.name, state: { phase: 'unpaired' as const, address, online: machine.online } }]
+      })
+  }
 
   private get listFile(): string {
     return join(this.options.dataDir, 'machines.json')
@@ -187,7 +222,7 @@ export class MachineDirectory {
   }
 
   list(): MachineSummary[] {
-    return [...this.entries.values()].map((entry) => ({ ...entry.summary(), state: entry.connection.current() }))
+    return [...[...this.entries.values()].map((entry) => ({ ...entry.summary(), state: entry.connection.current() })), ...this.unpaired()]
   }
 
   get(id: string): Connection | undefined {
@@ -243,6 +278,7 @@ export class MachineDirectory {
   async syncFromCloud(): Promise<void> {
     const machines = await this.options.cloudMachines?.()
     if (!machines) return
+    this.account = machines
     for (const [id, machine] of this.direct) {
       if (!machine.pin) continue
       const record = cloudRecordFor(machines, machine.pin)
@@ -255,6 +291,13 @@ export class MachineDirectory {
       if (moved && (moved.host !== machine.host || moved.port !== machine.port)) void this.entries.get(id)?.connection.act('retry')
     }
     this.save()
+    this.emit()
+  }
+
+  /** Signed out: the account's machines are no longer listed. */
+  forgetAccount(): void {
+    if (this.account.length === 0) return
+    this.account = []
     this.emit()
   }
 

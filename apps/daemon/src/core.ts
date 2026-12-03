@@ -5,18 +5,16 @@ import { ClientAuthenticator } from './client-auth.js'
 import { type DirectAddress, readMachineRecord, startCloudHeartbeat } from './cloud-registration.js'
 import { assertNoLegacyDatabase, cottaVersion } from './cotta-home.js'
 import { createCottaDatabase } from './database.js'
-import { loadDetailTokenKey } from './detail-token.js'
 import { DirectPairing } from './direct-pairing.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
 import { LiveTurnManager } from './live-turn-manager.js'
 import { loadOrCreateMachineIdentity } from './machine-identity.js'
 import { defaultModelCatalogProvider, type ModelCatalogProvider } from './model-catalog.js'
+import { ensureModelCatalog } from './model-catalog-startup.js'
 import { ProjectFilesWatcherRegistry } from './project-files-watcher-registry.js'
 import { RawTranscriptCoordinator } from './raw-transcript-coordinator.js'
-import { RemoteBotManager } from './remote-bot-manager.js'
 import { RequestLedger } from './request-ledger.js'
 import { sessionActivity, sessionActivityVersion } from './routes/project-routes-shared.js'
-import { createRemoteBotStore } from './routes/remote-bot-routes.js'
 import { SessionContextUsageStore } from './session-context-usage-store.js'
 import { SessionPinStore } from './session-pin-store.js'
 import { SessionRawTranscriptCacheStore, TranscriptUnavailableError } from './session-raw-transcript-cache.js'
@@ -24,8 +22,6 @@ import { SessionSearchStore } from './session-search-store.js'
 import { SessionSubagentStore } from './session-subagent-store.js'
 import { SessionWatcherRegistry } from './session-watcher-registry.js'
 import { type SettingsStore, SqliteSettingsStore } from './settings-store.js'
-import { ShareStore } from './share-store.js'
-import { ensureModelCatalog } from './startup-config.js'
 import { TerminalRegistry } from './terminal-registry.js'
 import { TokenUsageStore } from './token-usage-store.js'
 import type { TranscriptIndexStore } from './transcript-index-store.js'
@@ -62,7 +58,6 @@ export async function closeServerResources(input: {
   projectFilesWatcherRegistry?: { close(): void }
   sessionWatcherRegistry?: { close(): void }
   terminalRegistry?: { closeAll(): void }
-  remoteBotManager?: { close(): void | Promise<void> }
 }): Promise<void> {
   await input.liveTurnManager.closeAll()
   input.unsubscribeRegistry?.()
@@ -72,13 +67,9 @@ export async function closeServerResources(input: {
   input.terminalRegistry?.closeAll()
   try {
     try {
-      await input.remoteBotManager?.close()
+      await input.claudeSessionRegistry?.close()
     } finally {
-      try {
-        await input.claudeSessionRegistry?.close()
-      } finally {
-        await input.rawTranscriptCoordinator.close()
-      }
+      await input.rawTranscriptCoordinator.close()
     }
   } finally {
     input.turnMetaStore.close()
@@ -173,14 +164,14 @@ export function subscribeCliSessionOwnership({
 export type CreateCottaCoreOptions = {
   /**
    * Runs once the settings store is open and before model catalog checks or transcript indexing start.
-   * Interactive host setup (e.g. the legacy GitHub login prompt) belongs here so it never races indexing output.
+   * Host setup that must finish before indexing starts belongs here so it never races indexing output.
    */
   onSettingsReady?: (settingsStore: SettingsStore) => Promise<void>
 }
 
 /**
  * The local execution and data core: database, stores, transcript indexing, the live Claude Code runtime,
- * watchers, terminals and the remote bot manager. It owns every long-lived resource and releases them
+ * watchers and terminals. It owns every long-lived resource and releases them
  * through `close()`. It does not know about HTTP hosting, authentication or the web UI, so a different
  * host (the future daemon API, tests) can assemble it without creating a second runtime or store.
  */
@@ -193,8 +184,6 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
   const catalogProvider: ModelCatalogProvider = defaultModelCatalogProvider
   await options.onSettingsReady?.(settingsStore)
   await ensureModelCatalog(settingsStore, catalogProvider, { required: true })
-  const detailTokenKey = loadDetailTokenKey(settingsStore)
-  const shareStore = new ShareStore(cottaDb)
   const turnOptionsStore = new TurnOptionsStore(cottaDb)
   const requestLedger = new RequestLedger(cottaDb)
   requestLedger.prune()
@@ -335,14 +324,9 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     sessionSearchReady: () => rawTranscriptCoordinator.ensureReady(),
     modelCatalogProvider: catalogProvider,
     sessionWatcherRegistry,
-    detailTokenKey,
-    shareStore,
     requestLedger,
     clientAuthenticator,
   }
-  const remoteBotStore = createRemoteBotStore(cottaDb)
-  const remoteBotManager = new RemoteBotManager(remoteBotStore, projectRoutesInput)
-  await remoteBotManager.start().catch((error) => console.error('Remote bot startup failed', error))
 
   rawTranscriptCoordinator
     .ensureReady()
@@ -369,7 +353,6 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     projectFilesWatcherRegistry,
     sessionWatcherRegistry,
     terminalRegistry,
-    remoteBotManager,
   }
   let closing: Promise<void> | null = null
 
@@ -397,10 +380,6 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
       tokenUsageStore,
       tokenUsageReady: () => rawTranscriptCoordinator.ensureReady(),
       tokenUsageRefresh: () => rawTranscriptCoordinator.refreshUsageNow(),
-      remoteBotStore,
-      reconcileRemoteBots: (botId?: string) => remoteBotManager.reconcile(botId),
-      remoteBotConnectionStatus: (botId: string) => remoteBotManager.connectionStatus(botId),
-      remoteBotProjectExists: async (projectId: string) => (await claudeCodeApi.getProject(projectId)) !== null,
       terminalRegistry,
     },
     /** Releases every owned resource in the established order. Idempotent: later calls share the first close. */

@@ -10,28 +10,6 @@ permissions:
   contents: write
 
 jobs:
-  npm-package:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      # prepack builds shared + web, copies assets, and bundles the server into one ESM file.
-      # Pack from the repo root with --workspace cotta: `npm pack` inside apps/daemon fails with
-      # ENOWORKSPACES, and prepack's `--prefix ../..` builds assume this root-relative layout.
-      - name: Build npm tarball
-        run: |
-          # npm pack won't create the destination dir; make it first or it ENOENTs.
-          mkdir -p dist-release
-          npm pack --workspace cotta --pack-destination dist-release
-      - uses: actions/upload-artifact@v7
-        with:
-          name: npm-package
-          path: dist-release/*.tgz
-
   # Self-contained daemon builds (bundled Node + native node-pty), one per platform on its own runner,
   # since the native binary must match the platform and the bundled Node.
   daemon:
@@ -108,7 +86,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [npm-package, daemon, desktop]
+    needs: [daemon, desktop]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -126,7 +104,7 @@ jobs:
           # they stay out of "Latest" and don't pollute the default download.
           prerelease_flag=""
           case "$TAG" in *-*) prerelease_flag="--prerelease" ;; esac
-          gh release create "$TAG" dist-release/*.tgz dist-release/*.tar.gz dist-release/*.tar.gz.sha256 dist-release/install.sh dist-release/*.dmg \
+          gh release create "$TAG" dist-release/*.tar.gz dist-release/*.tar.gz.sha256 dist-release/install.sh dist-release/*.dmg \
             --title "$TAG" \
             --generate-notes \
             $prerelease_flag

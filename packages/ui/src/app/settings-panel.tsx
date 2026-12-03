@@ -1,10 +1,8 @@
 import {
   type AppSettings,
   type AppSettingsUpdate,
-  type AuthSessionResponse,
   type DefaultTurnOption,
   type EffortLevel,
-  isSingleUser,
   type ModelCatalogItem,
   type ModelSelection,
   matchingCatalogModel,
@@ -160,8 +158,6 @@ function ClaudeCliStatusLine() {
 
 export type SettingsPanelProps = {
   settings: AppSettings
-  authSession: AuthSessionResponse | undefined
-  onLogout: () => Promise<void>
   /**
    * Edits the account's preferences instead of this machine's settings: `settings` holds them, `save` stores them.
    * Only the preference sections show, and the default permission cannot be bypass (the cloud may not grant it).
@@ -171,7 +167,7 @@ export type SettingsPanelProps = {
   header?: ReactNode
 }
 
-export function SettingsPanel({ settings, authSession, onLogout, account, header }: SettingsPanelProps) {
+export function SettingsPanel({ settings, account, header }: SettingsPanelProps) {
   const api = useMachineApi()
   const queryClient = useQueryClient()
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(settings.defaultPermissionMode)
@@ -183,12 +179,8 @@ export function SettingsPanel({ settings, authSession, onLogout, account, header
   const [modelMenuOpen, setModelMenuOpen] = useState(false)
   const [menuModelValue, setMenuModelValue] = useState<ModelSelection | null>(null)
   const [effortMenuPosition, setEffortMenuPosition] = useState<CSSProperties>()
-  const [githubEditing, setGithubEditing] = useState(false)
-  const [githubAllowedUsers, setGithubAllowedUsers] = useState('')
-  const [githubError, setGithubError] = useState<string | null>(null)
   const permissionMenuRef = useRef<HTMLDivElement | null>(null)
   const modelMenuRef = useRef<HTMLDivElement | null>(null)
-  const githubDialogRef = useRef<HTMLDialogElement | null>(null)
   const selectedPermission = PERMISSION_MODE_OPTIONS.find((option) => option.value === permissionMode)
   const catalogModels = settings.modelCatalog?.models ?? []
   const selectedModel = matchingCatalogModel(catalogModels, model, settings)
@@ -289,45 +281,6 @@ export function SettingsPanel({ settings, authSession, onLogout, account, header
       setStatus({ message: 'Saved', tone: 'success' })
     } catch (error) {
       setStatus({ message: error instanceof Error ? error.message : String(error), tone: 'error' })
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  const githubConfigQuery = useQuery({ queryKey: ['github-config'], queryFn: api.fetchGitHubConfig, enabled: githubEditing, retry: false, gcTime: 0, staleTime: 0, refetchOnWindowFocus: false })
-  useEffect(() => {
-    if (githubEditing && githubConfigQuery.data) {
-      setGithubAllowedUsers(githubConfigQuery.data.allowedUsers)
-    }
-  }, [githubEditing, githubConfigQuery.data])
-
-  useEffect(() => {
-    const dialog = githubDialogRef.current
-    if (!dialog) return
-    if (githubEditing) {
-      if (!dialog.open) dialog.showModal()
-    } else if (dialog.open) dialog.close()
-  }, [githubEditing])
-
-  function closeGithubEditor() {
-    // Esc / backdrop must not dismiss mid-save, or a failed save would report into an unmounted dialog.
-    if (saving) return
-    setGithubError(null)
-    setGithubEditing(false)
-  }
-
-  async function saveGithub() {
-    setSaving(true)
-    setGithubError(null)
-    try {
-      await api.saveGitHubConfig({ allowedUsers: githubAllowedUsers.trim() })
-      setGithubEditing(false)
-      // When the allowed login changes the server revokes every session, so re-reading the shared auth
-      // query drives the app back to the login gate; when it doesn't, the panel stays mounted and we must
-      // clear `saving` ourselves or the whole Settings panel stays disabled.
-      await queryClient.refetchQueries({ queryKey: ['auth-session'] })
-    } catch (error) {
-      setGithubError(error instanceof Error ? error.message : String(error))
     } finally {
       setSaving(false)
     }
@@ -578,97 +531,6 @@ export function SettingsPanel({ settings, authSession, onLogout, account, header
           </form>
         )}
       </section>
-
-      {!account && authSession?.authenticated && authSession.user ? (
-        <section className="settings-group" aria-labelledby="settings-account-heading">
-          <h3 className="settings-group-title" id="settings-account-heading">
-            Account
-          </h3>
-          <div className="settings-row settings-account">
-            <div className="settings-account-profile">
-              <span className="settings-account-avatar" aria-hidden="true">
-                {authSession.user.avatarUrl ? (
-                  <img src={authSession.user.avatarUrl} alt="" />
-                ) : (
-                  <svg viewBox="0 0 20 20" aria-hidden="true">
-                    <circle cx="10" cy="7" r="3" />
-                    <path d="M4.5 17a5.5 5.5 0 0 1 11 0" />
-                  </svg>
-                )}
-              </span>
-              <div className="settings-card-copy settings-account-copy">
-                <strong>{authSession.user.name || authSession.user.login}</strong>
-                {authSession.user.name ? <span className="muted">@{authSession.user.login}</span> : null}
-              </div>
-            </div>
-            <div className="settings-card-controls settings-account-actions">
-              <button
-                type="button"
-                className="settings-logout settings-secondary"
-                onClick={() => {
-                  setGithubError(null)
-                  setGithubEditing((open) => !open)
-                }}
-              >
-                Change account
-              </button>
-              <button type="button" className="settings-logout" onClick={() => void onLogout()}>
-                Logout
-              </button>
-            </div>
-          </div>
-          {githubEditing ? (
-            // biome-ignore lint/a11y/useKeyWithClickEvents: backdrop click-to-close; keyboard closes via native dialog Escape (onCancel)
-            <dialog
-              ref={githubDialogRef}
-              className="settings-github-dialog"
-              aria-labelledby="settings-github-title"
-              onCancel={(event) => {
-                event.preventDefault()
-                closeGithubEditor()
-              }}
-              onClick={(event) => {
-                if (event.target === event.currentTarget) closeGithubEditor()
-              }}
-            >
-              <div className="settings-github-shell">
-                <div className="settings-card-copy">
-                  <h3 id="settings-github-title">Change account</h3>
-                  <p className="muted">
-                    Sign in is restricted to one GitHub user. Enter the username allowed to sign in. Changing the allowed user signs out every session on all devices — sign in again as that user.
-                  </p>
-                </div>
-                <label className="settings-github-field">
-                  Allowed user
-                  <input
-                    className="settings-text-input"
-                    placeholder="GitHub username, e.g. octocat"
-                    value={githubAllowedUsers}
-                    disabled={saving || githubConfigQuery.isFetching}
-                    onChange={(event) => setGithubAllowedUsers(event.target.value)}
-                  />
-                </label>
-                {githubConfigQuery.isError ? <p className="error-text">Failed to load current config.</p> : null}
-                {githubError ? <p className="error-text">{githubError}</p> : null}
-                {githubAllowedUsers.trim() && !isSingleUser(githubAllowedUsers) ? <p className="error-text">Enter exactly one GitHub username (no spaces or commas).</p> : null}
-                <div className="settings-github-actions">
-                  <button type="button" className="settings-logout settings-secondary" disabled={saving} onClick={closeGithubEditor}>
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    className="settings-primary-action"
-                    disabled={saving || githubConfigQuery.isFetching || githubConfigQuery.isError || !isSingleUser(githubAllowedUsers)}
-                    onClick={() => void saveGithub()}
-                  >
-                    Save
-                  </button>
-                </div>
-              </div>
-            </dialog>
-          ) : null}
-        </section>
-      ) : null}
 
       {status ? (
         <div className={`settings-toast settings-toast-${status.tone}`} role="status">

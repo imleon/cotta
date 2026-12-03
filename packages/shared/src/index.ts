@@ -122,79 +122,6 @@ export const projectsResponseSchema = z.object({
 
 export type ProjectsResponse = z.infer<typeof projectsResponseSchema>
 
-export const remotePlatformSchema = z.enum(['feishu', 'lark'])
-export type RemotePlatform = z.infer<typeof remotePlatformSchema>
-const remoteBotAppIdSchema = z
-  .string()
-  .trim()
-  .regex(/^cli_[0-9a-fA-F]{16}$/)
-
-const remoteBotScopeSchema = z
-  .object({
-    allProjects: z.boolean(),
-    projectIds: z.array(z.string().min(1)),
-  })
-  .refine(({ allProjects, projectIds }) => (allProjects ? projectIds.length === 0 : projectIds.length > 0) && new Set(projectIds).size === projectIds.length)
-
-export const remoteBotSchema = z
-  .object({
-    botId: z.string(),
-    platform: remotePlatformSchema,
-    appId: z.string(),
-    ...remoteBotScopeSchema.shape,
-    enabled: z.boolean(),
-    hasSecret: z.boolean(),
-    paired: z.boolean(),
-    pairedUserName: z.string().nullable(),
-    pairedUserAvatarUrl: z.string().nullable(),
-    connectionStatus: z.enum(['disabled', 'unpaired', 'connecting', 'connected', 'error']),
-  })
-  .refine(({ allProjects, projectIds }) => remoteBotScopeSchema.safeParse({ allProjects, projectIds }).success)
-export type RemoteBot = z.infer<typeof remoteBotSchema>
-
-export const remoteBotsResponseSchema = z.object({ bots: z.array(remoteBotSchema) })
-export type RemoteBotsResponse = z.infer<typeof remoteBotsResponseSchema>
-
-export const createRemoteBotRequestSchema = z
-  .object({
-    platform: remotePlatformSchema,
-    appId: remoteBotAppIdSchema,
-    appSecret: z.string().trim().min(1),
-    ...remoteBotScopeSchema.shape,
-    enabled: z.boolean().optional(),
-  })
-  .refine(({ allProjects, projectIds }) => remoteBotScopeSchema.safeParse({ allProjects, projectIds }).success)
-export type CreateRemoteBotRequest = z.infer<typeof createRemoteBotRequestSchema>
-
-export const updateRemoteBotRequestSchema = z
-  .object({
-    platform: remotePlatformSchema.optional(),
-    appId: remoteBotAppIdSchema.optional(),
-    appSecret: z.string().optional(),
-    allProjects: z.boolean().optional(),
-    projectIds: z.array(z.string().min(1)).optional(),
-    enabled: z.boolean().optional(),
-  })
-  .superRefine(({ allProjects, projectIds }, context) => {
-    if ((allProjects === undefined) !== (projectIds === undefined)) context.addIssue({ code: 'custom', message: 'allProjects and projectIds must be provided together' })
-    else if (allProjects !== undefined && !remoteBotScopeSchema.safeParse({ allProjects, projectIds }).success) context.addIssue({ code: 'custom', message: 'invalid project scope' })
-  })
-export type UpdateRemoteBotRequest = z.infer<typeof updateRemoteBotRequestSchema>
-
-export const remoteBotResponseSchema = z.object({ bot: remoteBotSchema })
-export type RemoteBotResponse = z.infer<typeof remoteBotResponseSchema>
-export const remoteBotBindRequestSchema = z.object({
-  chatId: z
-    .string()
-    .trim()
-    .regex(/^oc_[0-9a-zA-Z]+$/),
-})
-export type RemoteBotBindRequest = z.infer<typeof remoteBotBindRequestSchema>
-export const remoteBotResolveResponseSchema = z.object({ name: z.string(), avatarUrl: z.string().nullable() })
-export type RemoteBotResolveResponse = z.infer<typeof remoteBotResolveResponseSchema>
-export const remoteBotMutationResponseSchema = z.object({ ok: z.literal(true) })
-export type RemoteBotMutationResponse = z.infer<typeof remoteBotMutationResponseSchema>
-
 export const listVersionsEventSchema = z.object({
   epoch: z.string().uuid(),
   projectsVersion: z.number().int().nonnegative(),
@@ -284,7 +211,7 @@ export const toolApprovalRequestSchema = z.object({
 })
 export type ToolApprovalRequest = z.infer<typeof toolApprovalRequestSchema>
 
-// Shared permission/question copy derivation, used by both the Web composer and the Lark card.
+// Shared permission/question copy derivation for the composer.
 function approvalRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null
 }
@@ -896,41 +823,10 @@ export const turnSummarySchema = z.object({
   pendingBackgroundAgentCount: z.number().int().nonnegative().optional(),
   subagentCount: z.number().int().nonnegative().optional(),
   awaySummary: z.string().nullable().optional(),
-  shareEligible: z.boolean().optional(),
   messages: z.array(rawSessionMessageSchema),
 })
 
 export type TurnSummary = z.infer<typeof turnSummarySchema>
-
-/** Anonymous Turn Detail payload: a single source Turn plus the viewer-facing render context. No project/session/control identity. */
-export const detailResponseSchema = z.object({
-  turn: turnSummarySchema,
-})
-export type DetailResponse = z.infer<typeof detailResponseSchema>
-
-/** One active share in the authenticated management list. Enrichment fields are derived from the stored snapshot (and the session index for the title) — absent when unavailable. */
-export const shareSummarySchema = z.object({
-  token: z.string(),
-  projectId: z.string(),
-  sessionId: z.string(),
-  turnId: z.string(),
-  createdAtMs: z.number(),
-  sessionTitle: z.string().optional(),
-  projectName: z.string().optional(),
-  promptPreview: z.string().optional(),
-  awaySummary: z.string().optional(),
-  entrypoint: z.string().optional(),
-})
-export type ShareSummary = z.infer<typeof shareSummarySchema>
-
-export const shareListResponseSchema = z.object({
-  shares: z.array(shareSummarySchema),
-  nextCursor: z.string().nullable(),
-})
-export type ShareListResponse = z.infer<typeof shareListResponseSchema>
-
-export const createShareResponseSchema = z.object({ token: z.string() })
-export type CreateShareResponse = z.infer<typeof createShareResponseSchema>
 
 /** Extracts plain text from a raw user/assistant message's content (string, or array of blocks — text blocks only). */
 function conversationText(message: unknown): string | null {
@@ -971,196 +867,11 @@ export function projectTurnMarkdown(turn: TurnSummary): string {
   return parts.filter(Boolean).join('\n\n')
 }
 
-/** First real user prompt text of a Turn, single-lined and trimmed — the human-readable label for a share. Null when the Turn has no user prose. */
-export function turnPromptPreview(turn: TurnSummary): string | null {
-  for (const message of turn.messages) {
-    if (!isRecord(message) || message.type !== 'user') continue
-    if ('isSynthetic' in message && message.isSynthetic === true) continue
-    const text = conversationText(message)
-    if (text) return stripLocalImages(unwrapMarkdownPayloadFences(text)).replace(/\s+/g, ' ').trim() || null
-  }
-  return null
-}
-
-// --- Share snapshot pruning -------------------------------------------------
-// A shared Turn is rendered collapsed: every tool/thinking disclosure shows only its header. So the snapshot only needs
-// the fields those headers read; all bodies (file contents, command output, prompts, diffs, thinking text) are dropped.
-// This is a privacy boundary, not an optimization: whatever stays here is readable at GET /api/share/:token. Headers are
-// still rendered by the web tool views, so some fields can't be deleted — a missing shape flips a header to "ERROR" or
-// loses its path/counts. Those keep a shape-preserving placeholder instead. The parity test in apps/web asserts every
-// tool header is byte-identical before and after pruning. New tools default to the generic prune (name + title key only).
-
 /** Line count of a file blob: a trailing newline does not count as a line. */
 export function contentLineCount(value: string): number {
   if (value.length === 0) return 0
   const lines = value.split(/\r\n|\r|\n/)
   return lines.at(-1) === '' ? lines.length - 1 : lines.length
-}
-
-/** A single `+`/`-`/context line, truncated to its first character so patchLineCounts still sums +N/-M but no text leaks. */
-function prunePatchLines(lines: unknown): string[] {
-  return Array.isArray(lines) ? lines.map((line) => (typeof line === 'string' ? line.slice(0, 1) : '')) : []
-}
-
-/** Prunes one Edit/Write/overwrite structuredPatch to the shape fileMutationResult accepts, keeping only +/- counts. */
-function pruneStructuredPatch(value: unknown): Array<Record<string, unknown>> | undefined {
-  if (!Array.isArray(value)) return undefined
-  return value.map((hunk) =>
-    isRecord(hunk) ? { oldStart: hunk.oldStart, oldLines: hunk.oldLines, newStart: hunk.newStart, newLines: hunk.newLines, lines: prunePatchLines(hunk.lines) } : hunk,
-  ) as Array<Record<string, unknown>>
-}
-
-/** The input keys each tool's collapsed header reads. Everything else in `input` is body-only and dropped. */
-const SHARE_INPUT_KEYS: Record<string, string[]> = {
-  Read: ['file_path'],
-  Edit: ['file_path'],
-  Write: ['file_path', 'content'],
-  Bash: ['command', 'description', 'run_in_background', 'dangerouslyDisableSandbox'],
-  Agent: ['subagent_type', 'description'],
-  Skill: ['skill'],
-  SendMessage: ['to'],
-  AskUserQuestion: ['questions'],
-  WebFetch: ['url'],
-  WebSearch: ['query'],
-  TaskOutput: ['task_id'],
-  TaskStop: ['task_id', 'shell_id'],
-  ExitPlanMode: ['planFilePath'],
-  Glob: ['file_path', 'path', 'command', 'pattern', 'query', 'url', 'prompt', 'description'],
-  Grep: ['file_path', 'path', 'command', 'pattern', 'query', 'url', 'prompt', 'description'],
-}
-
-/**
- * Tool names whose Share header reads a toolUseResult shape, so pruneToolUseResult must keep a skeleton for them.
- * The web guardrail test cross-checks this against the tool dispatch so a new result-dependent tool can't silently
- * fall through to `{}` and flip its header to ERROR. EnterPlanMode reads only results.length, so it needs no skeleton.
- */
-export const SHARE_RESULT_SHAPE_TOOLS = ['Read', 'Edit', 'Write', 'Agent', 'SendMessage', 'WebSearch', 'TaskOutput', 'TaskStop'] as const
-
-/** Tool names the Share snapshot prunes with a per-tool input whitelist (vs. the generic toolInputSummary fallback). */
-export function shareWhitelistedTools(): string[] {
-  return Object.keys(SHARE_INPUT_KEYS)
-}
-// Fallback: a generic/unknown tool header shows toolInputSummary, which scans these keys in order then any primitive.
-const SHARE_GENERIC_INPUT_KEYS = ['file_path', 'path', 'command', 'pattern', 'query', 'url', 'prompt', 'description']
-
-/** Keeps only the AskUserQuestion `header` of each question; question/options text is body-only. */
-function pruneQuestions(value: unknown): unknown {
-  return Array.isArray(value) ? value.map((q) => (isRecord(q) ? { header: q.header } : q)) : value
-}
-
-const SHARE_PRIMITIVE = (value: unknown): boolean => typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
-
-/**
- * Prunes a non-whitelisted tool's input. An mcp__server__tool header renders no input at all, so keep nothing. Every
- * other unknown tool's header shows toolInputSummary — at most one `key: value` primitive — so keep only that one field
- * (the key toolInputSummary would pick), dropping all other arguments. A tool with no primitive field keeps nothing;
- * its generic header then previews `{}` instead of 72 chars of raw JSON, a deliberate trade of exact parity for no leak.
- */
-function pruneGenericToolInput(name: string, input: Record<string, unknown>): Record<string, unknown> {
-  if (/^mcp__/.test(name)) return {}
-  const key = SHARE_GENERIC_INPUT_KEYS.find((candidate) => SHARE_PRIMITIVE(input[candidate])) ?? Object.keys(input).find((candidate) => SHARE_PRIMITIVE(input[candidate]))
-  return key ? { [key]: input[key] } : {}
-}
-
-/** Prunes a tool_use `input` to the keys its header needs, with paths already relativized upstream. */
-function pruneToolInput(name: string, input: Record<string, unknown>): Record<string, unknown> {
-  const whitelist = SHARE_INPUT_KEYS[name]
-  if (!whitelist) return pruneGenericToolInput(name, input)
-  const next: Record<string, unknown> = {}
-  for (const key of whitelist) {
-    if (!(key in input)) continue
-    if (name === 'Write' && key === 'content') next[key] = typeof input[key] === 'string' ? '' : input[key]
-    else if (name === 'AskUserQuestion' && key === 'questions') next[key] = pruneQuestions(input[key])
-    else next[key] = input[key]
-  }
-  return next
-}
-
-/** Prunes the shared `toolUseResult` to the skeleton each header checks; drops stdout/content/prompts/answers. */
-function pruneToolUseResult(name: string, output: Record<string, unknown>): Record<string, unknown> {
-  switch (name) {
-    case 'Read':
-      return isRecord(output.file) && output.type === 'text' && typeof output.file.content === 'string'
-        ? { type: 'text', file: { filePath: output.file.filePath, content: '\n'.repeat(contentLineCount(output.file.content)) } }
-        : {}
-    case 'Edit':
-      return { structuredPatch: pruneStructuredPatch(output.structuredPatch) }
-    case 'Write':
-      return output.type === 'create' && typeof output.content === 'string'
-        ? { type: 'create', content: '\n'.repeat(contentLineCount(output.content)), structuredPatch: pruneStructuredPatch(output.structuredPatch) }
-        : { structuredPatch: pruneStructuredPatch(output.structuredPatch) }
-    case 'Agent':
-      return { isAsync: output.isAsync === true }
-    case 'SendMessage':
-      return { success: output.success }
-    case 'WebSearch':
-      return { results: Array.isArray(output.results) ? [] : output.results }
-    case 'TaskOutput':
-      // taskOutputValue requires a `task` record first; without one the live header is ERROR. Keep a timeout stub, or a
-      // well-formed stub only when the original had a valid `task`, so a malformed result stays ERROR in the snapshot too.
-      if (output.retrieval_status === 'timeout') return { retrieval_status: 'timeout', task: {} }
-      return isRecord(output.task) && typeof output.task.prompt === 'string' && typeof output.task.result === 'string' ? { task: { prompt: '', result: '' } } : {}
-    default:
-      // SendMessage/TaskStop/etc. only test presence or a boolean; an empty record preserves that without any body.
-      return {}
-  }
-}
-
-/** Maps tool_use_id → tool name across a turn, so a tool_result's result can be pruned by the tool it answers. */
-function toolNamesByUseId(messages: unknown[]): Map<string, string> {
-  const names = new Map<string, string>()
-  for (const message of messages) {
-    const content = isRecord(message) && isRecord(message.message) ? message.message.content : null
-    if (!Array.isArray(content)) continue
-    for (const block of content) if (isRecord(block) && block.type === 'tool_use' && typeof block.id === 'string' && typeof block.name === 'string') names.set(block.id, block.name)
-  }
-  return names
-}
-
-/** Shortens an assistant thinking block's text to one character: non-empty keeps coalescing/framing, but no text leaks. */
-function pruneThinkingText(text: unknown): string {
-  return typeof text === 'string' && text.length > 0 ? text.slice(0, 1) : '…'
-}
-
-/** Whether a tool_result content blob renders (mirrors the web contentBlockIsRenderable image/text rules). */
-function shareResultIsRenderable(value: unknown): boolean {
-  if (typeof value === 'string') return value.trim().length > 0
-  if (Array.isArray(value)) return value.some(shareResultIsRenderable)
-  if (!isRecord(value) || typeof value.type !== 'string') return false
-  if (value.type === 'text') return typeof value.text === 'string' && value.text.trim().length > 0
-  if (value.type !== 'image') return true
-  return isRecord(value.source) && typeof (value.source as Record<string, unknown>).data === 'string'
-}
-
-/**
- * Prunes a share snapshot in place (operate on an already-cloned Turn) to only the fields the collapsed Share headers
- * read: tool_use `input` is cut to its header keys, `toolUseResult` to a shape-preserving skeleton, thinking text to one
- * character, and tool_result `content` is dropped (Read keeps only a renderable/unsupported placeholder its header needs).
- * Top-level conversational `message.content` strings are left intact so projectTurnMarkdown export is unchanged.
- * Always-visible primary user and assistant text blocks are kept in full.
- */
-export function pruneShareSnapshot(turn: TurnSummary): void {
-  const names = toolNamesByUseId(turn.messages)
-  for (const message of turn.messages) {
-    if (!isRecord(message) || !isRecord(message.message)) continue
-    const content = message.message.content
-    if (!Array.isArray(content)) continue
-    for (const block of content) {
-      if (!isRecord(block)) continue
-      if (block.type === 'tool_use' && typeof block.name === 'string' && isRecord(block.input)) block.input = pruneToolInput(block.name, block.input)
-      else if (block.type === 'thinking') block.thinking = pruneThinkingText(block.thinking)
-      else if (block.type === 'tool_result') {
-        const name = typeof block.tool_use_id === 'string' ? names.get(block.tool_use_id) : undefined
-        if (name && isRecord(timelineToolUseResult(message))) {
-          const pruned = pruneToolUseResult(name, timelineToolUseResult(message) as Record<string, unknown>)
-          if (Object.hasOwn(message, 'tool_use_result')) message.tool_use_result = pruned
-          if (Object.hasOwn(message, 'toolUseResult')) message.toolUseResult = pruned
-        }
-        // Only the Read header reads content (image vs unsupported); keep a placeholder matching that flag, drop everything else.
-        if ('content' in block) block.content = name === 'Read' && shareResultIsRenderable(block.content) ? [{ type: 'text', text: 'x' }] : []
-      }
-    }
-  }
 }
 
 /** UTC export base name for a turn: turn-YYYYMMDDTHHMMSSZ (no extension). */
@@ -1196,24 +907,6 @@ export const liveBackgroundTaskSchema = z.object({
   ambient: z.boolean().optional(),
 })
 export type LiveBackgroundTask = z.infer<typeof liveBackgroundTaskSchema>
-
-/**
- * Server-authoritative share eligibility for a settled main Agent Turn.
- * Any turn with terminal completion evidence is shareable. The session's latest turn additionally
- * requires no live activity (Cotta or external CLI), background task, or pending interaction — those
- * are session-level signals that only point at the latest turn; historical turns are already frozen.
- */
-export function computeShareEligible(input: {
-  turn: TurnSummary
-  activity: SessionActivity
-  pendingPermission: ToolApprovalRequest | null
-  liveBackgroundTasks: readonly LiveBackgroundTask[] | null
-  isSessionLatest: boolean
-}): boolean {
-  if (!hasTerminalEvidence(input.turn)) return false
-  if (!input.isSessionLatest) return true
-  return input.activity.phase === 'idle' && input.pendingPermission === null && (input.liveBackgroundTasks === null || input.liveBackgroundTasks.length === 0)
-}
 
 export const sessionContextUsageSchema = z.object({
   model: z.string().nullable().default(null),
@@ -1730,16 +1423,6 @@ const timeZoneSchema = z.string().transform((timeZone, context) => {
   }
 })
 
-/** Canonical http(s) Origin: scheme + host + optional port only. Rejects path, query, fragment and credentials. */
-export const allowedOriginSchema = z.string().superRefine((value, context) => {
-  try {
-    const url = new URL(value)
-    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.origin !== value || url.username || url.password || url.search || url.hash) throw new Error()
-  } catch {
-    context.addIssue({ code: 'custom', message: 'must be a canonical http(s) origin (scheme, host, optional port only)' })
-  }
-})
-
 export const appSettingsSchema = z
   .object({
     // When unset in the DB, fall back to the host's own IANA time zone rather than a hardcoded region.
@@ -1758,7 +1441,6 @@ export const appSettingsSchema = z
       .optional()
       .transform((value) => value ?? undefined),
     showDebugNav: z.boolean().default(false),
-    publicBaseUrl: allowedOriginSchema.optional(),
     /** Set when the account's preferences (from the cloud) are in effect here, in place of the fields they set. */
     accountPreferencesVersion: z.number().int().nonnegative().optional(),
   })
@@ -1779,7 +1461,6 @@ export const appSettingsUpdateSchema = z
     useOneMillionContext: z.boolean().optional(),
     autoCompactPercent: z.number().int().min(1).max(100).nullable().optional(),
     showDebugNav: z.boolean().optional(),
-    publicBaseUrl: allowedOriginSchema.nullable().optional(),
   })
   .refine(({ defaultModel, defaultEffort }) => (defaultModel === undefined) === (defaultEffort === undefined), 'defaultModel and defaultEffort must be updated together')
 export type AppSettingsUpdate = z.infer<typeof appSettingsUpdateSchema>
@@ -1787,17 +1468,8 @@ export type AppSettingsUpdate = z.infer<typeof appSettingsUpdateSchema>
 export const settingsUpdateRequestSchema = z.object({
   settings: appSettingsUpdateSchema,
 })
-export const authUserSchema = z.object({
-  login: z.string(),
-  name: z.string().nullable(),
-  avatarUrl: z.string().nullable(),
-})
-export type AuthUser = z.infer<typeof authUserSchema>
-
 export const authSessionResponseSchema = z.object({
   authenticated: z.boolean(),
-  /** The GitHub user of a Web sign-in; null for a trusted client. */
-  user: authUserSchema.nullable(),
   /** The trusted client (Desktop) signed in with its key. */
   client: z.object({ clientId: z.string(), name: z.string() }).optional(),
 })
@@ -1838,44 +1510,6 @@ export const directPairResponseSchema = z.object({
 })
 export type DirectPairResponse = z.infer<typeof directPairResponseSchema>
 export type AuthSessionResponse = z.infer<typeof authSessionResponseSchema>
-
-/**
- * GitHub device-flow login: gates access and mints a cotta session.
- *   - `start` returns a code + verification URL the user opens
- *   - `poll` is called on `interval` until it returns `status: 'authorized'` with the signed-in user
- */
-export const githubDeviceStartResponseSchema = z.object({
-  flowId: z.string(),
-  userCode: z.string(),
-  verificationUri: z.string(),
-  verificationUriComplete: z.string().optional(),
-  expiresIn: z.number(),
-  interval: z.number(),
-})
-export type GitHubDeviceStartResponse = z.infer<typeof githubDeviceStartResponseSchema>
-
-export const githubDevicePollResponseSchema = z.discriminatedUnion('status', [
-  z.object({ status: z.literal('pending'), interval: z.number() }),
-  z.object({ status: z.literal('slow_down'), interval: z.number() }),
-  z.object({ status: z.literal('authorized'), user: authUserSchema }),
-])
-export type GitHubDevicePollResponse = z.infer<typeof githubDevicePollResponseSchema>
-
-export const logoutResponseSchema = z.object({ ok: z.literal(true) })
-export type LogoutResponse = z.infer<typeof logoutResponseSchema>
-
-export const githubConfigSchema = z.object({ allowedUsers: z.string() })
-export type GitHubConfig = z.infer<typeof githubConfigSchema>
-
-/** Cotta allows exactly one GitHub user: one non-blank token without whitespace or commas. */
-export function isSingleUser(value: string | null | undefined): boolean {
-  return /^[^\s,]+$/.test(value?.trim() ?? '')
-}
-
-/** Comparable form of a GitHub login (GitHub logins are case-insensitive); null when blank. */
-export function normalizeAllowedUser(value: string | null | undefined): string | null {
-  return value?.trim().toLowerCase() || null
-}
 
 export const storedTurnOptionsSchema = z.object({
   permissionMode: permissionModeSchema,

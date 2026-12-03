@@ -46,10 +46,6 @@ export type WorkbenchHost = {
   setTitle(title: string): void
   /** Status of the most urgent open session, for the window's icon (the favicon in a browser). */
   setStatusIcon(status: TabStatus | null): void
-  /** Public page for a share token. */
-  shareUrl(token: string): string
-  /** Opens a share page once its token resolves; a rejected token rejects. */
-  openShare(token: Promise<string>): Promise<void>
   /** The line under the logo in the sidebar; null shows none. */
   tagline: string | null
   /** Whether the tools area offers terminal tabs. */
@@ -74,9 +70,8 @@ export function browserNavigation(): HostNavigation {
   }
 }
 
-/** The page's own URL, title and favicon; share pages are served by the same origin. */
+/** The page's own URL, title and favicon. */
 export function browserHost(options: { terminal?: boolean } = {}): WorkbenchHost {
-  const shareUrl = (token: string) => `${window.location.origin}/share/${token}`
   return {
     navigation: browserNavigation(),
     setTitle(title) {
@@ -85,19 +80,6 @@ export function browserHost(options: { terminal?: boolean } = {}): WorkbenchHost
     setStatusIcon(status) {
       const icon = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
       if (icon) icon.href = faviconHref(status)
-    },
-    shareUrl,
-    async openShare(token) {
-      // Open the tab synchronously, before awaiting, so popup blockers treat it as part of the click.
-      const tab = window.open('about:blank', '_blank')
-      try {
-        const url = shareUrl(await token)
-        if (tab) tab.location.href = url
-        else window.open(url, '_blank')
-      } catch (error) {
-        tab?.close()
-        throw error
-      }
     },
     tagline: 'Claude Code on Web',
     terminal: options.terminal ?? true,

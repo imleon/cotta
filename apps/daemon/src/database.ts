@@ -1,14 +1,9 @@
 import { chmodSync, mkdirSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { databasePath } from './cotta-home.js'
 
-const SCHEMA_VERSION = 48
-
-/** On-disk root for a share's frozen image assets, co-located with the database file. */
-export function shareAssetsRoot(token: string): string {
-  return join(dirname(databasePath()), 'share-assets', token)
-}
+const SCHEMA_VERSION = 49
 
 export function createCottaDatabase(dbPath = databasePath()): DatabaseSync {
   mkdirSync(dirname(dbPath), { recursive: true })
@@ -32,14 +27,6 @@ function createSettingsTables(db: DatabaseSync): void {
       value_json TEXT NOT NULL,
       updated_at_ms INTEGER NOT NULL,
       PRIMARY KEY (scope, key)
-    );
-    CREATE TABLE auth_sessions (
-      session_id TEXT PRIMARY KEY,
-      login TEXT NOT NULL,
-      name TEXT,
-      avatar_url TEXT,
-      expires_at_ms INTEGER NOT NULL,
-      updated_at_ms INTEGER NOT NULL
     );
   `)
 }
@@ -259,50 +246,21 @@ function createTokenUsageTables(db: DatabaseSync): void {
   `)
 }
 
-function createRemoteBotTables(db: DatabaseSync): void {
+/**
+ * Version 49 removed Lark bots, sharing and the browser (GitHub) sign-in: their tables and stored secrets go. The code
+ * is kept at the git tag `archive/lark-web-share`.
+ */
+function dropRemovedFeatures(db: DatabaseSync): void {
   db.exec(`
-    CREATE TABLE remote_bots (
-      bot_id TEXT PRIMARY KEY,
-      platform TEXT NOT NULL CHECK (platform IN ('feishu', 'lark')),
-      app_id TEXT NOT NULL,
-      app_secret TEXT NOT NULL,
-      all_projects INTEGER NOT NULL CHECK (all_projects IN (0, 1)),
-      enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-      config_version INTEGER NOT NULL CHECK (config_version >= 1),
-      paired_open_id TEXT,
-      paired_chat_id TEXT,
-      selected_project_id TEXT,
-      selected_session_id TEXT,
-      paired_user_name TEXT,
-      paired_user_avatar_url TEXT,
-      created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-      updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= created_at_ms),
-      UNIQUE (platform, app_id),
-      CHECK ((paired_open_id IS NULL) = (paired_chat_id IS NULL)),
-      CHECK (selected_session_id IS NULL OR selected_project_id IS NOT NULL)
-    );
-    CREATE TABLE remote_bot_projects (
-      bot_id TEXT NOT NULL REFERENCES remote_bots(bot_id) ON DELETE CASCADE,
-      project_id TEXT NOT NULL,
-      PRIMARY KEY (bot_id, project_id)
-    );
+    DROP TABLE IF EXISTS remote_bot_projects;
+    DROP TABLE IF EXISTS remote_bots;
+    DROP TABLE IF EXISTS shares;
+    DROP TABLE IF EXISTS auth_sessions;
   `)
-}
-
-function createShareTables(db: DatabaseSync): void {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'").get()) return
   db.exec(`
-    CREATE TABLE shares (
-      token TEXT PRIMARY KEY,
-      project_id TEXT NOT NULL,
-      session_id TEXT NOT NULL,
-      turn_id TEXT NOT NULL,
-      snapshot_json TEXT NOT NULL CHECK (json_valid(snapshot_json)),
-      asset_manifest_json TEXT NOT NULL CHECK (json_valid(asset_manifest_json)),
-      created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-      UNIQUE (session_id, turn_id)
-    );
-    CREATE INDEX shares_session_id ON shares (session_id);
-    CREATE INDEX shares_created_at ON shares (created_at_ms);
+    DELETE FROM settings WHERE scope = 'secrets' AND key IN ('sessionSecret', 'githubAllowedUsers', 'detailTokenKey');
+    DELETE FROM settings WHERE scope = 'global' AND key = 'publicBaseUrl';
   `)
 }
 
@@ -416,18 +374,16 @@ function initializeSchema(db: DatabaseSync): void {
       createRawTranscriptTables(db)
       createTokenUsageTables(db)
       createSessionSearchTables(db)
-      createRemoteBotTables(db)
-      createShareTables(db)
       createRequestReceiptTables(db)
       createTrustedClientTables(db)
       createDirectPairTables(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`)
-    } else if (version >= 43 && version <= 47) {
-      if (version === 43) createShareTables(db)
+    } else if (version >= 43 && version <= 48) {
       if (version <= 44) db.exec('ALTER TABLE session_index ADD COLUMN pre_plan_permission_mode TEXT')
       if (version <= 45) createRequestReceiptTables(db)
       if (version <= 46) createTrustedClientTables(db)
-      createDirectPairTables(db)
+      if (version <= 47) createDirectPairTables(db)
+      dropRemovedFeatures(db)
       db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`)
     } else
       throw new Error(

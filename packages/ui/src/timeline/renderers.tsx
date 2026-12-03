@@ -615,7 +615,6 @@ export const AssistantResponseFrameView = memo(function AssistantResponseFrameVi
   subagentCount = 0,
   highlightedMessage,
   onForkSession,
-  onShare,
 }: {
   item: AssistantResponseFrameItem
   turnBlocks: readonly TimelineBlock[]
@@ -636,7 +635,6 @@ export const AssistantResponseFrameView = memo(function AssistantResponseFrameVi
   subagentCount?: number
   highlightedMessage?: { uuid: string; blockIndex: number } | null
   onForkSession?: (upToMessageId: string) => Promise<unknown>
-  onShare?: () => void
 } & QuestionResponseProps) {
   const copyText = assistantResponseText(item.items)
   const contentImages = useMemo(() => contentImagesFromTurnBlocks(turnBlocks), [turnBlocks])
@@ -682,24 +680,6 @@ export const AssistantResponseFrameView = memo(function AssistantResponseFrameVi
       </button>
     ) : null
 
-  const shareAction = onShare ? (
-    <button
-      className="timeline-action-button inline-flex size-5 shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 text-inherit hover:bg-[var(--tl-surface-soft)] disabled:cursor-default disabled:opacity-50"
-      style={{ borderRadius: 5 }}
-      type="button"
-      aria-label="Share this turn"
-      data-tooltip="Share"
-      onClick={onShare}
-    >
-      <svg viewBox="0 0 20 20" className="h-3.5 w-3.5 max-sm:h-4 max-sm:w-4" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <circle cx="15" cy="4.5" r="2.2" />
-        <circle cx="5" cy="10" r="2.2" />
-        <circle cx="15" cy="15.5" r="2.2" />
-        <path d="m7 8.9 6-3.3M7 11.1l6 3.3" />
-      </svg>
-    </button>
-  ) : null
-
   return (
     <div className="assistant-response group">
       <section className={timelineMessageClass.assistantFrame} aria-label="Turn response">
@@ -738,7 +718,6 @@ export const AssistantResponseFrameView = memo(function AssistantResponseFrameVi
           onViewSubagents={onViewSubagents}
           subagentCount={subagentCount}
           midActions={forkAction ?? undefined}
-          extraActions={shareAction ?? undefined}
           source={showSource ? (source ?? undefined) : undefined}
         />
       </div>

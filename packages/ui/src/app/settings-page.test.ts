@@ -17,7 +17,7 @@ describe('account preferences in the settings form', () => {
   it('take a form change, never a bypass default or what only a machine has', () => {
     expect(preferencesWithUpdate({ defaultModel: 'opus' }, { defaultModel: 'sonnet', defaultEffort: 'high' })).toEqual({ defaultModel: 'sonnet', defaultEffort: 'high' })
     expect(preferencesWithUpdate({ defaultPermissionMode: 'auto' }, { defaultPermissionMode: 'bypassPermissions' })).toEqual({ defaultPermissionMode: 'auto' })
-    expect(preferencesWithUpdate({}, { showDebugNav: true, publicBaseUrl: 'https://x.test' })).toEqual({})
+    expect(preferencesWithUpdate({}, { showDebugNav: true })).toEqual({})
     expect(preferencesWithUpdate({ defaultModel: 'opus', defaultEffort: 'high' }, { defaultModel: null, defaultEffort: null })).toEqual({ defaultEffort: null })
   })
 

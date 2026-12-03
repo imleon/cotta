@@ -22,12 +22,12 @@ describe('session URL', () => {
 })
 
 describe('AppSidebar', () => {
-  it('shows quick-nav Agents, Shares, Terminal, Stats and navigates Agents', () => {
+  it('shows quick-nav Terminal and Stats', () => {
     const onNavigate = vi.fn()
     const onOpenStats = vi.fn()
     render(
       <AppSidebar
-        activeAppNav="agents"
+        activeAppNav="chat"
         terminalOpen={false}
         terminalConnected={false}
         createMenu={null}
@@ -41,18 +41,10 @@ describe('AppSidebar', () => {
       />,
     )
 
-    const agents = screen.getByRole('link', { name: 'Agents' })
-    const shares = screen.getByRole('link', { name: 'Shares' })
+    expect(screen.queryByRole('link', { name: 'Shares' })).toBeNull()
     const terminal = screen.getByRole('button', { name: 'Terminal' })
     const stats = screen.getByRole('button', { name: 'Stats' })
-    expect(agents.getAttribute('href')).toBe('/agents')
-    expect(shares.getAttribute('href')).toBe('/shares')
-    expect(agents.nextElementSibling).toBe(shares)
-    expect(shares.nextElementSibling).toBe(terminal)
     expect(terminal.nextElementSibling).toBe(stats)
-    expect(agents.querySelector('svg')?.dataset.icon).toBe('RobotOutlined')
-    fireEvent.click(agents)
-    expect(onNavigate).toHaveBeenCalledWith('agents')
     fireEvent.click(stats)
     expect(onOpenStats).toHaveBeenCalledTimes(1)
     const brand = screen.getByRole('link', { name: 'Cotta home' })
@@ -66,7 +58,7 @@ describe('AppSidebar', () => {
   it('shows the logo lockup with tagline', () => {
     render(
       <AppSidebar
-        activeAppNav="agents"
+        activeAppNav="chat"
         terminalOpen={false}
         terminalConnected={false}
         createMenu={null}

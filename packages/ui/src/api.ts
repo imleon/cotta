@@ -8,30 +8,17 @@ import {
   buildInfoResponseSchema,
   type ClaudeCliStatus,
   type ComposerImage,
-  type CreateRemoteBotRequest,
-  type CreateShareResponse,
   type CreateTurnResponse,
   claudeCliStatusSchema,
-  createShareResponseSchema,
   createTurnResponseSchema,
   type DeleteSessionResponse,
-  type DetailResponse,
   type DirectoryListing,
   deleteSessionResponseSchema,
-  detailResponseSchema,
   directoryListingSchema,
   type ForkSessionResponse,
   forkSessionResponseSchema,
-  type GitHubConfig,
-  type GitHubDevicePollResponse,
-  type GitHubDeviceStartResponse,
-  githubConfigSchema,
-  githubDevicePollResponseSchema,
-  githubDeviceStartResponseSchema,
   type ListVersionsEvent,
-  type LogoutResponse,
   listVersionsEventSchema,
-  logoutResponseSchema,
   type ProjectFileDiffResponse,
   type ProjectFileResponse,
   type ProjectFilesGitResponse,
@@ -48,16 +35,8 @@ import {
   projectSessionsQueryResponseSchema,
   projectSessionsResponseSchema,
   projectsResponseSchema,
-  type RemoteBotMutationResponse,
-  type RemoteBotResolveResponse,
-  type RemoteBotResponse,
-  type RemoteBotsResponse,
   type RenameSessionResponse,
   type RestartSessionRuntimeResponse,
-  remoteBotMutationResponseSchema,
-  remoteBotResolveResponseSchema,
-  remoteBotResponseSchema,
-  remoteBotsResponseSchema,
   renameSessionResponseSchema,
   restartSessionRuntimeResponseSchema,
   type SessionPinsResponse,
@@ -68,7 +47,6 @@ import {
   type SessionTimelineControlResponse,
   type SessionTimelineResponse,
   type SettingsResponse,
-  type ShareListResponse,
   sessionPinsResponseSchema,
   sessionPinUpdateResponseSchema,
   sessionProjectResponseSchema,
@@ -77,7 +55,6 @@ import {
   sessionTimelineControlResponseSchema,
   sessionTimelineResponseSchema,
   settingsResponseSchema,
-  shareListResponseSchema,
   type TerminalInfo,
   type TokenUsageDailyResponse,
   type TokenUsageRange,
@@ -98,7 +75,6 @@ import {
   turnSubagentsTreeResponseSchema,
   turnSubagentTranscriptResponseSchema,
   turnSubmissionStatusResponseSchema,
-  type UpdateRemoteBotRequest,
 } from '@cotta/shared'
 import { type CottaTransport, sameOriginTransport } from './client/transport'
 
@@ -170,10 +146,6 @@ async function responseErrorMessage(response: Response): Promise<string> {
   return text || response.statusText || 'Request failed'
 }
 
-export class DetailUnavailableError extends Error {}
-
-export class ShareUnavailableError extends Error {}
-
 /**
  * Every backend call the UI makes, bound to one transport (one backend instance). Components use the
  * same-origin default exported below; a later machine-scoped container creates its own instance.
@@ -215,62 +187,6 @@ export function createCottaApi(transport: CottaTransport) {
     const response = await transport.fetch('/api/auth/session')
     if (!response.ok) throw new Error(`Auth session request failed: ${response.status}`)
     return authSessionResponseSchema.parse(await response.json())
-  }
-
-  async function fetchDetail(token: string): Promise<DetailResponse> {
-    const response = await transport.fetch(`/api/detail/${encodeURIComponent(token)}`, { cache: 'no-store' })
-    if (!response.ok) throw new DetailUnavailableError(`Detail unavailable: ${response.status}`)
-    return detailResponseSchema.parse(await response.json())
-  }
-
-  async function fetchShare(token: string): Promise<DetailResponse> {
-    const response = await transport.fetch(`/api/share/${encodeURIComponent(token)}`, { cache: 'no-store' })
-    if (!response.ok) throw new ShareUnavailableError(`Share unavailable: ${response.status}`)
-    return detailResponseSchema.parse(await response.json())
-  }
-
-  async function createShare(body: { detailToken: string } | { projectId: string; sessionId: string; turnId: string }): Promise<CreateShareResponse> {
-    const response = await transport.fetch('/api/share', { method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store', body: JSON.stringify(body) })
-    if (!response.ok) await throwRequestError(response, 'Share creation')
-    return createShareResponseSchema.parse(await response.json())
-  }
-
-  async function listShares(cursor: string | null = null): Promise<ShareListResponse> {
-    const params = cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''
-    const response = await transport.fetch(`/api/shares${params}`)
-    if (!response.ok) throw new Error(`List shares failed: ${response.status}`)
-    return shareListResponseSchema.parse(await response.json())
-  }
-
-  async function revokeShare(token: string): Promise<void> {
-    const response = await transport.fetch(`/api/share/${encodeURIComponent(token)}/revoke`, { method: 'POST' })
-    if (!response.ok) throw new Error(`Revoke failed: ${response.status}`)
-  }
-
-  async function startGitHubDeviceLogin(): Promise<GitHubDeviceStartResponse> {
-    const response = await transport.fetch('/api/auth/github/device/start', { method: 'POST' })
-    if (!response.ok) throw new Error(`GitHub login start failed: ${response.status}`)
-    return githubDeviceStartResponseSchema.parse(await response.json())
-  }
-
-  async function pollGitHubDeviceLogin(flowId: string): Promise<GitHubDevicePollResponse> {
-    const response = await transport.fetch('/api/auth/github/device/poll', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ flowId }),
-    })
-    if (response.status !== 202 && !response.ok) {
-      const body = (await response.json().catch(() => null)) as { error?: string } | null
-      if (body?.error === 'forbidden') throw new Error('This GitHub account is not the allowed Cotta user.')
-      throw new Error(`GitHub login poll failed: ${body?.error ?? response.status}`)
-    }
-    return githubDevicePollResponseSchema.parse(await response.json())
-  }
-
-  async function logout(): Promise<LogoutResponse> {
-    const response = await transport.fetch('/api/auth/logout', { method: 'POST' })
-    if (!response.ok) throw new Error(`Logout failed: ${response.status}`)
-    return logoutResponseSchema.parse(await response.json())
   }
 
   async function fetchProjectFiles(projectId: string, path = ''): Promise<ProjectFilesResponse> {
@@ -343,42 +259,6 @@ export function createCottaApi(transport: CottaTransport) {
     return projectSessionSearchResponseSchema.parse(await response.json())
   }
 
-  async function fetchRemoteBots(): Promise<RemoteBotsResponse> {
-    const response = await transport.fetch('/api/remote-bots')
-    if (!response.ok) throw new Error(`Remote bots request failed: ${response.status}`)
-    return remoteBotsResponseSchema.parse(await response.json())
-  }
-
-  async function remoteBotRequest<T>(path: string, method: string, schema: { parse(value: unknown): T }, body?: unknown): Promise<T> {
-    const response = await transport.fetch(path, { method, ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }) })
-    if (!response.ok) throw new Error(`Remote bot request failed: ${response.status}`)
-    return schema.parse(await response.json())
-  }
-
-  function createRemoteBot(bot: CreateRemoteBotRequest): Promise<RemoteBotResponse> {
-    return remoteBotRequest('/api/remote-bots', 'POST', remoteBotResponseSchema, bot)
-  }
-
-  function updateRemoteBot(botId: string, update: UpdateRemoteBotRequest): Promise<RemoteBotResponse> {
-    return remoteBotRequest(`/api/remote-bots/${encodeURIComponent(botId)}`, 'PUT', remoteBotResponseSchema, update)
-  }
-
-  function deleteRemoteBot(botId: string): Promise<RemoteBotMutationResponse> {
-    return remoteBotRequest(`/api/remote-bots/${encodeURIComponent(botId)}`, 'DELETE', remoteBotMutationResponseSchema)
-  }
-
-  function resolveRemoteBot(botId: string, chatId: string): Promise<RemoteBotResolveResponse> {
-    return remoteBotRequest(`/api/remote-bots/${encodeURIComponent(botId)}/resolve`, 'POST', remoteBotResolveResponseSchema, { chatId })
-  }
-
-  function bindRemoteBot(botId: string, chatId: string): Promise<RemoteBotResponse> {
-    return remoteBotRequest(`/api/remote-bots/${encodeURIComponent(botId)}/bind`, 'POST', remoteBotResponseSchema, { chatId })
-  }
-
-  function unpairRemoteBot(botId: string): Promise<RemoteBotMutationResponse> {
-    return remoteBotRequest(`/api/remote-bots/${encodeURIComponent(botId)}/unpair`, 'POST', remoteBotMutationResponseSchema)
-  }
-
   async function fetchSettings(): Promise<SettingsResponse> {
     const response = await transport.fetch('/api/settings')
     if (!response.ok) throw new Error(`Settings request failed: ${response.status}`)
@@ -427,25 +307,6 @@ export function createCottaApi(transport: CottaTransport) {
     const response = await transport.fetch(`/api/settings/model-catalog/refresh${params}`, { method: 'POST' })
     if (!response.ok) throw new Error(`Model catalog refresh failed: ${response.status}`)
     return settingsResponseSchema.parse(await response.json())
-  }
-
-  async function fetchGitHubConfig(): Promise<GitHubConfig> {
-    const response = await transport.fetch('/api/settings/github')
-    if (!response.ok) throw new Error(`GitHub config load failed: ${response.status}`)
-    return githubConfigSchema.parse(await response.json())
-  }
-
-  async function saveGitHubConfig(config: GitHubConfig): Promise<GitHubConfig> {
-    const response = await transport.fetch('/api/settings/github', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(config),
-    })
-    if (!response.ok) {
-      const body = (await response.json().catch(() => null)) as { error?: string } | null
-      throw new Error(body?.error ? `GitHub config save failed: ${body.error}` : `GitHub config save failed: ${response.status}`)
-    }
-    return githubConfigSchema.parse(await response.json())
   }
 
   async function fetchSessionTimeline(
@@ -725,15 +586,6 @@ export function createCottaApi(transport: CottaTransport) {
     return directoryListingSchema.parse(await response.json())
   }
 
-  /** Backend path of a token-bound anonymous (detail/share) image asset. */
-  function anonymousAssetPath(kind: 'detail' | 'share', token: string, src: string): string {
-    return `/api/${kind}/${encodeURIComponent(token)}/asset?src=${encodeURIComponent(src)}`
-  }
-
-  /** Loads an anonymous image asset path built by `anonymousAssetPath`; the caller interprets the status. */
-  function fetchAnonymousAsset(path: string, confirmed: boolean, signal?: AbortSignal): Promise<Response> {
-    return transport.fetch(confirmed ? `${path}&confirmed=1` : path, { cache: 'no-store', signal })
-  }
   return {
     createTurn,
     fetchTurnSubmissionStatus,
@@ -745,22 +597,12 @@ export function createCottaApi(transport: CottaTransport) {
     closeTerminal,
     connectTerminal,
     listDirectory,
-    anonymousAssetPath,
-    fetchAnonymousAsset,
     fetchBuildInfo,
     fetchClaudeCliStatus,
     fetchUsage,
     fetchDailyUsage,
     refreshUsage,
     fetchAuthSession,
-    fetchDetail,
-    fetchShare,
-    createShare,
-    listShares,
-    revokeShare,
-    startGitHubDeviceLogin,
-    pollGitHubDeviceLogin,
-    logout,
     fetchProjectFiles,
     fetchProjectFile,
     fetchProjectFileImage,
@@ -770,21 +612,12 @@ export function createCottaApi(transport: CottaTransport) {
     fetchProjectSessions,
     queryProjectSessions,
     searchProjectSessions,
-    fetchRemoteBots,
-    createRemoteBot,
-    updateRemoteBot,
-    deleteRemoteBot,
-    resolveRemoteBot,
-    bindRemoteBot,
-    unpairRemoteBot,
     fetchSettings,
     saveSettings,
     refreshAccountPreferences,
     updateMachine,
     fetchMachineUpdateLog,
     refreshModelCatalog,
-    fetchGitHubConfig,
-    saveGitHubConfig,
     fetchSessionTimeline,
     fetchSessionProject,
     fetchSessionTimelineControl,
@@ -823,22 +656,12 @@ export const {
   closeTerminal,
   connectTerminal,
   listDirectory,
-  anonymousAssetPath,
-  fetchAnonymousAsset,
   fetchBuildInfo,
   fetchClaudeCliStatus,
   fetchUsage,
   fetchDailyUsage,
   refreshUsage,
   fetchAuthSession,
-  fetchDetail,
-  fetchShare,
-  createShare,
-  listShares,
-  revokeShare,
-  startGitHubDeviceLogin,
-  pollGitHubDeviceLogin,
-  logout,
   fetchProjectFiles,
   fetchProjectFile,
   fetchProjectFileImage,
@@ -848,21 +671,12 @@ export const {
   fetchProjectSessions,
   queryProjectSessions,
   searchProjectSessions,
-  fetchRemoteBots,
-  createRemoteBot,
-  updateRemoteBot,
-  deleteRemoteBot,
-  resolveRemoteBot,
-  bindRemoteBot,
-  unpairRemoteBot,
   fetchSettings,
   saveSettings,
   refreshAccountPreferences,
   updateMachine,
   fetchMachineUpdateLog,
   refreshModelCatalog,
-  fetchGitHubConfig,
-  saveGitHubConfig,
   fetchSessionTimeline,
   fetchSessionProject,
   fetchSessionTimelineControl,

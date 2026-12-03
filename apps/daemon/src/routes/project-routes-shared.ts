@@ -23,7 +23,6 @@ import type { RawTimelineWindow } from '../session-raw-transcript-cache.js'
 import type { SessionSubagentStore } from '../session-subagent-store.js'
 import type { SessionWatcherRegistry } from '../session-watcher-registry.js'
 import type { SettingsStore } from '../settings-store.js'
-import type { ShareStore } from '../share-store.js'
 import type { IndexedSession, TranscriptIndexStore } from '../transcript-index-store.js'
 import type { TurnOptionsStore } from '../turn-options-store.js'
 
@@ -119,8 +118,6 @@ export type ProjectRoutesInput = {
   transcriptIndex: Pick<TranscriptIndexStore, 'getSession'>
   sessionSearchStore?: ProjectRoutesSessionSearchStore
   sessionSearchReady?: ProjectRoutesSessionSearchReady
-  detailTokenKey?: Buffer
-  shareStore?: ShareStore
   /** Write-request receipts and in-flight dedupe; absent only in narrow unit tests. */
   requestLedger?: RequestLedger
   /** Refuses a new turn while this machine's Claude Code CLI is missing or too old; absent in narrow unit tests. */

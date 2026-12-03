@@ -1,20 +1,25 @@
 // @vitest-environment jsdom
 
-import type { ShareListResponse } from '@cotta/shared'
+import type { BuildInfoResponse } from '@cotta/shared'
+import { useQuery } from '@tanstack/react-query'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ShareManagementPanel } from '../app/share-management-panel'
-import { createMachineScope, MachineScopeProvider, SAME_ORIGIN_MACHINE_ID, useMachineScope } from './machine-scope'
+import { afterEach, describe, expect, it } from 'vitest'
+import { createMachineScope, MachineScopeProvider, SAME_ORIGIN_MACHINE_ID, useMachineApi, useMachineScope } from './machine-scope'
 import type { CottaTransport } from './transport'
 
 afterEach(cleanup)
 
-/** Both machines hold a share for the same project path and session id; only the title tells them apart. */
-function shares(title: string): ShareListResponse {
-  return {
-    shares: [{ token: `token-${title}`, projectId: 'L3NyYy9hcHA', sessionId: '10000000-0000-4000-8000-000000000001', turnId: 'turn-1', createdAtMs: 0, sessionTitle: title }],
-    nextCursor: null,
-  }
+/** Both machines answer the same request under the same query key; only the version tells them apart. */
+function buildInfo(version: string): BuildInfoResponse {
+  return { version, commit: null, claudeCodeCliVersion: null, uptimeSeconds: 0 }
+}
+
+/** Reads one query through the machine API in scope, as any workbench view does. */
+function VersionProbe() {
+  const api = useMachineApi()
+  const info = useQuery({ queryKey: ['build-info'], queryFn: api.fetchBuildInfo })
+  if (info.isError) return <span>failed</span>
+  return <span>{info.data?.version ?? 'loading'}</span>
 }
 
 /** A transport for one machine whose responses the test releases explicitly. */
@@ -53,12 +58,12 @@ function twoMachines() {
     <>
       <section aria-label="machine A">
         <MachineScopeProvider scope={scopeA}>
-          <ShareManagementPanel onOpenTurn={vi.fn()} sharingEnabled />
+          <VersionProbe />
         </MachineScopeProvider>
       </section>
       <section aria-label="machine B">
         <MachineScopeProvider scope={scopeB}>
-          <ShareManagementPanel onOpenTurn={vi.fn()} sharingEnabled />
+          <VersionProbe />
         </MachineScopeProvider>
       </section>
     </>,
@@ -71,15 +76,15 @@ describe('machine scopes', () => {
     const { a, b, paneA, paneB } = twoMachines()
     await waitFor(() => expect(a.waiting() + b.waiting()).toBe(2))
 
-    a.respond(Response.json(shares('From A')))
-    b.respond(Response.json(shares('From B')))
+    a.respond(Response.json(buildInfo('From A')))
+    b.respond(Response.json(buildInfo('From B')))
 
     expect(await paneA().findByText('From A')).toBeTruthy()
     expect(await paneB().findByText('From B')).toBeTruthy()
     expect(paneA().queryByText('From B')).toBeNull()
     expect(paneB().queryByText('From A')).toBeNull()
-    expect(a.calls).toEqual(['/api/shares'])
-    expect(b.calls).toEqual(['/api/shares'])
+    expect(a.calls).toEqual(['/api/build-info'])
+    expect(b.calls).toEqual(['/api/build-info'])
   })
 
   it('lands a slow response only in the machine that was asked', async () => {
@@ -87,9 +92,9 @@ describe('machine scopes', () => {
     await waitFor(() => expect(a.waiting() + b.waiting()).toBe(2))
 
     // B answers first; A's slow answer arrives afterwards and must not overwrite B.
-    b.respond(Response.json(shares('From B')))
+    b.respond(Response.json(buildInfo('From B')))
     expect(await paneB().findByText('From B')).toBeTruthy()
-    a.respond(Response.json(shares('Slow A')))
+    a.respond(Response.json(buildInfo('Slow A')))
 
     expect(await paneA().findByText('Slow A')).toBeTruthy()
     expect(paneB().getByText('From B')).toBeTruthy()
@@ -101,11 +106,11 @@ describe('machine scopes', () => {
     await waitFor(() => expect(a.waiting() + b.waiting()).toBe(2))
 
     a.respond(Response.json({ error: 'unauthorized' }, { status: 401 }))
-    b.respond(Response.json(shares('From B')))
+    b.respond(Response.json(buildInfo('From B')))
 
     expect(await paneB().findByText('From B')).toBeTruthy()
     expect(paneA().queryByText('From B')).toBeNull()
-    expect(paneA().queryByText('No active shares.')).toBeNull()
+    expect(await paneA().findByText('failed')).toBeTruthy()
   })
 
   it('defaults to the page’s own daemon outside any provider', () => {

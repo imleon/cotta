@@ -9,7 +9,6 @@
   "main": "dist/cli.js",
   "files": [
     "dist",
-    "web",
     "LICENSE"
   ],
   "engines": {
@@ -24,12 +23,11 @@
     "start": "node dist/cli.js start -f",
     "repair:transcript-ownership": "COTTA_DB_PATH=data/cotta.sqlite tsx --tsconfig tsconfig.dev.json src/repair-transcript-ownership.ts",
     "test": "COTTA_DB_PATH=data/cotta.sqlite vitest run src",
-    "prepack": "npm --prefix ../.. run build --workspace @cotta/shared && npm --prefix ../.. run build --workspace @cotta/web && node -e \"const fs=require('node:fs');fs.cpSync('../web/dist','web',{recursive:true});fs.copyFileSync('../../LICENSE','LICENSE')\" && tsup"
+    "prepack": "npm --prefix ../.. run build --workspace @cotta/shared && node -e \"require('node:fs').copyFileSync('../../LICENSE','LICENSE')\" && tsup"
   },
   "dependencies": {
     "@homebridge/node-pty-prebuilt-multiarch": "^0.14.1",
     "@hono/node-server": "^2.1.6",
-    "@larksuiteoapi/node-sdk": "^1.74.0",
     "chokidar": "^4.0.3",
     "hono": "^4.13.23",
     "mdast-util-from-markdown": "^2.0.3",

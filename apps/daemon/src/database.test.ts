@@ -22,15 +22,6 @@ async function database() {
   return createCottaDatabase(join(root, 'cotta.sqlite'))
 }
 
-function expectRemoteBotSelectionSchema(db: DatabaseSync): void {
-  const columns = db.prepare('PRAGMA table_info(remote_bots)').all() as Array<{ name: string; notnull: number }>
-  expect(columns.find(({ name }) => name === 'selected_project_id')).toMatchObject({ notnull: 0 })
-  expect(columns.find(({ name }) => name === 'selected_session_id')).toMatchObject({ notnull: 0 })
-  expect((db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'remote_bots'").get() as { sql: string }).sql).toContain(
-    'CHECK (selected_session_id IS NULL OR selected_project_id IS NOT NULL)',
-  )
-}
-
 const insertTurn = `
   INSERT INTO turn_meta_transcript (
     project_key, transcript_path, session_id, primary_user_uuid,
@@ -47,14 +38,11 @@ describe('Cotta database', () => {
     const reopened = createCottaDatabase(path.file)
 
     await expect((await import('node:fs/promises')).stat(path.file).then((metadata) => metadata.mode & 0o777)).resolves.toBe(0o600)
-    expect((reopened.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(48)
+    expect((reopened.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
     expect(reopened.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()).toEqual([
-      { name: 'auth_sessions' },
       { name: 'client_pairing_requests' },
       { name: 'direct_pair_codes' },
       { name: 'project_index' },
-      { name: 'remote_bot_projects' },
-      { name: 'remote_bots' },
       { name: 'request_receipts' },
       { name: 'session_index' },
       { name: 'session_pins' },
@@ -68,7 +56,6 @@ describe('Cotta database', () => {
       { name: 'session_search_state' },
       { name: 'session_subagents' },
       { name: 'settings' },
-      { name: 'shares' },
       { name: 'token_usage_stats' },
       { name: 'trusted_clients' },
       { name: 'turn_meta_live' },
@@ -85,15 +72,6 @@ describe('Cotta database', () => {
     expect(reopened.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'session_index_by_project_activity'").get()).toEqual({
       sql: 'CREATE INDEX session_index_by_project_activity\n      ON session_index(current_project_id, COALESCE(last_visible_message_at_ms, file_mtime_ms) DESC, session_id)',
     })
-    expectRemoteBotSelectionSchema(reopened)
-    expect(() =>
-      reopened
-        .prepare(`INSERT INTO remote_bots (
-          bot_id, platform, app_id, app_secret, all_projects, enabled, config_version,
-          selected_session_id, created_at_ms, updated_at_ms
-        ) VALUES ('invalid-selection', 'lark', 'invalid-selection', 'secret', 1, 1, 1, 'session', 1, 1)`)
-        .run(),
-    ).toThrow()
     expect(reopened.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'session_subagents' AND sql IS NOT NULL ORDER BY name").all()).toEqual([
       { name: 'session_subagents_by_session_parent' },
       { name: 'session_subagents_by_session_turn' },
@@ -163,11 +141,11 @@ describe('Cotta database', () => {
     db.close()
 
     expect(() => createCottaDatabase(path)).toThrow(
-      `Unsupported Cotta database schema version ${version}; preserve the database and apply a one-time transactional migration to version 48 based on the actual DDL differences`,
+      `Unsupported Cotta database schema version ${version}; preserve the database and apply a one-time transactional migration to version 49 based on the actual DDL differences`,
     )
   })
 
-  it('migrates a version 43 database to 48 by adding the shares table and the pre-plan permission column', async () => {
+  it('migrates a version 43 database to 49 by adding the pre-plan permission column', async () => {
     const root = await tempRoot('cotta-database-')
     const path = join(root, 'cotta.sqlite')
     const db = new DatabaseSync(path)
@@ -175,15 +153,14 @@ describe('Cotta database', () => {
     db.close()
 
     const migrated = createCottaDatabase(path)
-    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(48)
-    expect(migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'shares'").get()).toEqual({ name: 'shares' })
+    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
     expect(migrated.prepare('SELECT session_id, permission_mode, pre_plan_permission_mode FROM session_index').all()).toEqual([
       { session_id: 'kept', permission_mode: 'plan', pre_plan_permission_mode: null },
     ])
     migrated.close()
   })
 
-  it('migrates a version 44 database to 48 by adding the pre-plan permission column and keeping rows', async () => {
+  it('migrates a version 44 database to 49 by adding the pre-plan permission column and keeping rows', async () => {
     const root = await tempRoot('cotta-database-')
     const path = join(root, 'cotta.sqlite')
     const db = new DatabaseSync(path)
@@ -191,14 +168,14 @@ describe('Cotta database', () => {
     db.close()
 
     const migrated = createCottaDatabase(path)
-    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(48)
+    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
     expect(migrated.prepare('SELECT session_id, permission_mode, pre_plan_permission_mode FROM session_index').all()).toEqual([
       { session_id: 'kept', permission_mode: 'bypassPermissions', pre_plan_permission_mode: null },
     ])
     migrated.close()
   })
 
-  it('migrates a version 45 database to 48 by adding request receipts and keeping rows', async () => {
+  it('migrates a version 45 database to 49 by adding request receipts and keeping rows', async () => {
     const root = await tempRoot('cotta-database-')
     const path = join(root, 'cotta.sqlite')
     const db = new DatabaseSync(path)
@@ -206,13 +183,13 @@ describe('Cotta database', () => {
     db.close()
 
     const migrated = createCottaDatabase(path)
-    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(48)
+    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
     expect(migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'request_receipts'").get()).toEqual({ name: 'request_receipts' })
     expect(migrated.prepare('SELECT session_id, pre_plan_permission_mode FROM session_index').all()).toEqual([{ session_id: 'kept', pre_plan_permission_mode: 'plan' }])
     migrated.close()
   })
 
-  it('migrates a version 46 database to 48 by adding trusted clients and keeping receipts', async () => {
+  it('migrates a version 46 database to 49 by adding trusted clients and keeping receipts', async () => {
     const root = await tempRoot('cotta-database-')
     const path = join(root, 'cotta.sqlite')
     const db = new DatabaseSync(path)
@@ -220,7 +197,7 @@ describe('Cotta database', () => {
     db.close()
 
     const migrated = createCottaDatabase(path)
-    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(48)
+    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
     expect(migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('trusted_clients', 'client_pairing_requests') ORDER BY name").all()).toEqual([
       { name: 'client_pairing_requests' },
       { name: 'trusted_clients' },
@@ -229,7 +206,7 @@ describe('Cotta database', () => {
     migrated.close()
   })
 
-  it('migrates a version 47 database to 48 by adding direct pairing codes and keeping trusted clients', async () => {
+  it('migrates a version 47 database to 49 by adding direct pairing codes and keeping trusted clients', async () => {
     const root = await tempRoot('cotta-database-')
     const path = join(root, 'cotta.sqlite')
     const db = new DatabaseSync(path)
@@ -237,8 +214,29 @@ describe('Cotta database', () => {
     db.close()
 
     const migrated = createCottaDatabase(path)
-    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(48)
+    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
     expect(migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'direct_pair_codes'").all()).toEqual([{ name: 'direct_pair_codes' }])
+    expect(migrated.prepare('SELECT client_id FROM trusted_clients').all()).toEqual([{ client_id: 'kept' }])
+    migrated.close()
+  })
+
+  it('migrates a version 48 database to 49 by dropping Lark, sharing and browser sign-in data', async () => {
+    const root = await tempRoot('cotta-database-')
+    const path = join(root, 'cotta.sqlite')
+    const db = new DatabaseSync(path)
+    db.exec(`
+      CREATE TABLE settings (scope TEXT, key TEXT, value_json TEXT, updated_at_ms INTEGER, PRIMARY KEY (scope, key));
+      INSERT INTO settings VALUES ('secrets', 'sessionSecret', '"s"', 1), ('secrets', 'detailTokenKey', '"k"', 1), ('global', 'publicBaseUrl', '"https://x"', 1), ('global', 'modelCatalog', '{}', 1);
+      CREATE TABLE remote_bots (bot_id TEXT); CREATE TABLE remote_bot_projects (bot_id TEXT); CREATE TABLE shares (token TEXT); CREATE TABLE auth_sessions (session_id TEXT);
+      CREATE TABLE trusted_clients (client_id TEXT); INSERT INTO trusted_clients VALUES ('kept');
+      PRAGMA user_version = 48;
+    `)
+    db.close()
+
+    const migrated = createCottaDatabase(path)
+    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
+    expect(migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('remote_bots', 'remote_bot_projects', 'shares', 'auth_sessions')").all()).toEqual([])
+    expect(migrated.prepare('SELECT scope, key FROM settings ORDER BY scope, key').all()).toEqual([{ scope: 'global', key: 'modelCatalog' }])
     expect(migrated.prepare('SELECT client_id FROM trusted_clients').all()).toEqual([{ client_id: 'kept' }])
     migrated.close()
   })

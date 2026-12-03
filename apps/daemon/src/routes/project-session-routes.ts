@@ -1,4 +1,3 @@
-import { rm } from 'node:fs/promises'
 import {
   askUserQuestionDecisionRequestSchema,
   COMPOSER_TURN_BODY_MAX_BYTES,
@@ -25,7 +24,6 @@ import { bodyLimit } from 'hono/body-limit'
 import { answerPermission, answerQuestion } from '../answer-request.js'
 import { ClaudeCliUnavailableError } from '../claude-cli/readiness.js'
 import { isActiveCliSessionMetadata } from '../claude-session-registry.js'
-import { shareAssetsRoot } from '../database.js'
 import { ProjectDirectoryUnavailableError, SessionDeletingError, SessionExternallyOwnedError, SessionProjectMismatchError, SessionTurnInProgressError } from '../live-turn-manager.js'
 import { RequestIdConflictError } from '../request-ledger.js'
 import { TranscriptUnavailableError } from '../session-raw-transcript-cache.js'
@@ -242,14 +240,6 @@ export function registerProjectSessionRoutes(app: Hono, input: ProjectRoutesInpu
       }
       const earlyResponse = await executeDelete()
       if (earlyResponse) return earlyResponse
-    }
-
-    // PRD lifecycle: revoke the session's shares and delete their frozen assets before reporting success; cleanup failure must not report success.
-    try {
-      for (const record of input.shareStore?.deleteBySession(sessionId) ?? []) await rm(shareAssetsRoot(record.token), { recursive: true, force: true })
-    } catch (error) {
-      console.error('session:delete share cleanup failed', error)
-      return c.json({ error: 'session_delete_share_cleanup_failed' }, 500)
     }
 
     const change = { projectId, sessionId, kind: 'removed' as const }

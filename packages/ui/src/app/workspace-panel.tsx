@@ -10,7 +10,7 @@ import type {
 } from '@cotta/shared'
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { useMachineApi } from '../client/machine-scope'
-import { authoritativeTurnPhase, CliStaticSparkIcon, SessionTaskList, SessionTimeline, type TimelineControlSignal, type TranscriptSignal, type TurnPhase } from '../timeline'
+import { authoritativeTurnPhase, SessionTaskList, SessionTimeline, type TimelineControlSignal, type TranscriptSignal, type TurnPhase } from '../timeline'
 import { PermissionApprovalCard } from './permission-approval'
 import { ComposerLottieButton, type PendingSubmission, type ToastState, TurnComposer } from './turn-composer'
 import { UsageOverview } from './usage-overview'
@@ -34,7 +34,6 @@ export function WorkspacePaneToggleIcon({ expanded }: { expanded: boolean }) {
 
 export function WorkspacePanel({
   chatHeader,
-  githubLogin,
   projectId,
   projectName,
   projectPath,
@@ -57,7 +56,6 @@ export function WorkspacePanel({
   onNotify,
 }: {
   chatHeader: ReactNode
-  githubLogin: string | null
   projectId: string | null
   projectName: string | undefined
   projectPath?: string | null
@@ -212,7 +210,6 @@ export function WorkspacePanel({
               transcriptSignal={transcriptSignal}
               timelineControlSignal={timelineControlSignal}
               showDebugSource={settings.showDebugNav}
-              sharingEnabled={!!settings.publicBaseUrl}
               pendingTurn={selectedPendingTurn}
               provisionalSlash={provisionalSlash}
               pendingPhase={selectedPending?.phase}
@@ -240,12 +237,6 @@ export function WorkspacePanel({
             <div className="timeline-empty-state">{`What should we work on in ${projectName ?? 'this project'}?`}</div>
           ) : (
             <div className="timeline-home">
-              {githubLogin ? (
-                <div className="workspace-next-up">
-                  <CliStaticSparkIcon />
-                  <span>{`What's up next, ${githubLogin}?`}</span>
-                </div>
-              ) : null}
               <UsageOverview timeZone={settings.timeZone} />
             </div>
           )}

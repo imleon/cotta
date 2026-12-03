@@ -77,6 +77,19 @@ describe('direct pairing', () => {
     expect(pairing.pendingCount()).toBe(0)
   })
 
+  it('leaves the key untrusted when spending its code fails (both happen, or neither)', async () => {
+    const db = await database()
+    const pairing = new DirectPairing(db, new TrustedClientStore(db))
+    const code = newCode()
+    pairing.addCode(code)
+    const { client, request } = pairRequest(code, certificate)
+    db.exec(`CREATE TEMP TRIGGER fail_spend BEFORE UPDATE ON direct_pair_codes BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
+
+    expect(() => pairing.pair(request, { certificateFingerprint: certificate, machine })).toThrow('disk full')
+    expect(new TrustedClientStore(db).activeClient(client.clientId)).toBeNull()
+    expect(pairing.pendingCount()).toBe(1)
+  })
+
   it('refuses a client that saw another certificate (a machine in the middle), a spent code, and an expired one', async () => {
     const db = await database()
     let now = 1_000_000

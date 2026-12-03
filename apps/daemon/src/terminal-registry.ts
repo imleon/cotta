@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { isAbsolute, resolve } from 'node:path'
 import * as pty from '@homebridge/node-pty-prebuilt-multiarch'
 import type { WebSocket } from 'ws'
+import { loginSessionEnvironment, userShell } from './environment.js'
 
 const MAX_BUFFERED_BYTES = 1024 * 1024
 const MAX_REPLAY_BYTES = 256 * 1024
@@ -88,11 +89,12 @@ export class TerminalRegistry {
     } catch {
       throw new TerminalError('invalid_cwd', `${cwd} is not a directory this user can open.`)
     }
-    const shell = process.env.SHELL || '/bin/sh'
+    // The user's login shell (launchd and systemd may not pass SHELL), started like a terminal app or an SSH login does:
+    // from a fresh login's environment, nothing of the daemon's (its service's variables, COTTA_*).
+    const shell = userShell()
     const cols = input.cols ?? DEFAULT_DIMENSIONS.cols
     const rows = input.rows ?? DEFAULT_DIMENSIONS.rows
-    // A login shell, as a terminal app starts one, so the user's profile sets the PATH they expect.
-    const created = this.createPty(shell, ['-l'], { cwd, env: { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor' }, cols, rows })
+    const created = this.createPty(shell, ['-l'], { cwd, env: { ...loginSessionEnvironment(), TERM: 'xterm-256color', COLORTERM: 'truecolor' }, cols, rows })
     const record: TerminalRecord = { id: randomUUID(), cwd, createdAtMs: Date.now(), pty: created, socket: null, cols, rows, replay: Buffer.alloc(0), detachedTimer: null, exited: false }
     this.terminals.set(record.id, record)
     this.startDetachedTimer(record)

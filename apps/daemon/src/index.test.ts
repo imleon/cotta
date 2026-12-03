@@ -392,6 +392,8 @@ describe('server resources', () => {
 
     resolveRegistry()
     await closing
+    // No registry change can start a runtime while they close.
+    expect(calls.indexOf('unsubscribe')).toBeLessThan(calls.indexOf('live'))
     expect(calls.indexOf('registry')).toBeLessThan(calls.indexOf('coordinator'))
     expect(calls.at(-1)).toBe('db')
   })

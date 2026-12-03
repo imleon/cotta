@@ -66,16 +66,20 @@ export class DirectPairing {
       this.failures.push(now)
       throw new DirectPairError('pairing_failed')
     }
+    // Trusting the key and spending the code are one change: never a trusted key whose code is still unspent, nor a
+    // spent code with no client; only the first request to get here does either.
     let client: ReturnType<TrustedClientStore['approveKey']>
+    this.db.exec('BEGIN IMMEDIATE')
     try {
       client = this.clients.approveKey({ publicKey: request.publicKey, name: request.name })
+      const spent = this.db.prepare('UPDATE direct_pair_codes SET used_at_ms = ?, client_id = ? WHERE code = ? AND used_at_ms IS NULL').run(now, client.clientId, match.code)
+      if (!spent.changes) throw new DirectPairError('pairing_failed')
+      this.db.exec('COMMIT')
     } catch (error) {
+      this.db.exec('ROLLBACK')
       if (error instanceof PairingError) throw new DirectPairError(error.code === 'client_revoked' ? 'client_revoked' : 'invalid_client')
       throw error
     }
-    // Spent only once the client is trusted, and only by the first request to get here.
-    const spent = this.db.prepare('UPDATE direct_pair_codes SET used_at_ms = ?, client_id = ? WHERE code = ? AND used_at_ms IS NULL').run(now, client.clientId, match.code)
-    if (!spent.changes) throw new DirectPairError('pairing_failed')
     const daemonText = directPairProofText('daemon', {
       certificateFingerprint: context.certificateFingerprint,
       clientPublicKey: request.publicKey,

@@ -1,5 +1,5 @@
 import { mkdtempSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { WebSocket } from 'ws'
@@ -45,13 +45,13 @@ function socket() {
 }
 
 function registry(options: { home?: string } = {}) {
-  const created: Array<{ file: string; args: string[]; cwd: string; pty: FakePty }> = []
+  const created: Array<{ file: string; args: string[]; cwd: string; env: Record<string, string | undefined>; pty: FakePty }> = []
   const killedGroups: Array<{ pid: number; signal: string }> = []
   const home = options.home ?? mkdtempSync(join(tmpdir(), 'cotta-term-'))
   const terminals = new TerminalRegistry(
     (file, args, ptyOptions) => {
       const pty = fakePty(1000 + created.length)
-      created.push({ file, args, cwd: ptyOptions.cwd, pty })
+      created.push({ file, args, cwd: ptyOptions.cwd, env: ptyOptions.env as Record<string, string | undefined>, pty })
       return pty
     },
     () => home,
@@ -65,6 +65,25 @@ afterEach(() => {
 })
 
 describe('terminals on a machine', () => {
+  it("start the user's shell from a login's environment, not the daemon's", () => {
+    const previous = { SHELL: process.env.SHELL, COTTA_TEST_DAEMON_ONLY: process.env.COTTA_TEST_DAEMON_ONLY }
+    delete process.env.SHELL
+    process.env.COTTA_TEST_DAEMON_ONLY = 'daemon'
+    try {
+      const { terminals, created } = registry()
+      terminals.create()
+      // Without SHELL (launchd, systemd), the account's login shell, not /bin/sh.
+      expect(created[0]?.file).toBe(userInfo().shell || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh'))
+      expect(created[0]?.env).toMatchObject({ HOME: expect.any(String), USER: expect.any(String), TERM: 'xterm-256color' })
+      expect(created[0]?.env).not.toHaveProperty('COTTA_TEST_DAEMON_ONLY')
+    } finally {
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+    }
+  })
+
   it('start a login shell in the directory asked for, or home, each under its own id', () => {
     const { terminals, created, home } = registry()
     const project = mkdtempSync(join(tmpdir(), 'cotta-project-'))

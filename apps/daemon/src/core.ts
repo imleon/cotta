@@ -61,9 +61,10 @@ export async function closeServerResources(input: {
   sessionWatcherRegistry?: { close(): void }
   terminalRegistry?: { closeAll(): void }
 }): Promise<void> {
-  // Claude Code under cotta-runner keeps running; the next daemon takes it over.
-  await input.liveTurnManager.closeAll({ keepRunners: true })
+  // First: no registry change may start a runtime (rebuildRuntimeAfterCliIdle) while the runtimes close.
   input.unsubscribeRegistry?.()
+  // Claude Code under cotta-runner keeps running; the next daemon reconnects to it.
+  await input.liveTurnManager.closeAll({ keepRunners: true })
   input.indexChangeNotifier.close()
   input.projectFilesWatcherRegistry?.close()
   input.sessionWatcherRegistry?.close()

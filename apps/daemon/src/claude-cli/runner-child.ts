@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { connect, type Socket } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
@@ -45,6 +45,17 @@ export function runnerSocketDirectory(): string {
   return join('/tmp', `cotta-runners-${process.getuid?.() ?? 'user'}`)
 }
 
+/**
+ * The runner directory holds sockets to Claude Code and its spooled output: it must be this user's own and closed to
+ * others. A directory another user made first (the /tmp fallback is a predictable path) is refused, not used.
+ */
+function assertPrivateDirectory(directory: string): void {
+  const info = lstatSync(directory)
+  const uid = process.getuid?.()
+  if (!info.isDirectory() || (uid !== undefined && info.uid !== uid) || (info.mode & 0o077) !== 0)
+    throw new Error(`Refusing to use ${directory} for cotta-runner: it must be a directory owned by this user with mode 0700.`)
+}
+
 /** Removes the logs of runners that are gone (their socket is): one killed, or one this daemon exited too soon to clean up after. */
 export function removeStaleRunnerLogs(directory = runnerSocketDirectory()): void {
   let names: string[]
@@ -84,6 +95,8 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
   readonly stdin: Writable
   readonly socketPath: string
   private childPid: number | undefined
+  /** The runner process this child started (not when taking one over): signalled directly before it has answered. */
+  private runnerPid: number | undefined
   private socket: Socket | null = null
   private buffer: Buffer = Buffer.alloc(0)
   private outgoing: string[] = []
@@ -100,6 +113,7 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
     else {
       const directory = target.socketDirectory ?? runnerSocketDirectory()
       mkdirSync(directory, { recursive: true, mode: 0o700 })
+      assertPrivateDirectory(directory)
       this.socketPath = join(directory, `${randomBytes(6).toString('base64url')}.sock`)
     }
     let pending = ''
@@ -137,6 +151,7 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
       closeSync(errors)
     }
     process_.unref()
+    this.runnerPid = process_.pid
     process_.once('error', (error) => this.fail(`Unable to run cotta-runner: ${error.message}`))
     process_.once('exit', (code, signal) => {
       // The runner exits on its own only after the client has acknowledged everything; earlier means it failed to start.
@@ -167,6 +182,14 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
 
   kill(signal: NodeJS.Signals = 'SIGTERM'): boolean {
     if (this.finished) return false
+    if (this.childPid === undefined && this.runnerPid !== undefined) {
+      // Not answered yet: a K would wait in this process, and be lost should it exit first (a shutdown deadline). The
+      // runner stops Claude Code itself on TERM (KILL after 5 s), or ends before starting it.
+      try {
+        process.kill(this.runnerPid, 'SIGTERM')
+      } catch {}
+      return true
+    }
     const name = signal === 'SIGKILL' ? 'KILL' : signal === 'SIGINT' ? 'INT' : 'TERM'
     this.send(`K ${name}`)
     return true
@@ -186,6 +209,11 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
       this.fail(`Unable to reach cotta-runner at ${this.socketPath}: ${error.message}`)
     })
     socket.once('connect', () => {
+      // Detached or failed while connecting: this connection is not wanted.
+      if (this.finished) {
+        socket.destroy()
+        return
+      }
       this.socket = socket
       socket.on('data', (chunk: Buffer) => this.receive(chunk))
       // After the exit, the runner closing the connection means it is done with its log.
@@ -265,9 +293,20 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
   }
 
   private flushed(callback: (error?: Error | null) => void): void {
+    const socket = this.socket
     if (this.finished) callback(new Error('Claude Code CLI exited.'))
-    else if (this.socket && this.childPid !== undefined && this.socket.writableNeedDrain) this.socket.once('drain', () => callback())
-    else callback()
+    else if (socket && this.childPid !== undefined && socket.writableNeedDrain) {
+      // Whichever comes first: the socket drains, or it goes away (and the write with it).
+      const settle = (error?: Error) => {
+        socket.off('drain', drained)
+        socket.off('close', closed)
+        callback(error)
+      }
+      const drained = () => settle()
+      const closed = () => settle(new Error('cotta-runner connection closed.'))
+      socket.once('drain', drained)
+      socket.once('close', closed)
+    } else callback()
   }
 
   private lost(reason: string): void {
@@ -279,6 +318,14 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
 
   private fail(message: string): void {
     if (this.finished) return
+    // Once Claude Code is known (the runner answered), a failure ends it like a lost connection: with exit and close,
+    // which the transport waits for. Before, the error alone ends the transport.
+    if (this.childPid !== undefined) {
+      this.stderr.write(`${message}\n`)
+      this.exit = { code: 1 }
+      this.finish()
+      return
+    }
     this.finished = true
     this.emit('error', new Error(message))
     this.stdout.end()

@@ -78,9 +78,12 @@ function queryOverChild(
     ownedPid = child.pid
     ownedProcesses.set(ownedPid, transport)
   })
-  child.once('exit', () => {
-    if (ownedPid !== undefined) ownedProcesses.delete(ownedPid)
-  })
+  const release = () => {
+    if (ownedPid !== undefined && ownedProcesses.get(ownedPid) === transport) ownedProcesses.delete(ownedPid)
+  }
+  child.once('exit', release)
+  // Also when it never started or could not be reached (no exit then): a recorded pid must not stay "ours" for good.
+  void transport.closed.then(release)
   const initialized = options.initialized
     ? Promise.resolve(options.initialized)
     : transport.request({ subtype: 'initialize', hooks: {}, sdkMcpServers: [] }).then((result) => {

@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// A spooled line: its number and where its record starts in the spool file.
@@ -59,11 +60,13 @@ impl Queue {
 
     fn spill(&mut self, seq: u64, line: &[u8]) -> io::Result<()> {
         if self.spool.is_none() {
+            // Created 0600 at once: it holds Claude Code's output.
             let file = OpenOptions::new()
                 .create(true)
                 .truncate(true)
                 .read(true)
                 .write(true)
+                .mode(0o600)
                 .open(&self.spool_path)?;
             set_private(&self.spool_path);
             self.spool = Some(file);

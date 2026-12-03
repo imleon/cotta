@@ -7,7 +7,7 @@ mod queue;
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -87,7 +87,8 @@ struct Log {
 
 impl Log {
     fn open(path: &Path) -> Log {
-        let file = OpenOptions::new().create(true).append(true).open(path).ok();
+        // Created 0600 at once (and kept 0600 if it was there before).
+        let file = OpenOptions::new().create(true).append(true).mode(0o600).open(path).ok();
         if file.is_some() {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
@@ -490,6 +491,11 @@ fn serve_client(runner: &Runner, stream: UnixStream) {
             replay.extend_from_slice(format!("X {exit}\n").as_bytes());
         }
         if writer.write_all(&replay).is_err() {
+            // The previous client is gone and this one could not take the replay: no client now, so the orphan
+            // timeout starts from here (without this it never would).
+            state.alone_since = Some(Instant::now());
+            runner.log.line(&format!("client {id} could not take the replay; closing"));
+            runner.changed.notify_all();
             return;
         }
         if state.child_exit.is_some() {

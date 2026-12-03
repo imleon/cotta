@@ -344,6 +344,33 @@ describe('LiveTurnManager', () => {
     }
   })
 
+  it("updates the cached models when a session's Claude Code reports others (a gateway's), and only the models", async () => {
+    const stock = { value: 'default', displayName: 'Default', description: 'stock' }
+    const gateway = { value: 'gw/model', displayName: 'Gateway model', description: 'from the gateway' }
+    let reported = [stock, gateway]
+    queryMock.mockImplementation(({ prompt }: { prompt: AsyncIterable<SDKUserMessage> }) =>
+      streamingQuery(prompt, { initializationResult: vi.fn().mockResolvedValue({ models: reported, commands: [{ name: 'project-only' }] }) } as Partial<Query>),
+    )
+    let stored: Record<string, unknown> = { modelCatalog: { models: [stock], account: 'kept' } }
+    const setMany = vi.fn((_scope: string, values: Record<string, unknown>) => {
+      stored = { ...stored, ...values }
+    })
+    const manager = new LiveTurnManager(undefined, undefined, undefined, { getAll: () => stored, setMany } as never)
+    const projectId = Buffer.from('/repo/a').toString('base64url')
+    try {
+      await manager.ensureRuntime({ projectId, sessionId: 'session-1' })
+      expect(setMany).toHaveBeenCalledWith('global', { modelCatalog: { models: [stock, gateway], account: 'kept' } })
+      await manager.closeAll()
+      // The same models again: nothing to write.
+      setMany.mockClear()
+      reported = [stock, gateway]
+      await manager.ensureRuntime({ projectId, sessionId: 'session-2' })
+      expect(setMany).not.toHaveBeenCalled()
+    } finally {
+      await manager.closeAll()
+    }
+  })
+
   it('returns the SDK initialization result after ensuring runtime', async () => {
     const initializationResult = { models: [{ value: 'model-a' }], raw: { source: 'sdk' } }
     queryMock.mockImplementation(({ prompt }: { prompt: AsyncIterable<SDKUserMessage> }) =>

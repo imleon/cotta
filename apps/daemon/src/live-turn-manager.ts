@@ -490,6 +490,23 @@ export class LiveTurnManager {
     return recovered
   }
 
+  /**
+   * Every Claude Code started reports the models it can use now (a gateway's included). When they differ from the
+   * cached catalog's, the cache takes them: the composer and Settings follow without a manual refresh. Only the models:
+   * the rest of a session's report (its project's commands) is not the machine's.
+   */
+  private refreshCachedModels(result: unknown): void {
+    const models = record(result)?.models
+    if (!this.settingsStore || !Array.isArray(models)) return
+    try {
+      const cached = readSettings(this.settingsStore).modelCatalog
+      if (cached && JSON.stringify(cached.models) === JSON.stringify(models)) return
+      this.settingsStore.setMany('global', { modelCatalog: { ...(cached ?? {}), models } })
+    } catch (error) {
+      console.error('model-catalog:refresh from session failed', error)
+    }
+  }
+
   /** The model catalog this machine cached (settings), for a runtime that is not initialized again. */
   private cachedModelCatalog(): ModelCatalogResponse {
     return readSettings(this.settingsStore).modelCatalog ?? { models: [] }
@@ -1064,6 +1081,7 @@ export class LiveTurnManager {
       .initializationResult()
       .then(async (result) => {
         runtime.initializationResult = result
+        if (!input.attach) this.refreshCachedModels(result)
         if (runtime.permissionMode !== input.permissionMode) {
           await sdkQuery.setPermissionMode(input.permissionMode)
           await this.recordPermissionMode(runtime, input.permissionMode)

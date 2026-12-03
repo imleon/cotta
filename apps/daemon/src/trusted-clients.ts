@@ -147,10 +147,13 @@ export class TrustedClientStore {
     const request = this.pairing(code)
     const now = this.now()
     if (!request) throw new PairingError('pairing_not_found')
+    // A revoked key stays revoked, however it asks again; checked before anything is marked approved.
+    if (this.client(request.clientId)?.revokedAtMs != null) throw new PairingError('client_revoked')
     if (request.approvedAtMs !== null) return this.client(request.clientId) as TrustedClient
     if (request.expiresAtMs <= now) throw new PairingError('pairing_expired')
     this.db.exec('BEGIN IMMEDIATE')
     try {
+      if (this.client(request.clientId)?.revokedAtMs != null) throw new PairingError('client_revoked')
       this.db
         .prepare(
           `INSERT INTO trusted_clients (${clientColumns}) VALUES (?, ?, ?, ?, 'local', ?, NULL)
@@ -163,9 +166,7 @@ export class TrustedClientStore {
       this.db.exec('ROLLBACK')
       throw error
     }
-    const client = this.client(request.clientId) as TrustedClient
-    if (client.revokedAtMs !== null) throw new PairingError('client_revoked')
-    return client
+    return this.client(request.clientId) as TrustedClient
   }
 
   /**

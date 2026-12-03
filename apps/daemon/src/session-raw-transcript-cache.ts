@@ -84,7 +84,10 @@ export async function readTranscriptLineBatch(transcriptPath: string, startOffse
   try {
     while (offset + remainder.length < snapshotSize && offset - startOffset < maxBytes) {
       const position = offset + remainder.length
-      const length = Math.min(buffer.length, snapshotSize - position)
+      // No further than the batch's budget (in reads of at least one batch, or the buffer, so a line longer than the
+      // budget is still read whole in few reads): a batch holds about maxBytes, however small.
+      const budget = Math.max(startOffset + maxBytes - position, Math.min(buffer.length, maxBytes))
+      const length = Math.min(buffer.length, snapshotSize - position, budget)
       const { bytesRead } = await file.read(buffer, 0, length, position)
       if (bytesRead === 0) break
       const data = Buffer.concat([remainder, buffer.subarray(0, bytesRead)])
@@ -458,8 +461,12 @@ export class SessionRawTranscriptCacheStore {
       const { lines, nextOffset } = await readTranscriptLineBatch(transcriptPath, offset, snapshotSize, this.syncBatchBytes)
       if (lines.length === 0) {
         if (!first) {
-          // The last batch ended exactly at the batch size: nothing more came, so it still needs its turn metadata.
-          if (!turnMetaSynced) this.turnMetaStore?.syncCachedSession(sessionId, { replace: startedWithReplace })
+          // The last batch ended exactly at the batch size: nothing more came, so it still needs its turn metadata,
+          // and the index the whole file's size (what is left is a line still being written, as a one-batch sync has).
+          if (!turnMetaSynced) {
+            this.turnMetaStore?.syncCachedSession(sessionId, { replace: startedWithReplace })
+            this.db.prepare('UPDATE session_index SET file_size = ? WHERE session_id = ?').run(snapshotSize, sessionId)
+          }
           break
         }
         if (replace) {
@@ -473,7 +480,11 @@ export class SessionRawTranscriptCacheStore {
       // Turn metadata rescans from its last unfinished turn, so it runs once, with the last batch: the one that did not
       // fill a batch (no complete line follows; a line still being written may).
       const last = nextOffset >= snapshotSize || nextOffset - offset < this.syncBatchBytes
-      result = mergeChanges(result, this.commitLines(sessionId, transcriptPath, lines, lineNo, fileMtimeMs, snapshotSize, replace, ownership, last ? { replace: startedWithReplace } : null))
+      // Until the last batch, the index records only what is committed: should this sync stop here (the daemon exits,
+      // a batch fails), the next scan sees the file is larger than indexed and carries on from the checkpoint, instead
+      // of finding size and time matching and skipping the rest for good.
+      const committedSize = last ? snapshotSize : nextOffset
+      result = mergeChanges(result, this.commitLines(sessionId, transcriptPath, lines, lineNo, fileMtimeMs, committedSize, replace, ownership, last ? { replace: startedWithReplace } : null))
       if (last) turnMetaSynced = true
       lineNo += lines.length
       offset = nextOffset

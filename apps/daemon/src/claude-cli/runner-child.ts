@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { connect, type Socket } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
@@ -39,7 +39,8 @@ export function resolveRunnerExecutable(env: NodeJS.ProcessEnv = process.env): s
 
 /** Where runner sockets live: `runners/` next to the database, or a per-user temp directory when that path is too long. */
 export function runnerSocketDirectory(): string {
-  const preferred = join(dirname(databasePath()), 'runners')
+  // Absolute: the runner binds the path from its own working directory.
+  const preferred = join(dirname(resolve(databasePath())), 'runners')
   if (preferred.length + 18 <= MAX_SOCKET_PATH) return preferred
   return join('/tmp', `cotta-runners-${process.getuid?.() ?? 'user'}`)
 }
@@ -53,7 +54,8 @@ export function removeStaleRunnerLogs(directory = runnerSocketDirectory()): void
     return
   }
   for (const name of names) {
-    if (name.endsWith('.sock.log') && !names.includes(name.slice(0, -'.log'.length))) rmSync(join(directory, name), { force: true })
+    const socket = name.replace(/\.(log|err)$/, '')
+    if (socket !== name && socket.endsWith('.sock') && !names.includes(socket)) rmSync(join(directory, name), { force: true })
   }
 }
 
@@ -126,12 +128,24 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
     const runnerArgs = ['claude', '--socket', this.socketPath, ...(target.cwd ? ['--cwd', target.cwd] : []), '--', target.command, ...target.args]
     // The runner calls setsid() itself; detached and no shared stdio so it outlives this process.
     const [file, args] = inSystemdService() ? ['systemd-run', ['--user', '--scope', '--quiet', target.runner, ...runnerArgs]] : [target.runner, runnerArgs]
-    const process_ = spawn(file, args, { env: target.env, stdio: 'ignore', detached: true })
+    // The runner reports a failure to start on stderr; kept in a file beside the socket until it answers.
+    const errors = openSync(this.errorPath, 'w', 0o600)
+    let process_: ReturnType<typeof spawn>
+    try {
+      process_ = spawn(file, args, { env: target.env, stdio: ['ignore', 'ignore', errors], detached: true })
+    } finally {
+      closeSync(errors)
+    }
     process_.unref()
     process_.once('error', (error) => this.fail(`Unable to run cotta-runner: ${error.message}`))
     process_.once('exit', (code, signal) => {
       // The runner exits on its own only after the client has acknowledged everything; earlier means it failed to start.
-      if (!this.socket && !this.finished) this.fail(`cotta-runner exited before it accepted a connection (${signal ?? code}).`)
+      if (this.socket || this.finished) return
+      let reason = ''
+      try {
+        reason = readFileSync(this.errorPath, 'utf8').trim().slice(-2_000)
+      } catch {}
+      this.fail(`cotta-runner exited before it accepted a connection (${signal ?? code})${reason ? `: ${reason}` : '.'}`)
     })
     this.connect(Date.now(), true)
   }
@@ -209,6 +223,7 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
         return
       }
       this.childPid = typeof hello.pid === 'number' ? hello.pid : undefined
+      rmSync(this.errorPath, { force: true })
       this.socket?.write(`R ${this.ackedSeq}\n`)
       for (const queued of this.outgoing.splice(0)) this.socket?.write(queued)
       this.emit('spawn')
@@ -297,7 +312,12 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
     }, 1_000).unref()
   }
 
+  private get errorPath(): string {
+    return `${this.socketPath}.err`
+  }
+
   private removeLog(): void {
     rmSync(`${this.socketPath}.log`, { force: true })
+    rmSync(this.errorPath, { force: true })
   }
 }

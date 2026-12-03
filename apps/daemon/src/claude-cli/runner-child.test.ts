@@ -87,7 +87,8 @@ describe.skipIf(!runner)('RunnerChild', { timeout: 20_000 }, () => {
       child.once('error', (error: Error) => resolve(`error: ${error.message}`))
       child.once('exit', (code, signal) => resolve(`exit: ${signal ?? code}`))
     })
-    expect(outcome).toMatch(/^(error|exit):/)
+    // The runner's own message (it could not start the command) is in the error.
+    expect(outcome).toMatch(/^error: cotta-runner exited before it accepted a connection \(1\): cotta-runner: could not start/)
   })
 
   it('detaches without stopping Claude Code, and a new client gets the unacknowledged lines again', async () => {
@@ -125,6 +126,7 @@ describe.skipIf(!runner)('RunnerChild', { timeout: 20_000 }, () => {
     const runners = join(directory, 'stale')
     mkdirSync(runners)
     writeFileSync(join(runners, 'gone.sock.log'), '')
+    writeFileSync(join(runners, 'gone.sock.err'), '')
     writeFileSync(join(runners, 'live.sock'), '')
     writeFileSync(join(runners, 'live.sock.log'), '')
     removeStaleRunnerLogs(runners)

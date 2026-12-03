@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Run on a branch by hand (gh workflow run ci.yml --ref <branch>), e.g. to try Linux-only tests.
+  workflow_dispatch:
 
 jobs:
   test-and-typecheck:

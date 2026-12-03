@@ -330,7 +330,8 @@ describe('LiveTurnManager', () => {
       expect(queryMock).toHaveBeenCalledWith(
         expect.objectContaining({
           options: expect.objectContaining({
-            env: expect.objectContaining({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '80', COTTA_TEST_ENV: 'kept' }),
+            // Only what this session adds; query() starts from a login's environment, not the daemon's (COTTA_TEST_ENV).
+            env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '80' },
           }),
         }),
       )

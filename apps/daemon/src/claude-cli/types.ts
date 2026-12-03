@@ -49,6 +49,7 @@ export type CanUseToolOptions = {
 }
 export type QueryOptions = {
   cwd: string
+  /** Added to the login environment Claude Code starts with (query.ts); not a whole environment. */
   env?: NodeJS.ProcessEnv
   sessionId?: string
   resume?: string

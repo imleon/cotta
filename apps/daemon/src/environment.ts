@@ -168,12 +168,41 @@ export async function detectEnvironment(
   return environment
 }
 
+/** The environment last applied to this process (detected now or read back), for `loginSessionEnvironment`. */
+let appliedEnvironment: DetectedEnvironment | null = null
+
+/**
+ * What a login session carries beyond what login(1) hands the shell: on Linux pam_systemd sets these for an SSH login,
+ * and `systemd-run --user` (which moves cotta-runner out of the daemon's service) needs them to reach the user's bus.
+ */
+const SESSION_VARIABLES = ['XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']
+
+/**
+ * The environment Claude Code (and cotta-runner) start with: what a fresh login gives the user, as if they opened a
+ * terminal or came in over SSH. That is the login's own variables, the session's, and what their shell's profile and
+ * rc files set (the detected environment, PATH included). Nothing of the daemon's process: not its service manager's
+ * variables (INVOCATION_ID, XPC_SERVICE_NAME, …), nor its own (COTTA_*, PORT); so it is the same whether launchd,
+ * systemd or `cotta start` runs the daemon. Without any detected environment, the daemon's PATH stands in for the
+ * shell's.
+ */
+export function loginSessionEnvironment(environment: DetectedEnvironment | null = appliedEnvironment, env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const result = loginEnvironment(environment?.shell ?? userShell(env), env)
+  for (const name of SESSION_VARIABLES) {
+    const value = env[name]
+    if (value) result[name] = value
+  }
+  for (const [name, value] of Object.entries(environment?.env ?? {})) if (carriedVariable(name)) result[name] = value
+  result.PATH = environment ? mergePath(environment.path, result.PATH) : (env.PATH ?? result.PATH)
+  return result
+}
+
 /**
  * Applies a detected environment to this process, so the CLI and everything it spawns see the user's setup: the
  * user's variables (their values win over the service's, except the daemon's own), and their PATH in front.
  */
 export function applyDetectedEnvironment(environment: DetectedEnvironment | null, env: NodeJS.ProcessEnv = process.env): void {
   if (!environment) return
+  if (env === process.env) appliedEnvironment = environment
   for (const [name, value] of Object.entries(environment.env ?? {})) if (carriedVariable(name)) env[name] = value
   env.PATH = mergePath(environment.path, env.PATH)
 }

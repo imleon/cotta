@@ -11,7 +11,7 @@ export type ModelCatalogProvider = (cwd?: string) => Promise<ModelCatalogRespons
  */
 export function modelCatalogProvider(env?: Record<string, string>): ModelCatalogProvider {
   return async (cwd = homedir()) => {
-    const options = env ? { cwd, env: { ...process.env, ...env } } : { cwd }
+    const options = env ? { cwd, env } : { cwd }
     const cliQuery = query({ prompt: (async function* () {})(), options })
     try {
       return await cliQuery.initializationResult()

@@ -238,6 +238,17 @@ describe('persistent CLI query', () => {
     expect(args).not.toContain('--system-prompt')
   })
 
+  it("passes the daemon's own environment when the caller gives none", async () => {
+    await fakeCli()
+    const runtime = query({ prompt: (async function* () {})(), options: { cwd: '/tmp' } })
+    queries.push(runtime)
+    await runtime.initializationResult()
+    const env = spawnMock.mock.calls[0]?.[2].env as NodeJS.ProcessEnv
+    expect(env.PATH).toBe(process.env.PATH)
+    expect(env.HOME).toBe(process.env.HOME)
+    expect(env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS).toBe('1')
+  })
+
   it('rejects contradictory new/resume identities rather than choosing one', () => {
     expect(() => claudeArguments({ cwd: '/tmp', sessionId: 'a', resume: 'b' })).toThrow('both sessionId and resume')
   })

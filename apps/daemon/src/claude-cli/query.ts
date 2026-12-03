@@ -32,7 +32,8 @@ export function claudeArguments(options: QueryOptions): string[] {
 export function query({ prompt, options }: { prompt: AsyncIterable<SDKUserMessage>; options: QueryOptions }): Query {
   const args = claudeArguments(options)
   // Claude Code reports its state, which a daemon reconnecting to it later relies on.
-  const env = claudeProcessEnv({ ...options.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' })
+  // Without an env of its own, Claude Code gets the daemon's (PATH, HOME, XDG_RUNTIME_DIR for systemd-run, …).
+  const env = claudeProcessEnv({ ...(options.env ?? process.env), CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' })
   // Always under cotta-runner, which holds Claude Code's pipes so it outlives daemon restarts.
   const runner = resolveRunnerExecutable()
   if (!runner) throw new Error('cotta-runner was not found (bin/cotta-runner next to the daemon, or COTTA_RUNNER_PATH).')

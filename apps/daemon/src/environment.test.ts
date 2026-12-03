@@ -150,6 +150,34 @@ describe('detected environment', () => {
     expect(await probeShellPath('/nonexistent/shell')).toBeNull()
   })
 
+  it('returns as soon as the shell has printed, even when its rc files leave a process holding the output open', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cotta-shell-'))
+    try {
+      const shell = join(dir, 'shell')
+      // An rc file that starts something in the background (it inherits stdout), then the probe's own command.
+      await writeFile(shell, '#!/bin/sh\nsleep 5 &\nexec /bin/sh -c "$4"\n', { mode: 0o755 })
+      const started = Date.now()
+      const env = await probeShellEnvironment(shell, 4_000)
+      expect(env?.PATH).toBeTruthy()
+      expect(Date.now() - started).toBeLessThan(2_500)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('gives up at the timeout on a shell that hangs, without waiting for what it started', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cotta-shell-'))
+    try {
+      const shell = join(dir, 'shell')
+      await writeFile(shell, '#!/bin/sh\nsleep 30 &\nsleep 30\n', { mode: 0o755 })
+      const started = Date.now()
+      expect(await probeShellEnvironment(shell, 300)).toBeNull()
+      expect(Date.now() - started).toBeLessThan(2_000)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('starts the shell like a fresh login: nothing of the session the detection runs in', async () => {
     const previous = { CLAUDECODE: process.env.CLAUDECODE, GIT_EDITOR: process.env.GIT_EDITOR }
     process.env.CLAUDECODE = '1'

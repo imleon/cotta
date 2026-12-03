@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -35,8 +35,12 @@ export function readMachineRecord(dir = identityDir()): MachineRecord | null {
   return machineRecordSchema.parse(JSON.parse(readFileSync(path, 'utf8')))
 }
 
+/** Written whole and renamed into place: the daemon's heartbeat reads it every minute, never half-written. */
 function writeMachineRecord(record: MachineRecord, dir = identityDir()): void {
-  writeFileSync(machineRecordPath(dir), `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })
+  const path = machineRecordPath(dir)
+  const temporary = `${path}.${process.pid}.tmp`
+  writeFileSync(temporary, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })
+  renameSync(temporary, path)
 }
 
 export function machinePlatform(): 'darwin' | 'linux' {
@@ -163,6 +167,15 @@ export function startCloudHeartbeat(input: {
   let lastStatus: number | null = null
   let stopped = false
   const beat = async () => {
+    try {
+      await beatOnce()
+    } catch (error) {
+      // A heartbeat runs on its own timer, with nothing awaiting it: a failure (an unreadable machine record, a bad
+      // reply) is logged, never left to take the daemon down.
+      log(`Cloud heartbeat skipped: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  const beatOnce = async () => {
     const record = input.record()
     if (!record) return
     const status = await sendHeartbeat({ ...input, record })

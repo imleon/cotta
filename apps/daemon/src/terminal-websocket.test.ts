@@ -1,10 +1,11 @@
 import { createServer } from 'node:http'
+import { connect as connectTcp } from 'node:net'
 import { tmpdir } from 'node:os'
 import { Hono } from 'hono'
 import { afterEach, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
 import { type Pty, TerminalRegistry } from './terminal-registry.js'
-import { attachTerminalWebSocket, registerTerminalRoutes } from './terminal-websocket.js'
+import { attachTerminalWebSocket, CLOSE_CLIENT_REVOKED, registerTerminalRoutes } from './terminal-websocket.js'
 
 const servers: import('node:http').Server[] = []
 
@@ -40,10 +41,10 @@ function setup() {
   return { registry, app, written, resized, output: (data: string) => output(data) }
 }
 
-async function listen(registry: TerminalRegistry) {
+async function listen(registry: TerminalRegistry, options: { watchClient?: () => () => boolean; recheckMs?: number } = {}) {
   const server = createServer()
   servers.push(server)
-  attachTerminalWebSocket({ server, registry, trustedClient })
+  attachTerminalWebSocket({ server, registry, trustedClient, ...options })
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   return (server.address() as import('node:net').AddressInfo).port
 }
@@ -110,5 +111,48 @@ describe('terminal sockets', () => {
     expect(await connect(port, id, {})).toEqual({ status: 403 })
     expect(await connect(port, id, { Authorization: APP, Origin: `http://127.0.0.1:${port}` })).toEqual({ status: 403 })
     expect(await connect(port, '00000000-0000-0000-0000-000000000000', { Authorization: APP })).toEqual({ status: 404 })
+  })
+
+  it('answer a malformed target with 400 instead of taking the daemon down', async () => {
+    const { registry } = setup()
+    const port = await listen(registry)
+    const response = await new Promise<string>((resolve, reject) => {
+      const socket = connectTcp(port, '127.0.0.1', () =>
+        socket.write('GET //:80/ HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'),
+      )
+      let text = ''
+      socket.on('data', (chunk) => (text += chunk))
+      socket.on('close', () => resolve(text))
+      socket.on('error', reject)
+    })
+    expect(response).toMatch(/^HTTP\/1.1 400/)
+    // Still serving.
+    const { id } = registry.create()
+    const after = await connect(port, id, { Authorization: APP })
+    expect('client' in after).toBe(true)
+    if ('client' in after) after.client.close()
+  })
+
+  it('end once their client is revoked: on its next message, or at the next check', async () => {
+    const { registry, written } = setup()
+    let trusted = true
+    const port = await listen(registry, { watchClient: () => () => trusted, recheckMs: 50 })
+
+    const first = registry.create()
+    const onMessage = await connect(port, first.id, { Authorization: APP })
+    if (!('client' in onMessage)) throw new Error('refused')
+    const closedOnMessage = new Promise<number>((resolve) => onMessage.client.once('close', (code) => resolve(code)))
+    trusted = false
+    onMessage.client.send(JSON.stringify({ type: 'input', data: 'rm -rf ~\r' }))
+    expect(await closedOnMessage).toBe(CLOSE_CLIENT_REVOKED)
+    expect(written).toEqual([])
+
+    trusted = true
+    const second = registry.create()
+    const idle = await connect(port, second.id, { Authorization: APP })
+    if (!('client' in idle)) throw new Error('refused')
+    const closedIdle = new Promise<number>((resolve) => idle.client.once('close', (code) => resolve(code)))
+    trusted = false
+    expect(await closedIdle).toBe(CLOSE_CLIENT_REVOKED)
   })
 })

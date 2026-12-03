@@ -1,6 +1,6 @@
 import { X509Certificate } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:https'
 import { isIP } from 'node:net'
 import { type NetworkInterfaceInfo, networkInterfaces } from 'node:os'
@@ -94,24 +94,57 @@ export function directUrl(host: string, port: number): string {
   return `https://${host.includes(':') ? `[${host}]` : host}:${port}`
 }
 
-/** The listener's certificate: made on first use beside the machine identity, kept so clients can pin it. */
+/** A key with no certificate older than this was left by a process that died between the two: made again. */
+const HALF_WRITTEN_CERTIFICATE_MS = 10_000
+
+function pause(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+/**
+ * The listener's certificate: made on first use beside the machine identity, kept so clients can pin it. The daemon and
+ * `cotta connect` may make it at once: the key is created exclusively (the first process wins) and the certificate is
+ * renamed into place last, so a certificate present means the pair is whole. A key alone is another process between
+ * the two steps (it waits a moment) or one that died there (made again).
+ */
 export function loadOrCreateDirectCertificate(dir = identityDir()): { keyPem: string; certificatePem: string; fingerprint: string } {
   const keyPath = join(dir, 'direct-tls.key')
   const certificatePath = join(dir, 'direct-tls.crt')
-  if (!existsSync(keyPath) || !existsSync(certificatePath)) {
+  for (let attempt = 0; ; attempt++) {
+    if (existsSync(certificatePath) && existsSync(keyPath)) {
+      const keyPem = readFileSync(keyPath, 'utf8')
+      const certificatePem = readFileSync(certificatePath, 'utf8')
+      return { keyPem, certificatePem, fingerprint: certificateFingerprint(new X509Certificate(certificatePem).raw) }
+    }
+    if (existsSync(keyPath)) {
+      let age = 0
+      try {
+        age = Date.now() - statSync(keyPath).mtimeMs
+      } catch {}
+      if (age < HALF_WRITTEN_CERTIFICATE_MS && attempt < 200) {
+        pause(50)
+        continue
+      }
+      rmSync(keyPath, { force: true })
+    }
     mkdirSync(dir, { recursive: true, mode: 0o700 })
     const created = createSelfSignedCertificate()
-    // `wx`: when the daemon and `cotta connect` race, the first writer wins and the other reads its files.
+    const keyTemporary = `${keyPath}.${process.pid}.tmp`
+    const certificateTemporary = `${certificatePath}.${process.pid}.tmp`
+    writeFileSync(keyTemporary, created.keyPem, { mode: 0o600 })
+    writeFileSync(certificateTemporary, created.certificatePem, { mode: 0o644 })
     try {
-      writeFileSync(keyPath, created.keyPem, { mode: 0o600, flag: 'wx' })
-      writeFileSync(certificatePath, created.certificatePem, { mode: 0o644, flag: 'wx' })
+      // link() fails when the key exists: exactly one process gets to publish its pair.
+      linkSync(keyTemporary, keyPath)
     } catch (error) {
+      rmSync(certificateTemporary, { force: true })
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      continue
+    } finally {
+      rmSync(keyTemporary, { force: true })
     }
+    renameSync(certificateTemporary, certificatePath)
   }
-  const keyPem = readFileSync(keyPath, 'utf8')
-  const certificatePem = readFileSync(certificatePath, 'utf8')
-  return { keyPem, certificatePem, fingerprint: certificateFingerprint(new X509Certificate(certificatePem).raw) }
 }
 
 type DirectEnv = { direct?: true }

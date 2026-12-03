@@ -121,6 +121,23 @@ describe('cloud heartbeat', () => {
     expect(log.mock.calls.map(([message]) => message)).toEqual(['Cloud heartbeat failed (unreachable); local operation continues.', 'Cloud heartbeat ok (m_1)'])
   })
 
+  it('logs a heartbeat that throws (an unreadable machine record) instead of taking the daemon down', async () => {
+    const { identity } = await identityFixture()
+    const log = vi.fn()
+    const stop = startCloudHeartbeat({
+      identity,
+      record: () => {
+        throw new SyntaxError('Unexpected end of JSON input')
+      },
+      version: '0.2.0',
+      intervalMs: 5,
+      log,
+    })
+    await expect(stop.beatNow()).resolves.toBeUndefined()
+    stop()
+    expect(log).toHaveBeenCalledWith('Cloud heartbeat skipped: Unexpected end of JSON input')
+  })
+
   it('explains a cloud it cannot reach instead of crashing', async () => {
     const { identity } = await identityFixture()
     const lines: string[] = []

@@ -1,16 +1,20 @@
+import { execFile } from 'node:child_process'
 import { generateKeyPairSync, type KeyObject, randomBytes, sign } from 'node:crypto'
+import { utimesSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { request as httpsRequest } from 'node:https'
+import { createRequire } from 'node:module'
 import { type AddressInfo, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { connect } from 'node:tls'
+import { promisify } from 'node:util'
 import { Hono } from 'hono'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ClientAuthenticator, clientAuthMessage } from './client-auth.js'
 import { createCottaDatabase } from './database.js'
-import { currentInterfaceAddress, DirectListener, directGuard, interfaceFor, readDirectStatus, resolveAddress, writeDirectConfig } from './direct-listener.js'
+import { currentInterfaceAddress, DirectListener, directGuard, interfaceFor, loadOrCreateDirectCertificate, readDirectStatus, resolveAddress, writeDirectConfig } from './direct-listener.js'
 import { DIRECT_PAIR_CODE_TTL_MS, DirectPairError, DirectPairing, directPairProofs, registerDirectPairRoute } from './direct-pairing.js'
 import { createApp } from './index.js'
 import { keyId, rawPublicKey } from './machine-identity.js'
@@ -327,4 +331,46 @@ describe('DirectListener', () => {
     expect(JSON.parse(response.body)).toEqual({ clientId: client.clientId, machine, proof: expectedDaemonProof })
     expect(clients.activeClient(client.clientId)).not.toBeNull()
   })
+})
+
+describe('direct certificate', () => {
+  const dirs: string[] = []
+  afterEach(async () => {
+    await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
+  })
+  const tempDir = async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cotta-cert-'))
+    dirs.push(dir)
+    return dir
+  }
+
+  it('is made once and kept', async () => {
+    const dir = await tempDir()
+    const first = loadOrCreateDirectCertificate(dir)
+    expect(loadOrCreateDirectCertificate(dir).fingerprint).toBe(first.fingerprint)
+  })
+
+  it('is made again when a process died between writing the key and the certificate', async () => {
+    const dir = await tempDir()
+    writeFileSync(join(dir, 'direct-tls.key'), 'half-written', { mode: 0o600 })
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(join(dir, 'direct-tls.key'), old, old)
+    const made = loadOrCreateDirectCertificate(dir)
+    expect(made.keyPem).toContain('PRIVATE KEY')
+    expect(loadOrCreateDirectCertificate(dir).fingerprint).toBe(made.fingerprint)
+  })
+
+  it('comes out the same for processes that make it at once (the daemon and cotta connect)', async () => {
+    const dir = await tempDir()
+    const loader = createRequire(import.meta.url).resolve('tsx')
+    const script = `import { loadOrCreateDirectCertificate } from ${JSON.stringify(new URL('./direct-listener.ts', import.meta.url).href)}; process.stdout.write(loadOrCreateDirectCertificate(${JSON.stringify(dir)}).fingerprint)`
+    const run = () =>
+      promisify(execFile)(process.execPath, ['--import', loader, '--input-type=module', '-e', script], {
+        env: { ...process.env, TSX_TSCONFIG_PATH: new URL('../tsconfig.dev.json', import.meta.url).pathname },
+      })
+    const results = await Promise.all([run(), run(), run(), run()])
+    const fingerprints = new Set(results.map(({ stdout }) => stdout))
+    expect(fingerprints.size).toBe(1)
+    expect(loadOrCreateDirectCertificate(dir).fingerprint).toBe([...fingerprints][0])
+  }, 30_000)
 })

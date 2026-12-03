@@ -71,6 +71,11 @@ export class ClientAuthenticator {
     return { token, expiresAtMs }
   }
 
+  /** Whether a client is still trusted (not revoked), whatever became of its tokens. */
+  stillTrusted(clientId: string): boolean {
+    return this.store.activeClient(clientId) !== null
+  }
+
   /** The trusted client behind a bearer token, or null when the token is unknown, expired or its client was revoked. */
   authenticate(token: string): TrustedClient | null {
     const session = this.sessions.get(token)

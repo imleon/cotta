@@ -286,7 +286,8 @@ export async function runServer(): Promise<boolean> {
     },
   })
   // Direct connections (`cotta connect`): a TLS listener on the interface the user connects to, reported in heartbeats.
-  const terminalSockets = (server: Pick<import('node:http').Server, 'on'>) => attachTerminalWebSocket({ server, registry: core.terminalRegistry, trustedClient: auth.trustedClient })
+  const terminalSockets = (server: Pick<import('node:http').Server, 'on'>) =>
+    attachTerminalWebSocket({ server, registry: core.terminalRegistry, trustedClient: auth.trustedClient, watchClient: auth.watchClient })
   const directListener = new DirectListener({ app, settings: core.settingsStore, certificate: directCertificate, onChange: () => core.directAddressesChanged(), onServer: terminalSockets })
   core.setDirectAddresses(() => {
     const current = directListener.current()

@@ -172,6 +172,8 @@ type SessionRuntime = {
   closed: boolean
   idleTimer: ReturnType<typeof setTimeout> | null
   startedAtMs: number
+  /** Why the runtime is being closed, for the turn it ends (set by an external owner taking the session over). */
+  closeReason?: string
 }
 
 type RuntimeOptions = { projectId?: string; sessionId: string; permissionMode: PermissionMode; model?: ModelSelection | DefaultTurnOption; effort?: EffortLevel | null }
@@ -401,6 +403,8 @@ export class LiveTurnManager {
     if (options.rebuildAfterCliIdle === false) this.rebuildAfterExternalOwnerGenerations.delete(sessionId)
     else this.rebuildAfterExternalOwnerGenerations.set(sessionId, generation)
     runtime.stale = true
+    // If the stream ends first, closeRuntime ends the turn, with this reason.
+    runtime.closeReason = errorMessage
     const closing = (async () => {
       if (runtime.currentUserMessageUuid !== null) {
         const userMessageUuid = runtime.currentUserMessageUuid
@@ -619,7 +623,7 @@ export class LiveTurnManager {
     if (activeUserMessageUuid) {
       this.finishTurn(runtime, activeUserMessageUuid, 'error')
       runtime.currentUserMessageUuid = null
-      this.publish(runtime, cottaLiveTurnFailed({ error: 'Session closed before the turn completed.', sessionId: runtime.sessionId }))
+      this.publish(runtime, cottaLiveTurnFailed({ error: runtime.closeReason ?? 'Session closed before the turn completed.', sessionId: runtime.sessionId }))
     }
     runtime.closed = true
     const hadPendingApprovals = runtime.pendingToolApprovals.size > 0
@@ -1142,6 +1146,7 @@ export class LiveTurnManager {
             sessionId: runtime.sessionId,
           }),
         )
+        runtime.currentUserMessageUuid = null
       }
     } catch (error) {
       console.error('live-runtime:drain failed', error)
@@ -1155,9 +1160,15 @@ export class LiveTurnManager {
             sessionId: runtime.sessionId,
           }),
         )
+        runtime.currentUserMessageUuid = null
       }
     } finally {
-      runtime.currentUserMessageUuid = null
+      // A turn still open here (the runtime went stale mid-stream: an external owner took the session over) is ended
+      // by closeRuntime, with the reason it was closed for; never left "running". Unless the session has moved on to
+      // another turn, which this runtime must not end.
+      const state = this.runStateBySession.get(runtime.sessionId)
+      const stillThisTurn = state?.phase !== 'idle' && state?.activeUserMessageUuid === runtime.currentUserMessageUuid
+      if (!stillThisTurn) runtime.currentUserMessageUuid = null
       // Background tasks keep a live stream alive, not a process whose stream has ended.
       await this.closeRuntime(runtime)
     }

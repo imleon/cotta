@@ -7,15 +7,11 @@ import { ProjectFolderIcon } from './session-history'
 
 export const APP_NAV_ITEMS = [
   { key: 'chat', label: 'Chat', path: '/' },
-  { key: 'agents', label: 'Agents', path: '/agents' },
   { key: 'automations', label: 'Automations', path: '/automations' },
   { key: 'skills', label: 'Skills', path: '/skills' },
   { key: 'mcp', label: 'MCP', path: '/mcp' },
-  { key: 'shares', label: 'Shares', path: '/shares' },
   { key: 'settings', label: 'Settings', path: '/settings' },
 ] as const
-
-const APP_QUICK_NAV_ITEMS = APP_NAV_ITEMS.filter((item) => item.key === 'agents' || item.key === 'shares')
 
 export type AppNavKey = (typeof APP_NAV_ITEMS)[number]['key']
 
@@ -55,16 +51,6 @@ export function terminalOpenFromLocation(location: PathLocation): boolean {
 }
 
 function AppNavIcon({ itemKey }: { itemKey: AppNavKey | 'terminal' }) {
-  if (itemKey === 'agents') {
-    return (
-      <svg viewBox="0 0 24 24" aria-hidden="true" data-icon="RobotOutlined">
-        <path
-          d="M9 3h6v2h-2v2h4a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-8a3 3 0 0 1 3-3h4V5H9V3Zm-2 6a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-8a1 1 0 0 0-1-1H7Zm2 3a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Zm6 0a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3Z"
-          fill="currentColor"
-        />
-      </svg>
-    )
-  }
   if (itemKey === 'chat') {
     return (
       <svg viewBox="0 0 20 20" aria-hidden="true">
@@ -100,16 +86,6 @@ function AppNavIcon({ itemKey }: { itemKey: AppNavKey | 'terminal' }) {
           fill="currentColor"
         />
         <path d="M3 2c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h8v2H8a1 1 0 1 0 0 2h8a1 1 0 1 0 0-2h-3v-2h8c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2H3Zm0 2h18v12H3V4Z" fill="currentColor" />
-      </svg>
-    )
-  }
-  if (itemKey === 'shares') {
-    return (
-      <svg viewBox="0 0 20 20" aria-hidden="true" data-icon="ShareOutlined" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-        <circle cx="15" cy="4.5" r="2.2" />
-        <circle cx="5" cy="10" r="2.2" />
-        <circle cx="15" cy="15.5" r="2.2" />
-        <path d="m7 8.9 6-3.3M7 11.1l6 3.3" />
       </svg>
     )
   }
@@ -215,25 +191,6 @@ export function AppSidebar({
         </div>
         {/* biome-ignore lint/a11y/useSemanticElements: grid nav container; <fieldset> would add UA border, padding and min-width */}
         <div className="app-sidebar-quick-nav" role="group" aria-label="Apps and Tool Panels">
-          {APP_QUICK_NAV_ITEMS.map((item) => {
-            const key = item.key
-            return (
-              <a
-                key={key}
-                className={`app-sidebar-quick-nav-link ${activeAppNav === key ? 'active' : ''}`}
-                href={item.path}
-                onClick={(event) => navigate(event, key)}
-                aria-current={activeAppNav === key ? 'page' : undefined}
-                aria-label={item.label}
-                title={item.label}
-              >
-                <span className="app-nav-icon" aria-hidden="true">
-                  <AppNavIcon itemKey={key} />
-                </span>
-                <span className="app-sidebar-quick-nav-label">{item.label}</span>
-              </a>
-            )
-          })}
           {onOpenTerminal ? (
             <button
               className={`app-sidebar-quick-nav-link ${terminalOpen ? 'active' : ''}`}
@@ -276,15 +233,11 @@ export function AppSidebar({
       <nav className="app-sidebar-footer" aria-label="Settings and account">
         {authSession?.authenticated ? (
           <button className="app-sidebar-profile" type="button" onClick={onOpenAccount} aria-label="Account" title="Account">
-            {authSession.user?.avatarUrl ? (
-              <img src={authSession.user.avatarUrl} alt="" />
-            ) : (
-              <svg viewBox="0 0 20 20" aria-hidden="true">
-                <circle cx="10" cy="7" r="3" />
-                <path d="M4.5 17a5.5 5.5 0 0 1 11 0" />
-              </svg>
-            )}
-            <span className="app-sidebar-profile-label">{authSession.user?.login ? `@${authSession.user.login}` : 'Profile'}</span>
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <circle cx="10" cy="7" r="3" />
+              <path d="M4.5 17a5.5 5.5 0 0 1 11 0" />
+            </svg>
+            <span className="app-sidebar-profile-label">Profile</span>
           </button>
         ) : (
           <button className="app-sidebar-profile" type="button" disabled aria-label="Account" title="Account">

@@ -3,7 +3,6 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Group, Panel, Separator, usePanelRef } from 'react-resizable-panels'
 import { TimelineSnapshotStaleError } from './api'
-import { AgentsPage } from './app/agents-page'
 import {
   APP_NAV_ITEMS,
   APP_SIDEBAR_COLLAPSE_WIDTH,
@@ -32,7 +31,6 @@ import { SessionPane, type SessionPaneProps } from './app/session-pane'
 import { resetSessionSearchCache, type SessionSignals, selectedSessionFromRailCache, sessionQueryKeys } from './app/session-query-refresh'
 import { SessionSearchDialog } from './app/session-search-dialog'
 import { SettingsPage } from './app/settings-page'
-import { ShareManagementPanel } from './app/share-management-panel'
 import { mostUrgentTabStatus } from './app/tab-status'
 import { terminalTitle } from './app/terminal-panel'
 import { TOOLS_TAB_LABEL, ToolsArea, ToolsTabIcon } from './app/tools-area'
@@ -94,11 +92,10 @@ function sameSelectionView(left: MachineSelectionView, right: MachineSelectionVi
  * A session pane with its own machine's settings (models, defaults) and signed-in user. Mount it inside that machine's
  * scope; for the shell's machine these are the shell's own queries.
  */
-function MachineSessionPane(props: Omit<SessionPaneProps, 'settings' | 'githubLogin'>) {
+function MachineSessionPane(props: Omit<SessionPaneProps, 'settings'>) {
   const api = useMachineApi()
   const settings = useQuery({ queryKey: ['settings'], queryFn: api.fetchSettings, retry: false })
-  const authSession = useQuery({ queryKey: ['auth-session'], queryFn: api.fetchAuthSession, retry: false })
-  return <SessionPane {...props} settings={settings.data?.settings ?? DEFAULT_SETTINGS} githubLogin={authSession.data?.authenticated ? (authSession.data.user?.login ?? null) : null} />
+  return <SessionPane {...props} settings={settings.data?.settings ?? DEFAULT_SETTINGS} />
 }
 
 function PlaceholderPage({ title }: { title: string }) {
@@ -375,11 +372,6 @@ export function WorkspaceShell() {
     if (nextNav === 'chat') beginNewConversation()
     navigation.push(appNavPath(nextNav))
     setActiveAppNav(nextNav)
-  }
-
-  async function handleLogout() {
-    await api.logout()
-    await authSession.refetch()
   }
 
   const beginSelectionIntent = useCallback((): number => {
@@ -836,11 +828,6 @@ export function WorkspaceShell() {
     setSearchNavigation(
       location.turnId ? { sessionId: location.sessionId, anchorTurnId: location.turnId, target: { kind: 'message', turnId: location.turnId, messageUuid: location.turnId, queryNonce } } : null,
     )
-  }
-
-  function handleOpenSharedTurn(sessionId: string, turnId: string) {
-    showChat()
-    void openSessionLocation({ sessionId, turnId }, ownMachineId)
   }
 
   applyLocationSessionRef.current = async (location) => {
@@ -1390,15 +1377,7 @@ export function WorkspaceShell() {
           />
         </section>
         <section className="app-route-view" hidden={workspaceActive}>
-          {activeAppNav === 'agents' ? (
-            <AgentsPage setStatus={setToast} />
-          ) : activeAppNav === 'settings' ? (
-            <SettingsPage settings={settings} authSession={authSession.data} onLogout={handleLogout} />
-          ) : activeAppNav === 'shares' ? (
-            <ShareManagementPanel onOpenTurn={handleOpenSharedTurn} sharingEnabled={!!settings.publicBaseUrl} />
-          ) : (
-            <PlaceholderPage title={APP_NAV_ITEMS.find((item) => item.key === activeAppNav)?.label ?? 'Page'} />
-          )}
+          {activeAppNav === 'settings' ? <SettingsPage settings={settings} /> : <PlaceholderPage title={APP_NAV_ITEMS.find((item) => item.key === activeAppNav)?.label ?? 'Page'} />}
         </section>
       </div>
       {selectedScope ? (

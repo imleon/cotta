@@ -113,7 +113,7 @@ describe('client authentication over HTTP', () => {
     const machine = loadOrCreateMachineIdentity(join(await tempDir(), 'identity'))
     const authenticator = new ClientAuthenticator(clients, machine)
     const app = createTestApp({}, undefined, {
-      auth: createAuth({ github: { allowedUsers: 'someone', sessionSecret: 'test-secret' }, clientAuthenticator: authenticator }),
+      auth: createAuth({ clientAuthenticator: authenticator }),
       clientAuthenticator: authenticator,
     })
     const json = (path: string, body: unknown) => app.request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
@@ -145,7 +145,7 @@ describe('client authentication over HTTP', () => {
     const { token } = (await session.json()) as { token: string }
     const authorized = { headers: { Authorization: `Bearer ${token}` } }
     expect((await context.app.request('/api/projects', authorized)).status).toBe(200)
-    expect(await (await context.app.request('/api/auth/session', authorized)).json()).toEqual({ authenticated: true, user: null, client: { clientId: key.clientId, name: 'Desktop' } })
+    expect(await (await context.app.request('/api/auth/session', authorized)).json()).toEqual({ authenticated: true, client: { clientId: key.clientId, name: 'Desktop' } })
 
     context.clients.revoke(key.clientId)
     expect(await (await context.app.request('/api/auth/session', authorized)).json()).toMatchObject({ authenticated: false })

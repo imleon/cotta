@@ -103,7 +103,6 @@ describe('WorkspacePanel', () => {
       <QueryClientProvider client={queryClient}>
         <WorkspacePanel
           chatHeader={null}
-          githubLogin={null}
           projectId="project-1"
           projectName="Project"
           transcriptSignal={null}
@@ -161,7 +160,6 @@ describe('WorkspacePanel', () => {
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <WorkspacePanel
           chatHeader={null}
-          githubLogin={null}
           projectId="project-2"
           projectName="Other"
           transcriptSignal={null}
@@ -232,7 +230,6 @@ describe('WorkspacePanel', () => {
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <WorkspacePanel
           chatHeader={null}
-          githubLogin={null}
           projectId="project-1"
           projectName="Project"
           transcriptSignal={null}

@@ -1,8 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  bindRemoteBot,
-  createRemoteBot,
-  deleteRemoteBot,
   deleteSession,
   ensureSessionRuntime,
   fetchAuthSession,
@@ -10,7 +7,6 @@ import {
   fetchProjectFile,
   fetchProjectFiles,
   fetchProjects,
-  fetchRemoteBots,
   fetchSessionRawMessages,
   fetchSessionTimeline,
   fetchSessionTimelineControl,
@@ -19,23 +15,17 @@ import {
   fetchTurnSubagentTranscript,
   fetchUsage,
   forkSession,
-  logout,
   PaginationCursorStaleError,
-  pollGitHubDeviceLogin,
   queryProjectSessions,
   refreshModelCatalog,
   refreshProjects,
   refreshUsage,
   renameSession,
-  resolveRemoteBot,
   respondToQuestion,
   saveSettings,
   searchProjectSessions,
   setSessionPinned,
-  startGitHubDeviceLogin,
   TimelineSnapshotStaleError,
-  unpairRemoteBot,
-  updateRemoteBot,
 } from './api'
 
 describe('project files', () => {
@@ -64,23 +54,12 @@ describe('auth', () => {
     vi.unstubAllGlobals()
   })
 
-  it('uses auth endpoints without appending the URL token', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ authenticated: false, user: null }), { status: 200 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ flowId: 'flow', userCode: 'ABCD-EFGH', verificationUri: 'https://github.com/login/device', expiresIn: 900, interval: 5 }), { status: 200 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ status: 'pending', interval: 5 }), { status: 202 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+  it('reads the auth session', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({ authenticated: true, client: { clientId: 'c1', name: 'Mac' } }), { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
 
-    await expect(fetchAuthSession()).resolves.toMatchObject({ authenticated: false })
-    await expect(startGitHubDeviceLogin()).resolves.toMatchObject({ flowId: 'flow' })
-    await expect(pollGitHubDeviceLogin('flow')).resolves.toEqual({ status: 'pending', interval: 5 })
-    await expect(logout()).resolves.toEqual({ ok: true })
-    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/auth/session')
-    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/auth/github/device/start', { method: 'POST' })
-    expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/auth/github/device/poll', expect.objectContaining({ method: 'POST', body: JSON.stringify({ flowId: 'flow' }) }))
-    expect(fetchMock).toHaveBeenNthCalledWith(4, '/api/auth/logout', { method: 'POST' })
+    await expect(fetchAuthSession()).resolves.toEqual({ authenticated: true, client: { clientId: 'c1', name: 'Mac' } })
+    expect(fetchMock).toHaveBeenCalledWith('/api/auth/session')
   })
 })
 
@@ -123,53 +102,6 @@ describe('usage', () => {
     await expect(refreshUsage()).resolves.toBeUndefined()
     await expect(refreshUsage()).rejects.toThrow('Usage refresh failed: 503')
     expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/token-usage/refresh', { method: 'POST' })
-  })
-})
-
-describe('remote bots', () => {
-  afterEach(() => vi.unstubAllGlobals())
-
-  it('uses list, CRUD, resolve, bind, and unpair endpoints', async () => {
-    const bot = {
-      botId: 'bot/1',
-      platform: 'feishu',
-      appId: 'app',
-      allProjects: false,
-      projectIds: ['project'],
-      enabled: true,
-      hasSecret: true,
-      paired: false,
-      pairedUserName: null,
-      pairedUserAvatarUrl: null,
-      connectionStatus: 'unpaired',
-    }
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(new Response(JSON.stringify({ bots: [bot] }), { status: 200 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ bot }), { status: 201 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ bot: { ...bot, enabled: false, connectionStatus: 'disabled' } }), { status: 200 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ name: 'Owner', avatarUrl: 'https://avatar/240' }), { status: 200 }))
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ bot: { ...bot, paired: true, pairedUserName: 'Owner', pairedUserAvatarUrl: 'https://avatar/240', connectionStatus: 'connected' } }), { status: 200 }),
-      )
-      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }))
-    vi.stubGlobal('fetch', fetchMock)
-
-    await fetchRemoteBots()
-    await createRemoteBot({ platform: 'feishu', appId: 'app', appSecret: 'secret', allProjects: false, projectIds: ['project'] })
-    await updateRemoteBot('bot/1', { enabled: false, appSecret: '' })
-    await resolveRemoteBot('bot/1', 'oc_abc')
-    await bindRemoteBot('bot/1', 'oc_abc')
-    await unpairRemoteBot('bot/1')
-    await deleteRemoteBot('bot/1')
-
-    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/remote-bots')
-    expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/remote-bots/bot%2F1', expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: false, appSecret: '' }) }))
-    expect(fetchMock).toHaveBeenNthCalledWith(4, '/api/remote-bots/bot%2F1/resolve', expect.objectContaining({ method: 'POST', body: JSON.stringify({ chatId: 'oc_abc' }) }))
-    expect(fetchMock).toHaveBeenNthCalledWith(5, '/api/remote-bots/bot%2F1/bind', expect.objectContaining({ method: 'POST', body: JSON.stringify({ chatId: 'oc_abc' }) }))
-    expect(fetchMock).toHaveBeenNthCalledWith(6, '/api/remote-bots/bot%2F1/unpair', { method: 'POST' })
-    expect(fetchMock).toHaveBeenNthCalledWith(7, '/api/remote-bots/bot%2F1', { method: 'DELETE' })
   })
 })
 

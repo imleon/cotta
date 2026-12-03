@@ -1,5 +1,4 @@
 import type { Hono } from 'hono'
-import { registerDetailRoutes } from './detail-routes.js'
 import { registerProjectListRoutes } from './project-list-routes.js'
 import type { ProjectRoutesInput } from './project-routes-shared.js'
 import { registerProjectSessionRoutes } from './project-session-routes.js'
@@ -20,5 +19,4 @@ export function registerProjectRoutes(app: Hono, input: ProjectRoutesInput): voi
   registerProjectListRoutes(app, input)
   registerProjectSessionRoutes(app, input)
   registerProjectTimelineRoutes(app, input)
-  registerDetailRoutes(app, input)
 }

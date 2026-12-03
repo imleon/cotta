@@ -1,4 +1,4 @@
-import { type AppSettings, type AppSettingsUpdate, type AuthSessionResponse, compareVersions } from '@cotta/shared'
+import { type AppSettings, type AppSettingsUpdate, compareVersions } from '@cotta/shared'
 import { type AccountPreferences, accountPreferencesSchema } from '@cotta/shared/cloud-protocol'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
@@ -6,7 +6,7 @@ import { type MachineScope, MachineScopeProvider, useMachineApi, useMachineDirec
 import { type CloudAccountState, type HostAccount, useWorkbenchHost } from '../host/workbench-host'
 import { MachineBuildInfo, SettingsPanel } from './settings-panel'
 
-type Props = { settings: AppSettings; authSession: AuthSessionResponse | undefined; onLogout: () => Promise<void> }
+type Props = { settings: AppSettings }
 
 const ACCOUNT_TAB = 'account'
 const APP_TAB = 'app'
@@ -192,8 +192,6 @@ function AccountTab({ account, settings, machines }: { account: HostAccount; set
   return (
     <SettingsPanel
       settings={settingsWithPreferences(settings, current)}
-      authSession={undefined}
-      onLogout={async () => {}}
       header={login}
       account={{
         async save(update) {
@@ -206,7 +204,7 @@ function AccountTab({ account, settings, machines }: { account: HostAccount; set
   )
 }
 
-/** This app's own: Show Debug, on every connected machine (it shapes what they show, Lark cards too). */
+/** This app's own: Show Debug, on every connected machine (it shapes what they show). */
 function AppTab({ settings, machines }: { settings: AppSettings; machines: readonly WorkbenchMachine[] }) {
   const [saving, setSaving] = useState(false)
   const toggle = async (showDebugNav: boolean) => {
@@ -228,7 +226,7 @@ function AppTab({ settings, machines }: { settings: AppSettings; machines: reado
       <form className="settings-row" onSubmit={(event) => event.preventDefault()}>
         <div className="settings-card-copy">
           <h3>Show Debug</h3>
-          <p className="muted">Show debug sources in sessions and on Lark cards.</p>
+          <p className="muted">Show debug sources in sessions.</p>
         </div>
         <div className="settings-card-controls">
           <button

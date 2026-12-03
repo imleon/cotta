@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { isNpmGlobalInstall, main } from './cli.js'
+import { main } from './cli.js'
 import { acquireServerLock, assertNoLegacyDatabase, cottaHome, isServerLocked, lockFilePath, pidFilePath, readPidRecord, releaseServerLock, serverUrl, writePidRecord } from './cotta-home.js'
 
 let dir: string
@@ -174,22 +174,5 @@ describe('main', () => {
     } finally {
       process.stdin.isTTY = isTTY
     }
-  })
-})
-
-describe('isNpmGlobalInstall', () => {
-  it('only matches an entry inside <npm root -g>/cotta, following symlinks', () => {
-    const root = join(dir, 'lib', 'node_modules')
-    mkdirSync(join(root, 'cotta', 'dist'), { recursive: true })
-    writeFileSync(join(root, 'cotta', 'dist', 'cli.js'), '')
-    mkdirSync(join(dir, 'bin'))
-    symlinkSync(join(root, 'cotta', 'dist', 'cli.js'), join(dir, 'bin', 'cotta'))
-    mkdirSync(join(dir, 'src'))
-    writeFileSync(join(dir, 'src', 'cli.ts'), '')
-
-    expect(isNpmGlobalInstall(join(dir, 'bin', 'cotta'), root)).toBe(true)
-    expect(isNpmGlobalInstall(join(dir, 'src', 'cli.ts'), root)).toBe(false)
-    expect(isNpmGlobalInstall(join(dir, 'src', 'cli.ts'), null)).toBe(false)
-    expect(isNpmGlobalInstall(join(dir, 'src', 'cli.ts'), join(dir, 'missing'))).toBe(false)
   })
 })

@@ -1,5 +1,4 @@
 import type { ProjectSessionsResponse, SessionSummary, SessionTimelineControlResponse, SessionTimelineResponse } from '@cotta/shared'
-import { computeShareEligible } from '@cotta/shared'
 import { toSessionSummary } from './claude-code-api.js'
 import type { ProjectRoutesInput, ProjectRoutesLiveTurnManager, SessionMetadata, TimelineMetadata, TurnMetadataValue } from './routes/project-routes-shared.js'
 import { locateSession, resolveSessionProject, resolveSessionTimelineState, sessionActivity } from './routes/project-routes-shared.js'
@@ -152,12 +151,6 @@ export async function readProjectTimeline(input: ProjectRoutesInput, options: Ti
     snapshotFromTurnId: window.snapshotFromTurnId,
     anchorTurnId: window.anchorTurnId,
   }
-  // Any settled turn is shareable; only the session's true latest turn (window tail with no newer turn)
-  // carries the live-activity guard. Historical turns are frozen, so session-level live state is irrelevant.
-  const latestIndex = window.hasNewer ? -1 : response.turns.length - 1
-  response.turns.forEach((turn, index) => {
-    turn.shareEligible = computeShareEligible({ turn, activity, pendingPermission, liveBackgroundTasks, isSessionLatest: index === latestIndex })
-  })
   const completedTurn = runState?.phase === 'idle' ? runState.lastTurn : undefined
   const completedTurnVisible = completedTurn && response.turns.some((turn) => turn.primaryUserUuid === completedTurn.id)
   const projectionVisible = runtimeTurnProjection?.kind === 'visible' && response.turns.some((turn) => turn.primaryUserUuid === runtimeTurnProjection.visibleTurnUuid)

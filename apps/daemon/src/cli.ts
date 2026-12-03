@@ -1,7 +1,7 @@
-import { spawn, spawnSync } from 'node:child_process'
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, relative } from 'node:path'
+import { dirname, join } from 'node:path'
 import { stdin, stdout } from 'node:process'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
@@ -25,10 +25,9 @@ import {
 const HELP = `Usage: cotta <command> [options]
 
 Commands:
-  start [-f|--foreground] [--web-sign-in]          Start the server (background by default); --web-sign-in sets up
-                                                   or changes the GitHub user who may open it in a browser
+  start [-f|--foreground]                          Start the server (background by default)
   stop                                             Stop the running server
-  restart [--web-sign-in]                          Restart the server in the background
+  restart                                          Restart the server in the background
   status [--json]                                  Show whether the server is running (--json: for clients such as Desktop)
   identity                                         Show this machine's identity fingerprint
   clients list|approve|revoke                      Manage clients trusted to use this machine
@@ -37,7 +36,7 @@ Commands:
   listen [status|off]                              Show or stop direct connections
   env [detect|show]                                Detect the PATH the server runs tools with (from your login shell)
   service install|uninstall|status                 Run the server as your login service (LaunchAgent / systemd user unit)
-  uninstall [-y|--yes]                             Stop, delete ~/.cotta, and remove the npm package
+  uninstall [-y|--yes]                             Stop, delete ~/.cotta and the cotta command
   help                                             Show this help
 
 Options:
@@ -83,38 +82,30 @@ function responds(record: PidRecord): Promise<boolean> {
     .catch(() => false)
 }
 
-async function startForeground(reconfigureGithub: boolean): Promise<number> {
+async function startForeground(): Promise<number> {
   // runServer's lock is the single decision point; a pre-check here would only reintroduce a race.
   const { runServer } = await import('./index.js')
-  if (await runServer({ reconfigureGithub })) return 0
+  if (await runServer()) return 0
   return reportAlreadyRunning(readPidRecord())
 }
 
 /**
- * First-run setup that needs the user's terminal (the daemon has none), done before handing the server to a
- * background process or a service. Holds the lock through setup so a concurrent start or server never migrates or
- * prompts alongside us; null when done, else the exit code.
+ * Checks before handing the server to a background process or a service, under the lock so a concurrent start never
+ * runs them alongside us; null when done, else the exit code.
  */
-async function prepareFirstRun(reconfigureGithub: boolean): Promise<number | null> {
+async function prepareStart(): Promise<number | null> {
   if (!acquireServerLock()) return reportAlreadyRunning(readPidRecord())
   try {
     assertNoLegacyDatabase()
-    const [{ createCottaDatabase }, { SqliteSettingsStore }, { ensureGithubConfig }] = await Promise.all([import('./database.js'), import('./settings-store.js'), import('./startup-config.js')])
-    const db = createCottaDatabase()
-    try {
-      await ensureGithubConfig(new SqliteSettingsStore(db), { force: reconfigureGithub })
-    } finally {
-      db.close()
-    }
   } finally {
     releaseServerLock()
   }
   return null
 }
 
-async function startBackground(reconfigureGithub: boolean): Promise<number> {
+async function startBackground(): Promise<number> {
   // The daemon's own lock still rejects anyone who slips in between setup and spawn.
-  const prepared = await prepareFirstRun(reconfigureGithub)
+  const prepared = await prepareStart()
   if (prepared !== null) return prepared
 
   mkdirSync(dirname(logFilePath()), { recursive: true })
@@ -252,18 +243,6 @@ async function status(): Promise<number> {
   return 0
 }
 
-/** True when this CLI runs from the npm global prefix, i.e. `npm uninstall -g cotta` removes it. */
-export function isNpmGlobalInstall(entryPath: string, npmGlobalRoot: string | null): boolean {
-  if (!npmGlobalRoot || !existsSync(npmGlobalRoot)) return false
-  const rel = relative(realpathSync(npmGlobalRoot), realpathSync(entryPath))
-  return !rel.startsWith('..') && rel.split(/[\\/]/)[0] === 'cotta'
-}
-
-function npmGlobalRoot(): string | null {
-  const result = spawnSync('npm', ['root', '-g'], { encoding: 'utf8' })
-  return result.status === 0 ? result.stdout.trim() : null
-}
-
 async function uninstall(yes: boolean): Promise<number> {
   const home = cottaHome()
   // stop() targets the COTTA_DB_PATH instance while rmSync targets ~/.cotta; refuse rather than delete a live database.
@@ -276,7 +255,7 @@ async function uninstall(yes: boolean): Promise<number> {
       console.error('Refusing to uninstall without a terminal. Re-run with --yes to confirm.')
       return 1
     }
-    console.log(`This stops Cotta, removes its service, deletes ${home} (database, auth sessions, share assets, logs, installed versions), and removes the package.`)
+    console.log(`This stops Cotta, removes its service, deletes ${home} (database, logs, installed versions) and the cotta command.`)
     console.log('Claude Code transcripts are not touched.')
     if (!(await confirm('Continue? [y/N] '))) {
       console.log('Aborted.')
@@ -288,23 +267,15 @@ async function uninstall(yes: boolean): Promise<number> {
     console.error(`Left ${home} in place because Cotta is still running.`)
     return 1
   }
-  const globalInstall = isNpmGlobalInstall(fileURLToPath(import.meta.url), npmGlobalRoot())
   ;(await import('./service.js')).uninstallService({ log: console.log, error: console.error })
   rmSync(home, { recursive: true, force: true })
   console.log(`Deleted ${home}.`)
 
-  if (process.env.COTTA_INSTALL_ROOT) {
-    // install.sh put the install under ~/.cotta (now gone) and linked it from ~/.local/bin.
-    const link = join(homedir(), '.local', 'bin', 'cotta')
-    if (existsSync(link) || lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(link, { force: true })
-    console.log(`Removed ${link}.`)
-    return 0
-  }
-  if (!globalInstall) {
-    console.log('No npm global install of cotta detected; remove the package with the package manager you installed it with.')
-    return 0
-  }
-  return spawnSync('npm', ['uninstall', '-g', 'cotta'], { stdio: 'inherit' }).status ?? 1
+  // install.sh put the install under ~/.cotta (now gone) and linked it from ~/.local/bin.
+  const link = join(homedir(), '.local', 'bin', 'cotta')
+  if (existsSync(link) || lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) rmSync(link, { force: true })
+  console.log(`Removed ${link}.`)
+  return 0
 }
 
 /** The command a service runs: the install's launcher when there is one (it survives upgrades), else this CLI. */
@@ -316,7 +287,7 @@ function serviceStartCommand(): string[] | null {
   return [process.execPath, '--disable-warning=ExperimentalWarning', entry, 'start', '--foreground']
 }
 
-async function serviceCommand(args: string[], reconfigureGithub: boolean): Promise<number> {
+async function serviceCommand(args: string[]): Promise<number> {
   const io = { log: console.log, error: console.error }
   const service = await import('./service.js')
   const [subcommand = 'status'] = args
@@ -328,12 +299,12 @@ async function serviceCommand(args: string[], reconfigureGithub: boolean): Promi
   }
   const command = serviceStartCommand()
   if (!command) {
-    console.error('Install a built Cotta (install.sh or npm) to run it as a service; a source checkout is started with `npm run dev`.')
+    console.error('Install a built Cotta (install.sh) to run it as a service; a source checkout is started with `npm run dev`.')
     return 1
   }
   // The service starts its own server; one started by `cotta start` would hold the lock and make it fail.
   if (runningServer() && (await stop()) !== 0) return 1
-  const prepared = await prepareFirstRun(reconfigureGithub)
+  const prepared = await prepareStart()
   if (prepared !== null) return prepared
   const { detectEnvironment, readDetectedEnvironment } = await import('./environment.js')
   let environment = readDetectedEnvironment()
@@ -351,9 +322,6 @@ export async function main(argv: string[]): Promise<number> {
     allowPositionals: true,
     options: {
       foreground: { type: 'boolean', short: 'f' },
-      'web-sign-in': { type: 'boolean' },
-      // The earlier name of --web-sign-in.
-      'reconfigure-github': { type: 'boolean' },
       yes: { type: 'boolean', short: 'y' },
       all: { type: 'boolean', short: 'a' },
       cloud: { type: 'string' },
@@ -371,14 +339,13 @@ export async function main(argv: string[]): Promise<number> {
     return 0
   }
   const [command] = positionals
-  const reconfigureGithub = Boolean(values['web-sign-in'] || values['reconfigure-github'])
   switch (command) {
     case 'start':
-      return values.foreground ? startForeground(reconfigureGithub) : startBackground(reconfigureGithub)
+      return values.foreground ? startForeground() : startBackground()
     case 'stop':
       return stop()
     case 'restart':
-      return (await stop()) === 0 ? startBackground(reconfigureGithub) : 1
+      return (await stop()) === 0 ? startBackground() : 1
     case 'status':
       return values.json ? statusJson() : status()
     case 'uninstall':
@@ -406,7 +373,7 @@ export async function main(argv: string[]): Promise<number> {
     case 'env':
       return (await import('./cli-env.js')).envCommand(positionals.slice(1), { log: console.log, error: console.error })
     case 'service':
-      return serviceCommand(positionals.slice(1), reconfigureGithub)
+      return serviceCommand(positionals.slice(1))
     case 'clients':
       return (await import('./cli-clients.js')).clientsCommand(positionals.slice(1), { yes: values.yes ?? false, all: values.all ?? false }, { log: console.log, error: console.error, confirm })
     case undefined:

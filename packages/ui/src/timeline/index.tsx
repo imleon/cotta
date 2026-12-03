@@ -13,10 +13,9 @@ import {
 import { useQuery } from '@tanstack/react-query'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
-import { type CottaApi, TimelineSnapshotStaleError } from '../api'
+import { TimelineSnapshotStaleError } from '../api'
 import { sessionQueryKeys } from '../app/session-query-refresh'
 import { useMachineApi } from '../client/machine-scope'
-import { useWorkbenchHost, type WorkbenchHost } from '../host/workbench-host'
 import {
   AssistantResponseFrameView,
   CliStaticSparkIcon,
@@ -132,22 +131,6 @@ export {
   turnPendingAgentLabel,
   turnPhase,
 } from './core'
-
-/** Creates (or reuses) a share for a turn and opens its page through the host. */
-async function openShare(
-  host: Pick<WorkbenchHost, 'openShare'>,
-  api: Pick<CottaApi, 'createShare'>,
-  projectId: string,
-  sessionId: string,
-  turnId: string,
-  onNotify?: (toast: ToastNotification) => void,
-): Promise<void> {
-  try {
-    await host.openShare(api.createShare({ projectId, sessionId, turnId }).then(({ token }) => token))
-  } catch (error) {
-    onNotify?.({ message: error instanceof Error ? error.message : 'Share failed', tone: 'error' })
-  }
-}
 
 function useSessionTimelineData(
   projectId: string | null,
@@ -916,7 +899,6 @@ export function SessionTimeline({
   onJumpToLatest,
   onForkSession,
   onNotify,
-  sharingEnabled = false,
 }: {
   projectId: string
   projectName?: string | null
@@ -948,10 +930,8 @@ export function SessionTimeline({
   onJumpToLatest?: () => void
   onForkSession?: (upToMessageId: string) => Promise<unknown>
   onNotify?: (toast: ToastNotification) => void
-  sharingEnabled?: boolean
 }) {
   const api = useMachineApi()
-  const host = useWorkbenchHost()
   const timelinePanelRef = useRef<HTMLElement | null>(null)
   const programmaticScrollRef = useRef<{ scrollTop: number; scrollHeight: number } | null>(null)
   const olderScrollAnchorRef = useRef<{ scrollTop: number; scrollHeight: number } | null>(null)
@@ -1383,11 +1363,6 @@ export function SessionTimeline({
                       onViewSubagents={item.id === lastAssistantFrameId ? () => openSubagents(turn.primaryUserUuid) : undefined}
                       subagentCount={item.id === lastAssistantFrameId ? (turn.subagentCount ?? 0) : 0}
                       onForkSession={item.id === lastAssistantFrameId ? onForkSession : undefined}
-                      onShare={
-                        item.id === lastAssistantFrameId && sharingEnabled && turn.shareEligible && projectId && sessionId
-                          ? () => void openShare(host, api, projectId, sessionId, turn.primaryUserUuid, onNotify)
-                          : undefined
-                      }
                       highlightedMessage={highlightedMessage}
                       key={item.id}
                     />

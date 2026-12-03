@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { StrictMode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { AnonImageContext, decodeContentImage, MarkdownContent, safeDataPreview, ToolResultValue } from './content'
+import { decodeContentImage, MarkdownContent, safeDataPreview, ToolResultValue } from './content'
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
 const image = (source: Record<string, unknown>) => ({ type: 'image', source })
@@ -85,46 +85,6 @@ describe('safe content block rendering', () => {
     expect(screen.queryByRole('img')).toBeNull()
     expect(createObjectURL).not.toHaveBeenCalled()
     expect(fetch).not.toHaveBeenCalled()
-  })
-
-  it('anonymous page: auto-loads, or waits for a click when the server asks for confirmation, never showing the path', async () => {
-    const fetch = vi
-      .fn()
-      .mockResolvedValueOnce({ ok: false, status: 409 } as Response)
-      .mockResolvedValueOnce({ ok: true, status: 200, blob: async () => new Blob(['image']) } as Response)
-    vi.stubGlobal('fetch', fetch)
-    render(
-      <AnonImageContext.Provider value={(src) => `/api/detail/tok/asset?src=${encodeURIComponent(src)}`}>
-        <MarkdownContent value="![shot](/tmp/secret/shot.png)" />
-      </AnonImageContext.Provider>,
-    )
-    const button = await screen.findByRole('button', { name: 'Load image: shot' })
-    expect(screen.getByText('Click to load')).toBeTruthy()
-    expect(document.body.textContent).not.toContain('/tmp/secret')
-    expect(fetch).toHaveBeenCalledWith('/api/detail/tok/asset?src=%2Ftmp%2Fsecret%2Fshot.png', expect.anything())
-    fireEvent.click(button)
-    expect(await screen.findByRole('img', { name: 'shot' })).toBeTruthy()
-    expect(fetch).toHaveBeenLastCalledWith('/api/detail/tok/asset?src=%2Ftmp%2Fsecret%2Fshot.png&confirmed=1', expect.anything())
-  })
-
-  it('anonymous page: a failed load shows a generic placeholder without path or reason', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 404 } as Response))
-    render(
-      <AnonImageContext.Provider value={(src) => `/api/share/tok/asset?src=${encodeURIComponent(src)}`}>
-        <MarkdownContent value="![shot](cotta-asset/0)" />
-      </AnonImageContext.Provider>,
-    )
-    expect(await screen.findByText('Preview unavailable · Image: unavailable')).toBeTruthy()
-  })
-
-  it('anonymous page: a scheme-prefixed src (file://) shows the generic placeholder, never the raw path', () => {
-    render(
-      <AnonImageContext.Provider value={() => null}>
-        <MarkdownContent value="![x](file:///home/me/secret.png)" />
-      </AnonImageContext.Provider>,
-    )
-    expect(screen.getByText('Preview unavailable · Image: unavailable')).toBeTruthy()
-    expect(document.body.textContent).not.toContain('/home/me/secret')
   })
 
   const imageResponse = () => ({ ok: true, status: 200, blob: async () => new Blob(['image']) }) as Response

@@ -1,10 +1,6 @@
-import { existsSync } from 'node:fs'
 import { hostname } from 'node:os'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { type DirectPairResponse, settingsResponseSchema } from '@cotta/shared'
 import { createAdaptorServer } from '@hono/node-server'
-import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
 import { requestId } from 'hono/request-id'
 import { EnvHttpProxyAgent, setGlobalDispatcher } from 'undici'
@@ -38,8 +34,6 @@ import {
   type ProjectRoutesTranscriptSyncer,
   registerProjectRoutes,
 } from './routes/projects.js'
-import { type createRemoteBotStore, type RemoteBotConnectionStatus, type RemoteBotProjectExists, type RemoteBotReconcile, registerRemoteBotRoutes } from './routes/remote-bot-routes.js'
-import { registerShareAdminRoutes, registerShareRoutes } from './routes/share-routes.js'
 import { registerTokenUsageRoutes } from './routes/token-usage-routes.js'
 import { startLine, stopLine, timestampServerLog } from './server-log.js'
 import type { SessionContextUsageStore } from './session-context-usage-store.js'
@@ -47,8 +41,6 @@ import type { SessionPinStore } from './session-pin-store.js'
 import type { SessionSubagentStore } from './session-subagent-store.js'
 import { SessionWatcherRegistry } from './session-watcher-registry.js'
 import type { SettingsStore } from './settings-store.js'
-import type { ShareStore } from './share-store.js'
-import { ensureGithubConfig } from './startup-config.js'
 import type { TerminalRegistry } from './terminal-registry.js'
 import { attachTerminalWebSocket, registerTerminalRoutes } from './terminal-websocket.js'
 import type { TokenUsageStore } from './token-usage-store.js'
@@ -89,12 +81,6 @@ type CreateAppOptions = {
   tokenUsageRefresh?: () => Promise<void>
   projectFilesWatcherRegistry?: Pick<ProjectFilesWatcherRegistry, 'acquire'>
   terminalRegistry?: TerminalRegistry
-  remoteBotStore?: ReturnType<typeof createRemoteBotStore>
-  reconcileRemoteBots?: RemoteBotReconcile
-  remoteBotConnectionStatus?: RemoteBotConnectionStatus
-  remoteBotProjectExists?: RemoteBotProjectExists
-  detailTokenKey?: Buffer
-  shareStore?: ShareStore
   requestLedger?: RequestLedger
   /** Gate on this machine's Claude Code CLI before starting a turn; absent in tests that do not exercise it. */
   claudeCli?: ClaudeCliReadiness
@@ -104,7 +90,6 @@ type CreateAppOptions = {
   direct?: { pairing: DirectPairing; certificateFingerprint: () => string; machine: () => DirectPairResponse['machine'] }
   /** Asks the cloud for the account's preferences now (they otherwise arrive with the next heartbeat). */
   refreshAccountPreferences?: () => Promise<void>
-  webRoot?: string
 }
 
 type CreateAppInput =
@@ -138,30 +123,10 @@ export function createApp(input: CreateAppInput): Hono {
   const sessionWatcherRegistry = input.sessionWatcherRegistry ?? new SessionWatcherRegistry()
   const projectFilesWatcherRegistry = input.projectFilesWatcherRegistry ?? new ProjectFilesWatcherRegistry()
   const settingsStore = input.settingsStore
-  const auth = input.auth ?? (process.env.NODE_ENV === 'test' ? noopAuth() : createAuth({ settingsStore }))
+  const auth = input.auth ?? (process.env.NODE_ENV === 'test' ? noopAuth() : createAuth())
   app.use('*', requestId())
-  // First, before the web app and the cookie login: the direct listener serves only trusted clients.
+  // First: the direct listener serves only trusted clients.
   app.use('*', directGuard(input.clientAuthenticator ?? { authenticate: () => null }))
-  // Serve the bundled web app before auth: static assets and the SPA shell must load for an
-  // unauthenticated visitor (otherwise the login page itself 401s). Only /api is a backend prefix;
-  // /share and /detail are client-side SPA routes (backend lives under /api/share, /api/detail), so
-  // they must fall back to the shell. Every other GET serves a file or the SPA index.
-  if (input.webRoot) {
-    const webRoot = input.webRoot
-    const serveAsset = serveStatic({ root: webRoot })
-    const serveIndex = serveStatic({ root: webRoot, path: 'index.html' })
-    app.use('*', async (c, next) => {
-      const path = c.req.path
-      if (c.req.method !== 'GET' || path === '/api' || path.startsWith('/api/')) return next()
-      // Serve a matching file; on miss (serveStatic calls the no-op next) return undefined. A missing
-      // asset must 404, not get the HTML shell (a stale JS/CSS chunk served as text/html breaks the
-      // browser); only navigation routes fall back to the SPA index.
-      const hit = await serveAsset(c, async () => {})
-      if (hit) return hit
-      if (path.startsWith('/assets/')) return c.notFound()
-      return serveIndex(c, next)
-    })
-  }
   app.use('*', auth.middleware)
   app.onError((error, c) => {
     const requestId = c.get('requestId') as string
@@ -189,12 +154,10 @@ export function createApp(input: CreateAppInput): Hono {
       return c.json(settingsResponseSchema.parse({ settings: readSettings(settingsStore) }))
     })
   }
-  registerShareAdminRoutes(app, input.shareStore, auth, input.transcriptIndex)
   registerProjectFileRoutes(app, { claudeCodeApi, watcherRegistry: projectFilesWatcherRegistry })
   registerDirectoryRoutes(app)
   if (input.terminalRegistry) registerTerminalRoutes(app, { registry: input.terminalRegistry, trustedClient: auth.trustedClient })
   registerTokenUsageRoutes(app, input.tokenUsageStore, input.tokenUsageReady, input.tokenUsageRefresh)
-  if (input.remoteBotStore) registerRemoteBotRoutes(app, input.remoteBotStore, input.reconcileRemoteBots, input.remoteBotConnectionStatus, input.remoteBotProjectExists)
   const projectRoutesInput = {
     claudeCodeApi,
     liveTurnManager,
@@ -218,25 +181,11 @@ export function createApp(input: CreateAppInput): Hono {
     transcriptIndex: input.transcriptIndex,
     sessionSearchStore,
     sessionSearchReady,
-    detailTokenKey: input.detailTokenKey,
-    shareStore: input.shareStore,
     requestLedger: input.requestLedger,
     claudeCli: input.claudeCli,
   }
   registerProjectRoutes(app, projectRoutesInput)
-  registerShareRoutes(app, projectRoutesInput, auth)
   return app
-}
-
-/**
- * Locate the bundled web assets shipped alongside the compiled server. In a published package,
- * `web/` sits next to `dist/`, so from the running file's directory it is `../web`. Returns
- * undefined when absent (e.g. API-only dev runs), leaving the server to run without a web UI.
- */
-function resolveWebRoot(): string | undefined {
-  const here = dirname(fileURLToPath(import.meta.url))
-  const candidate = join(here, '..', 'web')
-  return existsSync(join(candidate, 'index.html')) ? candidate : undefined
 }
 
 export function shutdownServer(server: { close(callback: () => void): unknown }, closeResources: () => Promise<void>): void {
@@ -290,7 +239,7 @@ export function listenServer(
   })
 }
 
-export async function runServer(opts: { reconfigureGithub: boolean }): Promise<boolean> {
+export async function runServer(): Promise<boolean> {
   timestampServerLog()
   console.log(startLine(cottaVersion(), process.pid, runsAsService()))
   const host = process.env.HOST ?? '127.0.0.1'
@@ -306,16 +255,13 @@ export async function runServer(opts: { reconfigureGithub: boolean }): Promise<b
   const loaded = await loadEnvironmentAtStart()
   if (loaded.environment) console.log(`Environment from ${loaded.environment.shell}${loaded.fresh ? '' : ` (saved ${loaded.environment.detectedAt}; the shell could not be read now)`}.`)
   else console.log("Could not read your login shell's environment; Claude Code runs with the service's. Run `cotta env detect` to check.")
-  const core = await createCottaCore({
-    onSettingsReady: (settingsStore) => ensureGithubConfig(settingsStore, { force: opts.reconfigureGithub }),
-  })
+  const core = await createCottaCore({})
   // Hosting concerns stay here: authentication and the bundled web UI are not part of the core.
-  const auth = createAuth({ settingsStore: core.settingsStore, clientAuthenticator: core.clientAuthenticator })
+  const auth = createAuth({ clientAuthenticator: core.clientAuthenticator })
   const directCertificate = () => loadOrCreateDirectCertificate()
   const app = createApp({
     ...core.appInput,
     auth,
-    webRoot: resolveWebRoot(),
     claudeCli: claudeCliReadiness,
     direct: {
       pairing: core.directPairing,

@@ -1,5 +1,5 @@
 import { generateKeyPairSync, type KeyObject, randomBytes, sign } from 'node:crypto'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { request as httpsRequest } from 'node:https'
 import { type AddressInfo, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -107,9 +107,6 @@ describe('direct listener guard', () => {
     const db = await database()
     const clients = new TrustedClientStore(db)
     const authenticator = new ClientAuthenticator(clients, machine)
-    const webRoot = join(await tempDir(), 'web')
-    await mkdir(webRoot)
-    await writeFile(join(webRoot, 'index.html'), '<html>web app</html>')
     const pairing = new DirectPairing(db, clients)
     const created = createApp({
       transcriptIndex: {
@@ -120,7 +117,6 @@ describe('direct listener guard', () => {
       },
       timelineVersionReader: () => 'timeline',
       clientAuthenticator: authenticator,
-      webRoot,
       direct: { pairing, certificateFingerprint: () => `sha256:${'c'.repeat(64)}`, machine: () => machine },
     })
     const token = () => {
@@ -137,15 +133,13 @@ describe('direct listener guard', () => {
   }
   const direct = { direct: true }
 
-  it('serves only health, pairing and the challenge without a token: no web app, cookie login or anonymous pages', async () => {
+  it('serves only health, pairing and the challenge without a token', async () => {
     const { app: created } = await app()
-    for (const path of ['/', '/index.html', '/share/abc', '/api/share/abc', '/detail/abc', '/api/auth/session', '/api/projects']) {
+    for (const path of ['/', '/api/auth/session', '/api/projects', '/api/settings']) {
       expect((await created.request(path, {}, direct)).status, path).toBe(401)
     }
     expect((await created.request('/api/health', {}, direct)).status).toBe(200)
     expect((await created.request('/api/clients/challenge', { method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json' } }, direct)).status).toBe(400)
-    // The local listener is untouched (the test app has no cookie login).
-    expect((await created.request('/', {})).status).toBe(200)
   })
 
   it("lets a trusted client's token through on the direct listener", async () => {

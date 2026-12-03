@@ -21,7 +21,7 @@ export function cottaGitCommit(): string | null {
   }
 }
 
-/** Per-user Cotta state root holding the default database, share assets, pidfile and daemon log. */
+/** Per-user Cotta state root holding the default database, pidfile and daemon log. */
 export function cottaHome(): string {
   return join(homedir(), '.cotta')
 }
@@ -133,12 +133,11 @@ export function assertNoLegacyDatabase(): void {
   const current = databasePath()
   if (process.env.COTTA_DB_PATH || existsSync(current) || !existsSync(legacy)) return
   const [from, to] = [shellQuote(dirname(legacy)), shellQuote(dirname(current))]
-  // share-assets lives beside the database (shareAssetsRoot), so it must move with it.
   throw new Error(
     [
       `Found a database at the old default ${legacy}; Cotta now uses ${current}.`,
       'Move it, then start again:',
-      `  mkdir -p ${to} && for f in cotta.sqlite cotta.sqlite-wal cotta.sqlite-shm share-assets; do [ -e ${from}/$f ] && mv ${from}/$f ${to}/; done`,
+      `  mkdir -p ${to} && for f in cotta.sqlite cotta.sqlite-wal cotta.sqlite-shm; do [ -e ${from}/$f ] && mv ${from}/$f ${to}/; done`,
       `Or set COTTA_DB_PATH=${legacy} to keep using it in place.`,
     ].join('\n'),
   )

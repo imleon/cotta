@@ -1,46 +1,22 @@
 import { type ChildProcess, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildInfoResponseSchema, claudeCliStatusSchema, healthResponseSchema } from '@cotta/shared'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createAuth, saveGithubConfig } from './auth.js'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createAuth } from './auth.js'
 import { forceCloseOwnedClaudeProcesses } from './claude-cli/query.js'
 import { ClaudeCliReadiness } from './claude-cli/readiness.js'
 import { type ClaudeSessionRegistryChange, type CliSessionMetadata, createClaudeSessionRegistry } from './claude-session-registry.js'
 import { createCottaDatabase } from './database.js'
 import { closeServerResources, createApp, shutdownServer, subscribeCliSessionOwnership } from './index.js'
-import { SqliteSettingsStore } from './settings-store.js'
 import type { TranscriptIndexStore } from './transcript-index-store.js'
 import { TurnOptionsStore } from './turn-options-store.js'
 
 vi.mock('./claude-cli/query.js', () => ({ forceCloseOwnedClaudeProcesses: vi.fn() }))
-
-function emptyClaudeCodeApi() {
-  return {
-    async listProjects() {
-      return { projects: [], hasMore: false, nextCursor: null }
-    },
-    async getProject() {
-      return null
-    },
-    async listProjectSessions() {
-      return null
-    },
-    async deleteSession() {
-      return false
-    },
-    async renameSession() {
-      return false
-    },
-    async forkSession() {
-      return null
-    },
-  }
-}
 
 function emptyTranscriptIndex(): Pick<TranscriptIndexStore, 'getSession' | 'getProject' | 'listProjectsPage' | 'listProjectSessionsPage'> {
   return {
@@ -52,19 +28,9 @@ function emptyTranscriptIndex(): Pick<TranscriptIndexStore, 'getSession' | 'getP
 }
 
 function memorySettingsStore() {
-  const authSessions = new Map<string, { user: { login: string; name: string | null; avatarUrl: string | null }; expiresAt: number }>()
   return {
     getAll: () => ({}),
-    setMany(_scope: string, _settings: Record<string, unknown>, options: { clearAuthSessions?: boolean } = {}) {
-      if (options.clearAuthSessions) authSessions.clear()
-    },
-    getAuthSession: (sessionId: string) => authSessions.get(sessionId) ?? null,
-    setAuthSession: (sessionId: string, session: { user: { login: string; name: string | null; avatarUrl: string | null }; expiresAt: number }) => {
-      authSessions.set(sessionId, session)
-    },
-    deleteAuthSession: (sessionId: string) => {
-      authSessions.delete(sessionId)
-    },
+    setMany() {},
   }
 }
 
@@ -367,11 +333,6 @@ describe('server resources', () => {
           calls.push('session-watchers')
         },
       },
-      remoteBotManager: {
-        close: async () => {
-          calls.push('remote-bots')
-        },
-      },
       cottaDb: {
         close: () => {
           calls.push('db')
@@ -381,7 +342,6 @@ describe('server resources', () => {
 
     await Promise.resolve()
     expect(calls).toContain('session-watchers')
-    expect(calls).toContain('remote-bots')
     expect(calls).not.toContain('coordinator')
     expect(calls).not.toContain('db')
 
@@ -485,7 +445,7 @@ describe('server routes', () => {
     const app = createApp({
       transcriptIndex: emptyTranscriptIndex(),
       timelineVersionReader: () => 'timeline-missing',
-      auth: createAuth({ github: { allowedUsers: 'imleon', sessionSecret: 'test-secret' } }),
+      auth: createAuth(),
     })
     expect((await app.request('/api/health')).status).toBe(200)
     expect((await app.request('/api/build-info')).status).toBe(401)
@@ -513,11 +473,11 @@ describe('server routes', () => {
     })
   })
 
-  it('rejects protected API requests without a GitHub session when auth is configured', async () => {
+  it('rejects protected API requests without a trusted client', async () => {
     const response = await createApp({
       transcriptIndex: emptyTranscriptIndex(),
       timelineVersionReader: () => 'timeline-missing',
-      auth: createAuth({ github: { allowedUsers: 'imleon', sessionSecret: 'test-secret' } }),
+      auth: createAuth(),
     }).request('/api/projects')
     expect(response.status).toBe(401)
     expect(await response.json()).toEqual({ error: 'unauthorized' })
@@ -527,374 +487,9 @@ describe('server routes', () => {
     const response = await createApp({
       transcriptIndex: emptyTranscriptIndex(),
       timelineVersionReader: () => 'timeline-missing',
-      auth: createAuth({ github: { allowedUsers: 'imleon', sessionSecret: 'test-secret' } }),
+      auth: createAuth(),
     }).request('/api/auth/session')
     expect(response.status).toBe(200)
-    expect(await response.json()).toEqual({ authenticated: false, user: null })
-  })
-
-  it('accepts GitHub device login session cookies for protected API requests', async () => {
-    const bodies: Record<string, Record<string, string>> = {}
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: string, init?: RequestInit) => {
-        if (init?.body instanceof URLSearchParams) bodies[new URL(url).pathname] = Object.fromEntries(init.body)
-        if (url.includes('/device/code'))
-          return new Response(JSON.stringify({ device_code: 'device-1', user_code: 'ABCD-EFGH', verification_uri: 'https://github.com/login/device', expires_in: 900, interval: 1 }))
-        if (url.includes('/oauth/access_token')) return new Response(JSON.stringify({ access_token: 'gho_token' }))
-        if (url.includes('/user')) return new Response(JSON.stringify({ login: 'imleon', name: 'Leon', avatar_url: 'https://example.com/avatar.png' }))
-        return new Response('{}', { status: 404 })
-      }),
-    )
-    const authedApp = createApp({
-      transcriptIndex: emptyTranscriptIndex(),
-      timelineVersionReader: () => 'timeline-missing',
-
-      auth: createAuth({ github: { allowedUsers: 'imleon', sessionSecret: 'test-secret' } }),
-      claudeCodeApi: emptyClaudeCodeApi(),
-    })
-    const start = await authedApp.request('/api/auth/github/device/start', { method: 'POST' })
-    const { flowId } = (await start.json()) as { flowId: string }
-    const poll = await authedApp.request('/api/auth/github/device/poll', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ flowId }) })
-    const cookie = poll.headers.get('set-cookie')!
-    expect(cookie).toContain('cotta_session=')
-    expect(cookie).toContain('HttpOnly')
-    // Identity-only login: the built-in client id on both calls, and no scope requested.
-    expect(bodies['/login/device/code']).toEqual({ client_id: 'Ov23liMLUPsdQ154njI3' })
-    expect(bodies['/login/oauth/access_token']).toEqual({
-      client_id: 'Ov23liMLUPsdQ154njI3',
-      device_code: 'device-1',
-      grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-    })
-    const response = await authedApp.request('/api/projects', { headers: { cookie } })
-    expect(response.status).toBe(200)
-  })
-
-  it('keeps GitHub sessions after recreating auth with the same store and secret', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: string) => {
-        if (url.includes('/device/code'))
-          return new Response(JSON.stringify({ device_code: 'device-1', user_code: 'ABCD-EFGH', verification_uri: 'https://github.com/login/device', expires_in: 900, interval: 1 }))
-        if (url.includes('/oauth/access_token')) return new Response(JSON.stringify({ access_token: 'gho_token' }))
-        if (url.includes('/user')) return new Response(JSON.stringify({ login: 'imleon', name: null, avatar_url: null }))
-        return new Response('{}', { status: 404 })
-      }),
-    )
-    const settingsStore = memorySettingsStore()
-    const authConfig = { allowedUsers: 'imleon', sessionSecret: 'test-secret' }
-    const firstApp = createApp({
-      transcriptIndex: emptyTranscriptIndex(),
-      timelineVersionReader: () => 'timeline-missing',
-      auth: createAuth({ github: authConfig, settingsStore }),
-      claudeCodeApi: emptyClaudeCodeApi(),
-    })
-    const start = await firstApp.request('/api/auth/github/device/start', { method: 'POST' })
-    const { flowId } = (await start.json()) as { flowId: string }
-    const poll = await firstApp.request('/api/auth/github/device/poll', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ flowId }) })
-    const cookie = poll.headers.get('set-cookie')!
-
-    const secondApp = createApp({
-      transcriptIndex: emptyTranscriptIndex(),
-      timelineVersionReader: () => 'timeline-missing',
-      auth: createAuth({ github: authConfig, settingsStore }),
-      claudeCodeApi: emptyClaudeCodeApi(),
-    })
-    expect((await secondApp.request('/api/projects', { headers: { cookie } })).status).toBe(200)
-    await secondApp.request('/api/auth/logout', { method: 'POST', headers: { cookie } })
-    expect((await secondApp.request('/api/projects', { headers: { cookie } })).status).toBe(401)
-  })
-
-  it('rejects GitHub users outside the allowlist', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: string) => {
-        if (url.includes('/device/code'))
-          return new Response(JSON.stringify({ device_code: 'device-1', user_code: 'ABCD-EFGH', verification_uri: 'https://github.com/login/device', expires_in: 900, interval: 1 }))
-        if (url.includes('/oauth/access_token')) return new Response(JSON.stringify({ access_token: 'gho_token' }))
-        if (url.includes('/user')) return new Response(JSON.stringify({ login: 'someone-else', name: null, avatar_url: null }))
-        return new Response('{}', { status: 404 })
-      }),
-    )
-    const app = createApp({
-      transcriptIndex: emptyTranscriptIndex(),
-      timelineVersionReader: () => 'timeline-missing',
-      auth: createAuth({ github: { allowedUsers: 'imleon', sessionSecret: 'test-secret' } }),
-    })
-    const start = await app.request('/api/auth/github/device/start', { method: 'POST' })
-    const { flowId } = (await start.json()) as { flowId: string }
-    const poll = await app.request('/api/auth/github/device/poll', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ flowId }) })
-
-    expect(poll.status).toBe(403)
-    expect(await poll.json()).toEqual({ error: 'forbidden' })
-  })
-
-  it('reads the allowed user fresh from the store so a changed user can log in without a restart', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: string) => {
-        if (url.includes('/device/code'))
-          return new Response(JSON.stringify({ device_code: 'device-1', user_code: 'ABCD-EFGH', verification_uri: 'https://github.com/login/device', expires_in: 900, interval: 1 }))
-        if (url.includes('/oauth/access_token')) return new Response(JSON.stringify({ access_token: 'gho_token' }))
-        if (url.includes('/user')) return new Response(JSON.stringify({ login: 'teammate', name: null, avatar_url: null }))
-        return new Response('{}', { status: 404 })
-      }),
-    )
-    const database = createCottaDatabase(':memory:')
-    try {
-      const settingsStore = new SqliteSettingsStore(database)
-      saveGithubConfig(settingsStore, { allowedUsers: 'imleon' })
-      const auth = createAuth({ github: { sessionSecret: 'test-secret' }, settingsStore })
-      const app = createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing', auth, claudeCodeApi: emptyClaudeCodeApi() })
-
-      // Change the allowed user in the store — same auth instance, no restart.
-      saveGithubConfig(settingsStore, { allowedUsers: 'teammate' })
-
-      const start = await app.request('/api/auth/github/device/start', { method: 'POST' })
-      const { flowId } = (await start.json()) as { flowId: string }
-      const poll = await app.request('/api/auth/github/device/poll', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ flowId }) })
-      expect(poll.status).toBe(200)
-      expect(await poll.json()).toEqual({ status: 'authorized', user: { login: 'teammate', name: null, avatarUrl: null } })
-    } finally {
-      database.close()
-    }
-  })
-
-  it('returns 400 invalid_request when the device poll body is malformed JSON', async () => {
-    vi.stubGlobal('fetch', vi.fn())
-    const database = createCottaDatabase(':memory:')
-    try {
-      const settingsStore = new SqliteSettingsStore(database)
-      saveGithubConfig(settingsStore, { allowedUsers: 'imleon' })
-      const auth = createAuth({ github: { sessionSecret: 'test-secret' }, settingsStore })
-      const app = createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing', auth, claudeCodeApi: emptyClaudeCodeApi() })
-
-      const poll = await app.request('/api/auth/github/device/poll', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{not json' })
-      expect(poll.status).toBe(400)
-      expect(await poll.json()).toEqual({ error: 'invalid_request' })
-    } finally {
-      database.close()
-    }
-  })
-
-  it('retries transient GitHub auth request failures', async () => {
-    const fetch = vi.fn(async () => {
-      if (fetch.mock.calls.length === 1) throw new TypeError('fetch failed')
-      return new Response(JSON.stringify({ device_code: 'device-1', user_code: 'ABCD-EFGH', verification_uri: 'https://github.com/login/device', expires_in: 900, interval: 1 }))
-    })
-    vi.stubGlobal('fetch', fetch)
-    const app = createApp({
-      transcriptIndex: emptyTranscriptIndex(),
-      timelineVersionReader: () => 'timeline-missing',
-      auth: createAuth({ github: { allowedUsers: 'imleon', sessionSecret: 'test-secret' } }),
-    })
-    const response = await app.request('/api/auth/github/device/start', { method: 'POST' })
-
-    expect(response.status).toBe(200)
-    expect(fetch).toHaveBeenCalledTimes(2)
-  })
-
-  it('returns 502 when GitHub auth request retries fail', async () => {
-    const fetch = vi.fn(async () => {
-      throw new TypeError('fetch failed')
-    })
-    vi.stubGlobal('fetch', fetch)
-    const app = createApp({
-      transcriptIndex: emptyTranscriptIndex(),
-      timelineVersionReader: () => 'timeline-missing',
-      auth: createAuth({ github: { allowedUsers: 'imleon', sessionSecret: 'test-secret' } }),
-    })
-    const response = await app.request('/api/auth/github/device/start', { method: 'POST' })
-
-    expect(response.status).toBe(502)
-    expect(fetch).toHaveBeenCalledTimes(3)
-    expect(await response.json()).toEqual({ error: 'github_request_failed' })
-  })
-
-  it('returns 502 when GitHub auth returns invalid JSON', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => new Response('not json')),
-    )
-    const app = createApp({
-      transcriptIndex: emptyTranscriptIndex(),
-      timelineVersionReader: () => 'timeline-missing',
-      auth: createAuth({ github: { allowedUsers: 'imleon', sessionSecret: 'test-secret' } }),
-    })
-    const response = await app.request('/api/auth/github/device/start', { method: 'POST' })
-
-    expect(response.status).toBe(502)
-    expect(await response.json()).toEqual({ error: 'github_invalid_json' })
-  })
-
-  it('logs out a GitHub session', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: string) => {
-        if (url.includes('/device/code'))
-          return new Response(JSON.stringify({ device_code: 'device-1', user_code: 'ABCD-EFGH', verification_uri: 'https://github.com/login/device', expires_in: 900, interval: 1 }))
-        if (url.includes('/oauth/access_token')) return new Response(JSON.stringify({ access_token: 'gho_token' }))
-        if (url.includes('/user')) return new Response(JSON.stringify({ login: 'imleon', name: null, avatar_url: null }))
-        return new Response('{}', { status: 404 })
-      }),
-    )
-    const app = createApp({
-      transcriptIndex: emptyTranscriptIndex(),
-      timelineVersionReader: () => 'timeline-missing',
-      auth: createAuth({ github: { allowedUsers: 'imleon', sessionSecret: 'test-secret' } }),
-      claudeCodeApi: emptyClaudeCodeApi(),
-    })
-    const start = await app.request('/api/auth/github/device/start', { method: 'POST' })
-    const { flowId } = (await start.json()) as { flowId: string }
-    const poll = await app.request('/api/auth/github/device/poll', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ flowId }) })
-    const cookie = poll.headers.get('set-cookie')!
-
-    expect((await app.request('/api/projects', { headers: { cookie } })).status).toBe(200)
-    const logout = await app.request('/api/auth/logout', { method: 'POST', headers: { cookie } })
-    expect(logout.status).toBe(200)
-    expect(await logout.json()).toEqual({ ok: true })
-    expect((await app.request('/api/projects', { headers: { cookie } })).status).toBe(401)
-  })
-
-  it('refuses more than one allowed user, and treats none as web sign-in off', () => {
-    expect(() => createAuth({ github: { allowedUsers: 'imleon,teammate', sessionSecret: 'test-secret' } })).toThrow('exactly one allowed user')
-    expect(() => createAuth({ github: { allowedUsers: '', sessionSecret: 'test-secret' } })).not.toThrow()
-  })
-
-  it('persists a generated session secret in the settings store', () => {
-    const secrets = new Map<string, string>()
-    const store = {
-      getAll: (scope?: string) => (scope === 'secrets' ? Object.fromEntries(secrets) : {}),
-      setMany: (scope: string, values: Record<string, unknown>) => {
-        if (scope === 'secrets') for (const [k, v] of Object.entries(values)) secrets.set(k, v as string)
-      },
-      getAuthSession: () => null,
-      setAuthSession: () => {},
-      deleteAuthSession: () => {},
-    }
-    const github = { allowedUsers: 'imleon' }
-    createAuth({ github, settingsStore: store as never })
-    const generated = secrets.get('sessionSecret')
-    expect(typeof generated).toBe('string')
-    createAuth({ github, settingsStore: store as never })
-    expect(secrets.get('sessionSecret')).toBe(generated)
-  })
-
-  it('renews the session cookie after the daily threshold and not before', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: string) => {
-        if (url.includes('/device/code'))
-          return new Response(JSON.stringify({ device_code: 'device-1', user_code: 'ABCD-EFGH', verification_uri: 'https://github.com/login/device', expires_in: 900, interval: 1 }))
-        if (url.includes('/oauth/access_token')) return new Response(JSON.stringify({ access_token: 'gho_token' }))
-        if (url.includes('/user')) return new Response(JSON.stringify({ login: 'imleon', name: null, avatar_url: null }))
-        return new Response('{}', { status: 404 })
-      }),
-    )
-    vi.useFakeTimers()
-    try {
-      vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
-      const app = createApp({
-        transcriptIndex: emptyTranscriptIndex(),
-        timelineVersionReader: () => 'timeline-missing',
-        auth: createAuth({ github: { allowedUsers: 'imleon', sessionSecret: 'test-secret' }, settingsStore: memorySettingsStore() }),
-        claudeCodeApi: emptyClaudeCodeApi(),
-      })
-      const start = await app.request('/api/auth/github/device/start', { method: 'POST' })
-      const { flowId } = (await start.json()) as { flowId: string }
-      const poll = await app.request('/api/auth/github/device/poll', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ flowId }) })
-      const cookie = poll.headers.get('set-cookie')!.split(';')[0]!
-
-      vi.setSystemTime(new Date('2026-01-01T06:00:00Z'))
-      const soon = await app.request('/api/projects', { headers: { cookie } })
-      expect(soon.status).toBe(200)
-      expect(soon.headers.get('set-cookie')).toBeNull()
-
-      vi.setSystemTime(new Date('2026-01-02T06:00:00Z'))
-      const later = await app.request('/api/projects', { headers: { cookie } })
-      expect(later.status).toBe(200)
-      expect(later.headers.get('set-cookie')).toContain('cotta_session=')
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('drops the device flow after access is denied', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (url: string) => {
-        if (url.includes('/device/code'))
-          return new Response(JSON.stringify({ device_code: 'device-1', user_code: 'ABCD-EFGH', verification_uri: 'https://github.com/login/device', expires_in: 900, interval: 1 }))
-        if (url.includes('/oauth/access_token')) return new Response(JSON.stringify({ error: 'access_denied' }))
-        return new Response('{}', { status: 404 })
-      }),
-    )
-    const app = createApp({
-      transcriptIndex: emptyTranscriptIndex(),
-      timelineVersionReader: () => 'timeline-missing',
-      auth: createAuth({ github: { allowedUsers: 'imleon', sessionSecret: 'test-secret' } }),
-    })
-    const start = await app.request('/api/auth/github/device/start', { method: 'POST' })
-    const { flowId } = (await start.json()) as { flowId: string }
-    const denied = await app.request('/api/auth/github/device/poll', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ flowId }) })
-    expect(denied.status).toBe(403)
-    const again = await app.request('/api/auth/github/device/poll', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ flowId }) })
-    expect(await again.json()).toEqual({ error: 'expired_token' })
-  })
-})
-
-describe('bundled web serving', () => {
-  let webRoot: string
-  beforeEach(() => {
-    webRoot = mkdtempSync(join(tmpdir(), 'cotta-web-'))
-    mkdirSync(join(webRoot, 'assets'))
-    writeFileSync(join(webRoot, 'index.html'), '<!doctype html><title>Cotta</title>')
-    writeFileSync(join(webRoot, 'assets', 'app.js'), 'console.log("app")')
-  })
-  afterEach(() => rmSync(webRoot, { recursive: true, force: true }))
-
-  function appWithWeb() {
-    // Real auth so an unauthenticated request is actually gated; proves static bypasses auth, API does not.
-    const auth = createAuth({ github: { allowedUsers: 'imleon', sessionSecret: 'test-secret' } })
-    return createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing', auth, claudeCodeApi: emptyClaudeCodeApi(), webRoot })
-  }
-
-  it('serves the SPA shell and assets to an unauthenticated visitor', async () => {
-    const app = appWithWeb()
-    const index = await app.request('/')
-    expect(index.status).toBe(200)
-    expect(await index.text()).toContain('Cotta')
-    const asset = await app.request('/assets/app.js')
-    expect(asset.status).toBe(200)
-    expect(await asset.text()).toContain('app')
-  })
-
-  it('falls back to index.html for unknown non-API routes (deep links)', async () => {
-    const app = appWithWeb()
-    const deep = await app.request('/settings')
-    expect(deep.status).toBe(200)
-    expect(await deep.text()).toContain('Cotta')
-  })
-
-  it('falls back to index.html for anonymous share/detail deep links', async () => {
-    const app = appWithWeb()
-    for (const path of ['/share/some-token', '/detail/some-token']) {
-      const res = await app.request(path)
-      expect(res.status).toBe(200)
-      expect(await res.text()).toContain('Cotta')
-    }
-  })
-
-  it('404s a missing asset instead of serving the HTML shell', async () => {
-    const app = appWithWeb()
-    const missing = await app.request('/assets/old-chunk.js')
-    expect(missing.status).toBe(404)
-  })
-
-  it('still gates API routes behind auth instead of swallowing them into the SPA', async () => {
-    const app = appWithWeb()
-    const api = await app.request('/api/projects')
-    expect(api.status).toBe(401)
-    expect(await api.json()).toEqual({ error: 'unauthorized' })
+    expect(await response.json()).toEqual({ authenticated: false })
   })
 })

@@ -23,17 +23,14 @@ import './desktop.css'
 const desktop = window.cottaDesktop
 const ADD_MACHINE = 'add'
 
-/** The Desktop host: its own history (no page URL), the window title, share pages opened in the browser, terminals. */
-function desktopHost(daemonUrl: string, machineVersion: string | undefined, checkMachineVersion: () => void): WorkbenchHost {
-  const shareUrl = (token: string) => `${daemonUrl}/share/${token}`
+/** The Desktop host: its own history (no page URL), the window title, terminals. */
+function desktopHost(machineVersion: string | undefined, checkMachineVersion: () => void): WorkbenchHost {
   return {
     navigation: memoryNavigation('/'),
     setTitle(title) {
       document.title = title
     },
     setStatusIcon() {},
-    shareUrl,
-    openShare: async (token) => desktop.openExternal(shareUrl(await token)),
     tagline: null,
     machineVersion,
     checkMachineVersion,
@@ -51,7 +48,7 @@ function desktopHost(daemonUrl: string, machineVersion: string | undefined, chec
 }
 
 /** A workbench for every machine: one sidebar section per connected machine, panes of any of them side by side. */
-function Workbench({ primary, daemonUrl, directory, banners }: { primary: MachineScope; daemonUrl: string; directory: MachineDirectory; banners: MachineSummary[] }) {
+function Workbench({ primary, directory, banners }: { primary: MachineScope; directory: MachineDirectory; banners: MachineSummary[] }) {
   const [machineVersion, setMachineVersion] = useState<string>()
   // The newest release: on start, every ten minutes, and afresh whenever Settings opens.
   const checkMachineVersion = useCallback(() => void desktop.machineVersion(true).then(setMachineVersion), [])
@@ -61,7 +58,7 @@ function Workbench({ primary, daemonUrl, directory, banners }: { primary: Machin
     const timer = setInterval(check, 10 * 60 * 1000)
     return () => clearInterval(timer)
   }, [])
-  const host = useMemo(() => desktopHost(daemonUrl, machineVersion, checkMachineVersion), [daemonUrl, machineVersion, checkMachineVersion])
+  const host = useMemo(() => desktopHost(machineVersion, checkMachineVersion), [machineVersion, checkMachineVersion])
   return (
     <WorkbenchHostProvider host={host}>
       <MachineDirectoryProvider directory={directory}>
@@ -209,7 +206,7 @@ function App() {
   const banners = machines.filter((machine) => scopes.has(machine.id) && (machine.state.phase === 'reconnecting' || machine.state.phase === 'error'))
   return (
     <>
-      <Workbench key={primaryId} primary={primary} daemonUrl={primaryUrl} directory={directory} banners={banners} />
+      <Workbench key={primaryId} primary={primary} directory={directory} banners={banners} />
       {opened && (opened === ADD_MACHINE || openedMachine) ? (
         <div
           className="desktop-overlay"

@@ -227,22 +227,13 @@ export function memoryTurnOptionsStore(initial: Record<string, TestStoredTurnOpt
 
 export function memorySettingsStore(initial: Record<string, unknown> = {}) {
   const data = { ...initial }
-  const authSessions = new Map<string, import('../settings-store.js').AuthSession>()
   return {
     getAll: () => data,
-    setMany(_scope: string, settings: Record<string, unknown>, options: { clearAuthSessions?: boolean } = {}) {
+    setMany(_scope: string, settings: Record<string, unknown>) {
       for (const [key, value] of Object.entries(settings)) {
         if (value === undefined) delete data[key]
         else data[key] = value
       }
-      if (options.clearAuthSessions) authSessions.clear()
-    },
-    getAuthSession: (sessionId: string) => authSessions.get(sessionId) ?? null,
-    setAuthSession(sessionId: string, session: import('../settings-store.js').AuthSession) {
-      authSessions.set(sessionId, session)
-    },
-    deleteAuthSession(sessionId: string) {
-      authSessions.delete(sessionId)
     },
   }
 }
@@ -389,8 +380,7 @@ export function createTestApp(liveStates: Record<string, SessionRunState> = {}, 
         return null
       },
     },
-    // Sharing/Detail are gated on a configured public base URL; default it on so route tests exercise the happy path.
-    settingsStore: memorySettingsStore({ publicBaseUrl: 'https://cotta.example.com' }) as unknown as Parameters<typeof createApp>[0]['settingsStore'],
+    settingsStore: memorySettingsStore() as unknown as Parameters<typeof createApp>[0]['settingsStore'],
     ...overrides,
   })
 }

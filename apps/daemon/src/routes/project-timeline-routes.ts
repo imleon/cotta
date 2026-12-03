@@ -9,7 +9,7 @@ import {
   unwrapMarkdownPayloadFences,
 } from '@cotta/shared'
 import type { Context, Hono } from 'hono'
-import { markdownImageDestinations } from '../local-image-turn.js'
+import { markdownImageDestinations } from '../markdown-images.js'
 import { ProjectReadModelError, readProjectTimeline, TimelineAnchorStaleError, TranscriptUnavailableError } from '../project-read-model.js'
 import { resolveProjectRoot } from '../project-root.js'
 import { readCompleteTranscriptLines } from '../session-raw-transcript-cache.js'

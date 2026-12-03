@@ -4,7 +4,7 @@
 //   cotta-<version>-<platform>/
 //     bin/cotta        launcher: bundled Node on the bundled daemon
 //     node/bin/node    Node runtime (NODE_VERSION), checksum-verified from nodejs.org
-//     app/             the npm package (dist/cli.js, web/) with its production dependencies
+//     app/             the daemon package (dist/cli.js) with its production dependencies
 //
 // Native modules (node-pty) must match the bundled Node, so each platform is built on its own machine; release CI
 // runs this on one runner per platform. Usage: node apps/daemon/scripts/build-dist.mjs [--out dir]
@@ -54,7 +54,7 @@ function sha256(file) {
 try {
   mkdirSync(stage, { recursive: true })
 
-  // 1. The npm package, exactly as `npm pack` publishes it (prepack builds shared, web and the bundle).
+  // 1. The daemon package, staged with `npm pack` (prepack builds shared and the bundle).
   run('npm', ['pack', '--workspace', 'cotta', '--pack-destination', work], { cwd: repoRoot })
   const packed = readdirSync(work).find((entry) => entry.endsWith('.tgz'))
   run('tar', ['-xzf', join(work, packed), '-C', work])

@@ -374,29 +374,6 @@
   overflow: hidden;
 }
 
-.timeline-home > .workspace-next-up {
-  position: absolute;
-  top: 28px;
-  left: 32px;
-}
-
-.workspace-next-up {
-  display: inline-flex;
-  min-width: 0;
-  align-items: center;
-  gap: 9px;
-  color: var(--text-primary);
-  font-size: 20px;
-  font-weight: 400;
-  letter-spacing: -0.02em;
-  white-space: nowrap;
-}
-
-.workspace-next-up .cli-cooked-mark {
-  width: 21px;
-  height: 21px;
-}
-
 .workspace-chat-header,
 .workspace-composer-region {
   display: grid;

@@ -1,59 +1,41 @@
 import { Hono } from 'hono'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { createAuth } from './auth.js'
 
-const GITHUB = { allowedUsers: 'imleon', sessionSecret: 'test-secret' }
+/** An authenticator that knows exactly one token. */
+const authenticator = { authenticate: (token: string) => (token === 'a'.repeat(32) ? { clientId: 'c1', name: 'Test Mac' } : null) } as never
 
-/** Queue of fetch responses; each GitHub call shifts one. */
-function mockFetch(responses: Array<Record<string, unknown>>) {
-  const spy = vi.fn(async () => {
-    const body = responses.shift() ?? {}
-    return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
-  })
-  vi.stubGlobal('fetch', spy)
-  return spy
+function app() {
+  const auth = createAuth({ clientAuthenticator: authenticator })
+  const hono = new Hono()
+  hono.use('*', auth.middleware)
+  auth.registerRoutes(hono)
+  hono.get('/api/projects', (c) => c.json({ ok: true }))
+  hono.get('/api/health', (c) => c.json({ ok: true }))
+  return { hono, auth }
 }
 
-afterEach(() => vi.unstubAllGlobals())
-
-function sessionCookie(res: Response): string {
-  const cookie = res.headers.get('set-cookie')
-  if (!cookie) throw new Error('no session cookie issued')
-  return cookie.split(';')[0]
-}
-
-describe('device login', () => {
-  it('authorizes an allowed user and issues a session cookie', async () => {
-    const auth = createAuth({ github: GITHUB })
-    const app = new Hono()
-    auth.registerRoutes(app)
-    mockFetch([{ device_code: 'dc', user_code: 'UC', verification_uri: 'https://gh', expires_in: 900, interval: 5 }, { access_token: 'tok' }, { login: 'imleon', name: 'Leon', avatar_url: null }])
-
-    const start = await app.request('/api/auth/github/device/start', { method: 'POST' })
-    const { flowId } = (await start.json()) as { flowId: string }
-    const res = await app.request('/api/auth/github/device/poll', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ flowId }),
-    })
-    expect(res.status).toBe(200)
-    expect((await res.json()) as { status: string }).toMatchObject({ status: 'authorized' })
-    expect(sessionCookie(res)).toContain('cotta_session=')
+describe('trusted-client auth', () => {
+  it('lets a trusted client through and refuses everything else', async () => {
+    const { hono } = app()
+    expect((await hono.request('/api/projects')).status).toBe(401)
+    expect((await hono.request('/api/projects', { headers: { Authorization: `Bearer ${'b'.repeat(32)}` } })).status).toBe(401)
+    expect((await hono.request('/api/projects', { headers: { Authorization: `Bearer ${'a'.repeat(32)}` } })).status).toBe(200)
   })
 
-  it('rejects a GitHub user outside the allowlist', async () => {
-    const auth = createAuth({ github: GITHUB })
-    const app = new Hono()
-    auth.registerRoutes(app)
-    mockFetch([{ device_code: 'dc', user_code: 'UC', verification_uri: 'https://gh', expires_in: 900, interval: 5 }, { access_token: 'tok' }, { login: 'someone-else', name: null, avatar_url: null }])
-
-    const start = await app.request('/api/auth/github/device/start', { method: 'POST' })
-    const { flowId } = (await start.json()) as { flowId: string }
-    const res = await app.request('/api/auth/github/device/poll', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ flowId }),
+  it('keeps health and the session check public', async () => {
+    const { hono } = app()
+    expect((await hono.request('/api/health')).status).toBe(200)
+    expect(await (await hono.request('/api/auth/session')).json()).toEqual({ authenticated: false })
+    expect(await (await hono.request('/api/auth/session', { headers: { Authorization: `Bearer ${'a'.repeat(32)}` } })).json()).toEqual({
+      authenticated: true,
+      client: { clientId: 'c1', name: 'Test Mac' },
     })
-    expect(res.status).toBe(403)
+  })
+
+  it('answers whether a header carries a trusted client', () => {
+    const { auth } = app()
+    expect(auth.trustedClient(`Bearer ${'a'.repeat(32)}`)).toBe(true)
+    expect(auth.trustedClient(undefined)).toBe(false)
   })
 })

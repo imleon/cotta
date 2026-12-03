@@ -19,7 +19,7 @@ import {
 import ReactMarkdown, { defaultUrlTransform, type ExtraProps } from 'react-markdown'
 import Zoom from 'react-medium-image-zoom'
 import remarkGfm from 'remark-gfm'
-import { fetchAnonymousAsset, type LocalImageConfirmation, LocalImageHttpError } from '../api'
+import { type LocalImageConfirmation, LocalImageHttpError } from '../api'
 import { useMachineApi } from '../client/machine-scope'
 import { type FileMutationResult, isRecord, type StructuredPatchHunk, shortText, type TimelineSource } from './core'
 import { highlightCode, resolveHighlightLanguage, tokenizeCode } from './highlight'
@@ -362,60 +362,14 @@ function BlobImage({ blob, alt }: { blob: Blob; alt: string }) {
 type MarkdownRenderContext = { codeActions: boolean; contentImages?: ReadonlyMap<string, ContentImage>; localImageContext?: LocalImageContext }
 const markdownRenderContext = createContext<MarkdownRenderContext>({ codeActions: true })
 
-/** Anonymous Detail/Share pages inject a resolver that maps a local image src to its token-bound GET endpoint; null = not an anon page. */
-export const AnonImageContext = createContext<((rawSrc: string) => string | null) | null>(null)
-
 function MarkdownImage({ src, alt, node: _node, ...props }: ComponentPropsWithoutRef<'img'> & ExtraProps) {
   const { contentImages, localImageContext } = useContext(markdownRenderContext)
-  const anonImageSrc = useContext(AnonImageContext)
   const image = typeof src === 'string' ? contentImages?.get(src) : undefined
   if (image) return <Base64ContentImage data={image.data} mediaType={image.mediaType} alt={alt ?? ''} inline />
   if (typeof src !== 'string') return <UnavailableContent kind="Image" reason="missing source" inline />
   if (isRemoteImageSource(src)) return <img src={src} alt={alt} {...props} />
-  if (!isLocalImageSource(src)) return <UnavailableContent kind="Image" reason={anonImageSrc ? 'unavailable' : src} inline />
-  if (anonImageSrc) {
-    const resolved = anonImageSrc(src)
-    return resolved ? <AnonLocalImage url={resolved} alt={alt ?? ''} /> : <UnavailableContent kind="Image" reason="unavailable" inline />
-  }
+  if (!isLocalImageSource(src)) return <UnavailableContent kind="Image" reason={src} inline />
   return localImageContext ? <LocalMarkdownImage src={src} alt={alt ?? ''} context={localImageContext} /> : <UnavailableContent kind="Image" reason={src} inline />
-}
-
-/** Anonymous-page local image: loads automatically, or — when the server asks for confirmation (out-of-project / large) —
- * waits for a click. Anonymous pages never show the path, size or failure reason. */
-function AnonLocalImage({ url, alt }: { url: string; alt: string }) {
-  const [state, setState] = useState<{ status: 'loading' | 'confirmation' | 'unavailable' } | { status: 'loaded'; blob: Blob }>({ status: 'loading' })
-  const load = useCallback(
-    async (confirmed: boolean, signal?: AbortSignal) => {
-      setState({ status: 'loading' })
-      try {
-        const response = await fetchAnonymousAsset(url, confirmed, signal)
-        if (response.ok) setState({ status: 'loaded', blob: await response.blob() })
-        else setState({ status: response.status === 409 && !confirmed ? 'confirmation' : 'unavailable' })
-      } catch (cause) {
-        if (!(cause instanceof DOMException && cause.name === 'AbortError')) setState({ status: 'unavailable' })
-      }
-    },
-    [url],
-  )
-  useEffect(() => {
-    const controller = new AbortController()
-    void load(false, controller.signal)
-    return () => controller.abort()
-  }, [load])
-  if (state.status === 'loaded') return <BlobImage blob={state.blob} alt={alt} />
-  if (state.status === 'unavailable') return <UnavailableContent kind="Image" reason="unavailable" inline />
-  return (
-    <span className="timeline-local-image" data-timeline-content="local-image" data-state={state.status}>
-      <button className="timeline-local-image-preview" type="button" disabled={state.status === 'loading'} aria-label={`Load image${alt ? `: ${alt}` : ''}`} onClick={() => void load(true)}>
-        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-          <rect x="3.5" y="4" width="17" height="16" rx="2" />
-          <circle cx="9" cy="9.5" r="1.5" />
-          <path d="m5.5 17 4.5-4.5 3 3 2-2 3.5 3.5" />
-        </svg>
-        {state.status === 'confirmation' ? <span className="timeline-local-image-notice">Click to load</span> : null}
-      </button>
-    </span>
-  )
 }
 
 function MarkdownPre({ children }: ComponentPropsWithoutRef<'pre'>) {
@@ -859,9 +813,6 @@ export function blockTitle(kind: string): string {
   return kind
 }
 
-/** When true, timeline disclosures (tool / thinking / file) render as static, non-expandable headers (e.g. public Share pages). */
-export const CollapsedDisclosureContext = createContext(false)
-
 export function DeferredDetails({
   className,
   ariaLabel,
@@ -875,7 +826,6 @@ export function DeferredDetails({
   renderBody: () => ReactNode
   defaultOpen?: boolean
 }) {
-  const collapsed = useContext(CollapsedDisclosureContext)
   const [open, setOpen] = useState(defaultOpen)
   const [hasOpened, setHasOpened] = useState(defaultOpen)
   useLayoutEffect(() => {
@@ -883,14 +833,6 @@ export function DeferredDetails({
     setOpen(true)
     setHasOpened(true)
   }, [defaultOpen])
-  // Static header: show the summary only, with no expand affordance or body.
-  if (collapsed) {
-    return (
-      <details className={className} aria-label={ariaLabel} data-collapsed="true">
-        {summary}
-      </details>
-    )
-  }
   return (
     <details
       className={className}

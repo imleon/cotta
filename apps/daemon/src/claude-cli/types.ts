@@ -49,8 +49,6 @@ export type CanUseToolOptions = {
 }
 export type QueryOptions = {
   cwd: string
-  /** cotta-runner's path: Claude Code runs under it (apps/runner) instead of as this process's child. */
-  runner?: string
   env?: NodeJS.ProcessEnv
   sessionId?: string
   resume?: string
@@ -65,6 +63,8 @@ export interface Query extends AsyncIterable<SDKMessage> {
   readonly pid: number | undefined
   /** The runner's socket, when Claude Code runs under cotta-runner. */
   readonly runnerSocket?: string
+  /** With a runner: lets go of it, leaving Claude Code running for the next daemon to take over. */
+  detach?(): void
   initializationResult(): Promise<ModelCatalogResponse>
   interrupt(): Promise<void>
   setPermissionMode(mode: PermissionMode): Promise<void>

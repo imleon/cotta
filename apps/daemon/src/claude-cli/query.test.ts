@@ -8,6 +8,17 @@ import type { Query, SDKUserMessage } from './types.js'
 const { spawnMock } = vi.hoisted(() => ({ spawnMock: vi.fn() }))
 vi.mock('node:child_process', () => ({ spawn: spawnMock }))
 vi.mock('./executable.js', async (original) => ({ ...(await original<typeof import('./executable.js')>()), resolveClaudeExecutable: () => '/system/claude' }))
+// Claude Code always runs under cotta-runner (tested with the real runner in runner-child.test.ts); here the runner
+// is left out and the planted child stands for Claude Code itself.
+vi.mock('./runner-child.js', () => ({
+  resolveRunnerExecutable: () => '/system/cotta-runner',
+  RunnerChild: class {
+    constructor(launch: { command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv }) {
+      // biome-ignore lint/correctness/noConstructorReturn: stands in for the runner with the planted child
+      return spawnMock(launch.command, launch.args, { cwd: launch.cwd, env: launch.env })
+    }
+  },
+}))
 
 import { claudeArguments, forceCloseOwnedClaudeProcesses, isOwnedClaudeProcess, query } from './query.js'
 
@@ -220,6 +231,7 @@ describe('persistent CLI query', () => {
       CLAUDE_CODE_ENTRYPOINT: 'cotta',
       DISABLE_AUTOUPDATER: '1',
       CLAUDE_CODE_ENABLE_TODO_TOOLS: '1',
+      CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
     })
     expect(args).not.toContain('--dangerously-skip-permissions')
     expect(args).not.toContain('--bare')

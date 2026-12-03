@@ -1,7 +1,6 @@
-import { spawn } from 'node:child_process'
 import type { ModelCatalogResponse } from '@cotta/shared'
 import { claudeProcessEnv, resolveClaudeExecutable } from './executable.js'
-import { type ClaudeChild, RunnerChild } from './runner-child.js'
+import { type ClaudeChild, RunnerChild, resolveRunnerExecutable } from './runner-child.js'
 import { CliTransport } from './transport.js'
 import type { Query, QueryOptions, SDKControlGetContextUsageResponse, SDKUserMessage } from './types.js'
 
@@ -32,29 +31,59 @@ export function claudeArguments(options: QueryOptions): string[] {
 /** Persistent print-mode CLI; result frames end turns, never the input stream. */
 export function query({ prompt, options }: { prompt: AsyncIterable<SDKUserMessage>; options: QueryOptions }): Query {
   const args = claudeArguments(options)
-  // Through cotta-runner, Claude Code also reports its state, which a daemon reconnecting to it later relies on.
-  const env = claudeProcessEnv(options.runner ? { ...options.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' } : options.env)
-  const child: ClaudeChild = options.runner
-    ? new RunnerChild(options.runner, resolveClaudeExecutable(), args, { cwd: options.cwd, env })
-    : spawn(resolveClaudeExecutable(), args, { cwd: options.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' })
-  const transport = new CliTransport(child, {
-    canUseTool: options.canUseTool,
-    processGroup: process.platform !== 'win32',
-    redactValues: Object.entries(env)
-      .filter(([key]) => /token|secret|password|api.?key/i.test(key))
-      .map(([, value]) => value ?? ''),
+  // Claude Code reports its state, which a daemon reconnecting to it later relies on.
+  const env = claudeProcessEnv({ ...options.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' })
+  // Always under cotta-runner, which holds Claude Code's pipes so it outlives daemon restarts.
+  const runner = resolveRunnerExecutable()
+  if (!runner) throw new Error('cotta-runner was not found (bin/cotta-runner next to the daemon, or COTTA_RUNNER_PATH).')
+  const child: ClaudeChild = new RunnerChild({ runner, command: resolveClaudeExecutable(), args, cwd: options.cwd, env })
+  const redactValues = Object.entries(env)
+    .filter(([key]) => /token|secret|password|api.?key/i.test(key))
+    .map(([, value]) => value ?? '')
+  return queryOverChild(child, prompt, { canUseTool: options.canUseTool, redactValues })
+}
+
+/**
+ * Takes over Claude Code held by a runner that a previous daemon started. It is not initialized again (each process
+ * is, once, when it starts); the model catalog is the one this machine cached. The runner replays every line not
+ * yet acknowledged, then forwards live ones.
+ */
+export function attachQuery({
+  prompt,
+  options,
+}: {
+  prompt: AsyncIterable<SDKUserMessage>
+  options: { socketPath: string; claudePid: number | null; modelCatalog: ModelCatalogResponse; canUseTool?: QueryOptions['canUseTool'] }
+}): Query {
+  const child = new RunnerChild({ attach: options.socketPath })
+  return queryOverChild(child, prompt, { canUseTool: options.canUseTool, redactValues: [], initialized: options.modelCatalog, expectedPid: options.claudePid })
+}
+
+function queryOverChild(
+  child: ClaudeChild,
+  prompt: AsyncIterable<SDKUserMessage>,
+  options: { canUseTool?: QueryOptions['canUseTool']; redactValues: string[]; initialized?: ModelCatalogResponse; expectedPid?: number | null },
+): Query {
+  const transport = new CliTransport(child, { canUseTool: options.canUseTool, processGroup: process.platform !== 'win32', redactValues: options.redactValues })
+  // Register as soon as the pid is known (at once, recorded by the daemon that started it, or when the runner reports
+  // it); an error or close request does not prove the child exited.
+  let ownedPid = child.pid ?? options.expectedPid ?? undefined
+  if (ownedPid !== undefined) ownedProcesses.set(ownedPid, transport)
+  child.once('spawn', () => {
+    if (child.pid === undefined || child.pid === ownedPid) return
+    if (ownedPid !== undefined) ownedProcesses.delete(ownedPid)
+    ownedPid = child.pid
+    ownedProcesses.set(ownedPid, transport)
   })
-  // Register as soon as the pid is known (at once, or when the runner reports it); an error or close request does
-  // not prove the child exited.
-  if (child.pid !== undefined) ownedProcesses.set(child.pid, transport)
-  else child.once('spawn', () => child.pid !== undefined && ownedProcesses.set(child.pid, transport))
   child.once('exit', () => {
-    if (child.pid !== undefined) ownedProcesses.delete(child.pid)
+    if (ownedPid !== undefined) ownedProcesses.delete(ownedPid)
   })
-  const initialized = transport.request({ subtype: 'initialize', hooks: {}, sdkMcpServers: [] }).then((result) => {
-    if (!Array.isArray(result.models)) throw new Error('Claude Code CLI initialize did not return a model catalog.')
-    return result as ModelCatalogResponse
-  })
+  const initialized = options.initialized
+    ? Promise.resolve(options.initialized)
+    : transport.request({ subtype: 'initialize', hooks: {}, sdkMcpServers: [] }).then((result) => {
+        if (!Array.isArray(result.models)) throw new Error('Claude Code CLI initialize did not return a model catalog.')
+        return result as ModelCatalogResponse
+      })
   let closed = false
   let closeRequested = false
   let wakeClosed: (() => void) | null = null
@@ -104,7 +133,15 @@ export function query({ prompt, options }: { prompt: AsyncIterable<SDKUserMessag
     get pid() {
       return child.pid
     },
-    ...(child instanceof RunnerChild ? { runnerSocket: child.socketPath } : {}),
+    ...(child instanceof RunnerChild
+      ? {
+          runnerSocket: child.socketPath,
+          detach: () => {
+            if (ownedPid !== undefined && ownedProcesses.get(ownedPid) === transport) ownedProcesses.delete(ownedPid)
+            child.detach()
+          },
+        }
+      : {}),
     initializationResult: () => initialized,
     interrupt: async () => {
       await initialized

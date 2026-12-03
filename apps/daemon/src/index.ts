@@ -16,14 +16,14 @@ import type { createClaudeSessionRegistry } from './claude-session-registry.js'
 import type { ClientAuthenticator } from './client-auth.js'
 import { readMachineRecord } from './cloud-registration.js'
 import { createCottaCore, createSessionMutationTarget } from './core.js'
-import { acquireServerLock, serverUrl, writePidRecord } from './cotta-home.js'
+import { acquireServerLock, cottaVersion, serverUrl, writePidRecord } from './cotta-home.js'
 import { DirectListener, directGuard, isDirectRequest, loadOrCreateDirectCertificate } from './direct-listener.js'
 import { type DirectPairing, registerDirectPairRoute } from './direct-pairing.js'
 import { registerDirectoryRoutes } from './directory-routes.js'
 import { loadEnvironmentAtStart } from './environment.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
 import { LiveTurnManager } from './live-turn-manager.js'
-import { registerMachineUpdateRoutes } from './machine-update.js'
+import { registerMachineUpdateRoutes, runsAsService } from './machine-update.js'
 import { defaultModelCatalogProvider, type ModelCatalogProvider } from './model-catalog.js'
 import { ProjectFilesWatcherRegistry } from './project-files-watcher-registry.js'
 import type { RequestLedger } from './request-ledger.js'
@@ -41,6 +41,7 @@ import {
 import { type createRemoteBotStore, type RemoteBotConnectionStatus, type RemoteBotProjectExists, type RemoteBotReconcile, registerRemoteBotRoutes } from './routes/remote-bot-routes.js'
 import { registerShareAdminRoutes, registerShareRoutes } from './routes/share-routes.js'
 import { registerTokenUsageRoutes } from './routes/token-usage-routes.js'
+import { startLine, stopLine, timestampServerLog } from './server-log.js'
 import type { SessionContextUsageStore } from './session-context-usage-store.js'
 import type { SessionPinStore } from './session-pin-store.js'
 import type { SessionSubagentStore } from './session-subagent-store.js'
@@ -290,6 +291,8 @@ export function listenServer(
 }
 
 export async function runServer(opts: { reconfigureGithub: boolean }): Promise<boolean> {
+  timestampServerLog()
+  console.log(startLine(cottaVersion(), process.pid, runsAsService()))
   const host = process.env.HOST ?? '127.0.0.1'
   // An explicit PORT is kept (taken means failing); otherwise the port this server listened on last time, from 3000.
   const explicitPort = process.env.PORT ? Number(process.env.PORT) : null
@@ -335,8 +338,11 @@ export async function runServer(opts: { reconfigureGithub: boolean }): Promise<b
   terminalSockets(server as import('node:http').Server)
 
   const shutdown = () => shutdownServer(server, () => directListener.close().then(() => core.close()))
-  process.once('SIGINT', shutdown)
-  process.once('SIGTERM', shutdown)
+  for (const signal of ['SIGINT', 'SIGTERM'] as const)
+    process.once(signal, () => {
+      console.log(stopLine(signal))
+      shutdown()
+    })
 
   try {
     const listened = await listenServer(server as unknown as Parameters<typeof listenServer>[0], { host, port, fallback: explicitPort === null })

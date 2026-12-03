@@ -2167,6 +2167,16 @@
   white-space: nowrap;
 }
 
+.machine-node-notice {
+  margin: 2px 8px 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--warning-subtle);
+  color: var(--warning-default);
+  font-size: var(--text-xs);
+  line-height: 1.45;
+}
+
 .machine-node-chevron {
   width: 0;
   height: 0;

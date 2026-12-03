@@ -82,6 +82,8 @@ export type CottaDesktopBridge = {
   saveCloudPreferences(preferences: AccountPreferences): Promise<AccountPreferencesResponse>
   /** The newest Cotta release, this app's or a later published one: what machines are offered in Settings. */
   machineVersion(fresh?: boolean): Promise<string>
+  /** A newer Cotta app published with its dmg, to offer for download; null when this app is the newest. */
+  newerApp(): Promise<{ version: string; url: string } | null>
   /** Opens an http(s) URL in the user's browser. */
   openExternal(url: string): Promise<void>
   /**

@@ -85,8 +85,29 @@ export const healthResponseSchema = z.object({
 
 export type HealthResponse = z.infer<typeof healthResponseSchema>
 
+/**
+ * The version of the machine API (the daemon's routes the app uses), raised when a release changes or removes one in
+ * a way an older app or daemon cannot work with. A daemon reports it in its build info; one that does not is 1.
+ * 2: Lark, sharing and the browser sign-in removed (0.2.0-alpha.14).
+ */
+export const MACHINE_API_VERSION = 2
+/** The oldest machine API this app still works with; raised when the app drops support for older daemons. */
+export const MIN_MACHINE_API_VERSION = 1
+
+export type MachineCompatibility = 'ok' | 'machine_too_old' | 'app_too_old'
+
+/** Whether this app and a machine reporting `apiVersion` (absent: 1) work together, and if not, which to update. */
+export function machineCompatibility(apiVersion: number | undefined): MachineCompatibility {
+  const version = apiVersion ?? 1
+  if (version < MIN_MACHINE_API_VERSION) return 'machine_too_old'
+  if (version > MACHINE_API_VERSION) return 'app_too_old'
+  return 'ok'
+}
+
 export const buildInfoResponseSchema = z.object({
   version: z.string(),
+  /** The machine API version (see `MACHINE_API_VERSION`); absent from daemons before it existed (1). */
+  apiVersion: z.number().int().positive().optional(),
   commit: z.string().nullable(),
   claudeCodeCliVersion: z.string().nullable(),
   uptimeSeconds: z.number(),

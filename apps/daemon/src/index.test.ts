@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildInfoResponseSchema, claudeCliStatusSchema, healthResponseSchema } from '@cotta/shared'
+import { buildInfoResponseSchema, claudeCliStatusSchema, healthResponseSchema, MACHINE_API_VERSION } from '@cotta/shared'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAuth } from './auth.js'
 import { forceCloseOwnedClaudeProcesses } from './claude-cli/query.js'
@@ -420,6 +420,7 @@ describe('server routes', () => {
     const payload = await response.json()
     const info = buildInfoResponseSchema.parse(payload)
     expect(info.version).toMatch(/\d/)
+    expect(info.apiVersion).toBe(MACHINE_API_VERSION)
     expect(info.claudeCodeCliVersion).toBe('2.1.322')
     expect(payload).not.toHaveProperty('agentSdkVersion')
   })

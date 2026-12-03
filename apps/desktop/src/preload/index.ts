@@ -15,6 +15,7 @@ const bridge: CottaDesktopBridge = {
   removeMachine: (machineId) => ipcRenderer.invoke('machines:remove', machineId),
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
   machineVersion: (fresh?: boolean) => ipcRenderer.invoke('app:machine-version', fresh === true),
+  newerApp: () => ipcRenderer.invoke('app:newer-app'),
   cloudAccount: () => ipcRenderer.invoke('cloud:state'),
   onCloudAccount(listener) {
     const handler = (_event: unknown, state: CloudAccountState) => listener(state)

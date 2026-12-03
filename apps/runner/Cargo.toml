@@ -1,0 +1,21 @@
+[package]
+name = "cotta-runner"
+version = "0.1.0"
+edition = "2024"
+description = "Holds a child's pipes (Claude Code) for the Cotta daemon, so it outlives daemon restarts"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "cotta-runner"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

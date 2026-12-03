@@ -3,15 +3,16 @@
 //
 //   cotta-<version>-<platform>/
 //     bin/cotta        launcher: bundled Node on the bundled daemon
+//     bin/cotta-runner the runner that holds Claude Code's pipes (apps/runner), when built with --runner
 //     node/bin/node    Node runtime (NODE_VERSION), checksum-verified from nodejs.org
 //     app/             the daemon package (dist/cli.js) with its production dependencies
 //
 // Native modules (node-pty) must match the bundled Node, so each platform is built on its own machine; release CI
-// runs this on one runner per platform. Usage: node apps/daemon/scripts/build-dist.mjs [--out dir]
+// runs this on one runner per platform. Usage: node apps/daemon/scripts/build-dist.mjs [--out dir] [--runner path]
 
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -23,8 +24,14 @@ const NODE_VERSION = '24.22.3'
 const SUPPORTED = new Set(['linux-x64', 'linux-arm64', 'darwin-arm64'])
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
-const { values } = parseArgs({ options: { out: { type: 'string', default: join(repoRoot, 'dist-release') } } })
+const { values } = parseArgs({ options: { out: { type: 'string', default: join(repoRoot, 'dist-release') }, runner: { type: 'string' } } })
 const outDir = resolve(values.out)
+// The runner binary built for this platform (cargo, in release CI); a local build may leave it out.
+const runnerPath = values.runner ? resolve(values.runner) : null
+if (runnerPath && !existsSync(runnerPath)) {
+  console.error(`No runner binary at ${runnerPath}`)
+  process.exit(1)
+}
 
 const platform = `${process.platform}-${process.arch}`
 if (!SUPPORTED.has(platform)) {
@@ -110,6 +117,10 @@ exec "$root/node/bin/node" --disable-warning=ExperimentalWarning "$root/app/dist
 `,
   )
   chmodSync(join(stage, 'bin/cotta'), 0o755)
+  if (runnerPath) {
+    copyFileSync(runnerPath, join(stage, 'bin/cotta-runner'))
+    chmodSync(join(stage, 'bin/cotta-runner'), 0o755)
+  }
 
   // 5. Smoke test: the launcher runs, and a PTY spawns under the bundled Node.
   run(join(stage, 'bin/cotta'), ['--version'])
@@ -120,6 +131,12 @@ exec "$root/node/bin/node" --disable-warning=ExperimentalWarning "$root/app/dist
       cwd: join(stage, 'app'),
     },
   )
+
+  // The runner starts on this platform: without arguments it prints its usage and exits 2.
+  if (runnerPath) {
+    const probe = spawnSync(join(stage, 'bin/cotta-runner'), [], { encoding: 'utf8' })
+    if (probe.status !== 2 || !probe.stderr.includes('usage: cotta-runner')) throw new Error(`bin/cotta-runner did not run: ${probe.error ?? probe.stderr}`)
+  }
 
   // 6. Archive and checksum.
   mkdirSync(outDir, { recursive: true })

@@ -188,7 +188,10 @@ export function createApp(input: CreateAppInput): Hono {
   return app
 }
 
-export function shutdownServer(server: { close(callback: () => void): unknown }, closeResources: () => Promise<void>): void {
+/** Long enough for idle Claude Code sessions to close gracefully (CliTransport: TERM at 1.5 s, KILL at 3 s) and the database to close. */
+const SHUTDOWN_DEADLINE_MS = 4_000
+
+export function shutdownServer(server: { close(callback: () => void): unknown; closeAllConnections?(): void }, closeResources: () => Promise<void>): void {
   let finished = false
   const finishShutdown = () => {
     if (finished) return
@@ -197,9 +200,22 @@ export function shutdownServer(server: { close(callback: () => void): unknown },
     forceCloseOwnedClaudeProcesses()
     process.exit(0)
   }
-  const deadline = setTimeout(finishShutdown, 1000).unref()
+  const deadline = setTimeout(finishShutdown, SHUTDOWN_DEADLINE_MS).unref()
+  // Resources first: busy runner-held sessions are let go at once, before anything can keep shutdown waiting, so the
+  // deadline's force-close never reaches them.
+  const resourcesClosed = closeResources()
   const serverClosed = new Promise<void>((resolve) => server.close(() => resolve()))
-  void Promise.allSettled([serverClosed, closeResources()]).then(finishShutdown)
+  // close() only stops new connections; an App's open event stream would otherwise hold it until the deadline.
+  server.closeAllConnections?.()
+  void Promise.allSettled([serverClosed, resourcesClosed]).then(finishShutdown)
+}
+
+/**
+ * What a daemon closes on shutdown: the core (which lets busy Claude Code sessions go on under their runners) and the
+ * direct listener, side by side. The core is never left waiting for the listener's connections.
+ */
+export function closeDaemon(parts: { core: { close(): Promise<void> }; directListener: { close(): Promise<void> } }): Promise<void> {
+  return Promise.allSettled([parts.core.close(), parts.directListener.close()]).then(() => undefined)
 }
 
 const DEFAULT_PORT = 3000
@@ -283,7 +299,7 @@ export async function runServer(): Promise<boolean> {
   const server = createAdaptorServer({ fetch: app.fetch })
   terminalSockets(server as import('node:http').Server)
 
-  const shutdown = () => shutdownServer(server, () => directListener.close().then(() => core.close()))
+  const shutdown = () => shutdownServer(server, () => closeDaemon({ core, directListener }))
   for (const signal of ['SIGINT', 'SIGTERM'] as const)
     process.once(signal, () => {
       console.log(stopLine(signal))

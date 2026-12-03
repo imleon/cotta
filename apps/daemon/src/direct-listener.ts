@@ -202,7 +202,11 @@ export class DirectListener {
     const server = this.server
     this.server = null
     this.listening = null
-    if (server) await new Promise<void>((resolve) => server.close(() => resolve()))
+    if (!server) return
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()))
+    // close() only stops new connections; an App's open event stream would hold it (and a daemon shutdown) forever.
+    server.closeAllConnections()
+    await closed
   }
 
   private async reconcileOnce(): Promise<void> {

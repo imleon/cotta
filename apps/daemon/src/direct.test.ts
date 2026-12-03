@@ -206,6 +206,37 @@ describe('DirectListener', () => {
     })
   }
 
+  it("closes promptly while a client holds an event stream open (it would otherwise hold the daemon's shutdown)", async () => {
+    const db = await database()
+    const settings = new SqliteSettingsStore(db)
+    const certificate = createSelfSignedCertificate()
+    const app = new Hono()
+    app.get(
+      '/events',
+      () => new Response(new ReadableStream({ start: (controller) => controller.enqueue(new TextEncoder().encode(': open\n\n')) }), { headers: { 'Content-Type': 'text/event-stream' } }),
+    )
+    const listener = new DirectListener({
+      app,
+      settings,
+      certificate: () => certificate,
+      interfaces: () => ({ lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true, netmask: '255.0.0.0', mac: '00:00:00:00:00:00', cidr: '127.0.0.1/8' }] }),
+      log: () => {},
+    })
+    closers.push(() => listener.close())
+    const port = await freePort()
+    writeDirectConfig(settings, { enabled: true, address: '127.0.0.1', interface: 'lo0', family: 'IPv4', port })
+    await listener.reconcile()
+    await new Promise<void>((resolve, reject) => {
+      const outgoing = httpsRequest({ host: '127.0.0.1', port, path: '/events', rejectUnauthorized: false }, (incoming) => incoming.once('data', () => resolve()))
+      outgoing.on('error', () => {})
+      outgoing.once('error', reject)
+      outgoing.end()
+    })
+    const started = Date.now()
+    await listener.close()
+    expect(Date.now() - started).toBeLessThan(1_000)
+  })
+
   it('listens with TLS on the interface address, marks its requests direct, and stops when the interface loses its address or it is turned off', async () => {
     const db = await database()
     const settings = new SqliteSettingsStore(db)

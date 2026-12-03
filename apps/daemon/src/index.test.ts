@@ -1,7 +1,9 @@
 import { type ChildProcess, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, get as httpGet } from 'node:http'
 import { createRequire } from 'node:module'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -12,7 +14,7 @@ import { forceCloseOwnedClaudeProcesses } from './claude-cli/query.js'
 import { ClaudeCliReadiness } from './claude-cli/readiness.js'
 import { type ClaudeSessionRegistryChange, type CliSessionMetadata, createClaudeSessionRegistry } from './claude-session-registry.js'
 import { createCottaDatabase } from './database.js'
-import { closeServerResources, createApp, shutdownServer, subscribeCliSessionOwnership } from './index.js'
+import { closeDaemon, closeServerResources, createApp, shutdownServer, subscribeCliSessionOwnership } from './index.js'
 import type { TranscriptIndexStore } from './transcript-index-store.js'
 import { TurnOptionsStore } from './turn-options-store.js'
 
@@ -144,6 +146,49 @@ describe('CLI session ownership subscription', () => {
 })
 
 describe('server shutdown', () => {
+  it('finishes promptly while an App holds an event stream open', async () => {
+    // An SSE response that never ends, as the App's live stream does.
+    const server = createServer((_request, response) => {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      response.write(': open\n\n')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    await new Promise<void>((resolve) => httpGet({ host: '127.0.0.1', port, path: '/events' }, () => resolve()).on('error', () => {}))
+    const exited = new Promise<number>((resolve) => {
+      vi.spyOn(process, 'exit').mockImplementation(((code?: number) => resolve(code ?? 0)) as never)
+    })
+    const closeResources = vi.fn().mockResolvedValue(undefined)
+    const started = Date.now()
+    try {
+      shutdownServer(server, closeResources)
+      expect(closeResources).toHaveBeenCalledOnce()
+      expect(await exited).toBe(0)
+      expect(Date.now() - started).toBeLessThan(1_000)
+    } finally {
+      vi.mocked(process.exit).mockRestore()
+    }
+  })
+
+  it('closes the core without waiting for the direct listener', async () => {
+    const order: string[] = []
+    const core = { close: vi.fn(async () => void order.push('core')) }
+    let releaseListener!: () => void
+    const directListener = {
+      close: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            releaseListener = resolve
+          }),
+      ),
+    }
+    const closing = closeDaemon({ core, directListener })
+    // The core (which lets busy Claude Code sessions go) has closed while the listener still hangs.
+    await vi.waitFor(() => expect(order).toEqual(['core']))
+    releaseListener()
+    await closing
+  })
+
   it.skipIf(process.platform !== 'linux')(
     'reaps isolated CLI and tool processes before the real parent hard exit',
     async () => {
@@ -251,7 +296,7 @@ describe('server shutdown', () => {
       )
       expect(calls).toEqual([])
       if (mode === 'deadline') {
-        await vi.advanceTimersByTimeAsync(999)
+        await vi.advanceTimersByTimeAsync(3_999)
         expect(calls).toEqual([])
         await vi.advanceTimersByTimeAsync(1)
         expect(calls).toEqual(['kill', 'exit'])

@@ -12,7 +12,7 @@ import {
   WorkspaceShell,
 } from '@cotta/ui'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { StrictMode, useEffect, useMemo, useRef, useState } from 'react'
+import { StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { LOCAL_MACHINE_ID, type MachineSummary, machinePrefix } from '../shared/machines'
 import { AddMachine, MachineSetup, sshHost } from './machine-setup'
@@ -24,7 +24,7 @@ const desktop = window.cottaDesktop
 const ADD_MACHINE = 'add'
 
 /** The Desktop host: its own history (no page URL), the window title, share pages opened in the browser, terminals. */
-function desktopHost(daemonUrl: string, machineVersion: string | undefined): WorkbenchHost {
+function desktopHost(daemonUrl: string, machineVersion: string | undefined, checkMachineVersion: () => void): WorkbenchHost {
   const shareUrl = (token: string) => `${daemonUrl}/share/${token}`
   return {
     navigation: memoryNavigation('/'),
@@ -36,6 +36,7 @@ function desktopHost(daemonUrl: string, machineVersion: string | undefined): Wor
     openShare: async (token) => desktop.openExternal(shareUrl(await token)),
     tagline: null,
     machineVersion,
+    checkMachineVersion,
     account: {
       state: () => desktop.cloudAccount(),
       subscribe: (listener) => desktop.onCloudAccount(listener),
@@ -52,14 +53,15 @@ function desktopHost(daemonUrl: string, machineVersion: string | undefined): Wor
 /** A workbench for every machine: one sidebar section per connected machine, panes of any of them side by side. */
 function Workbench({ primary, daemonUrl, directory, banners }: { primary: MachineScope; daemonUrl: string; directory: MachineDirectory; banners: MachineSummary[] }) {
   const [machineVersion, setMachineVersion] = useState<string>()
-  // The newest release, asked again every hour so an app left open sees one published since.
+  // The newest release: on start, every ten minutes, and afresh whenever Settings opens.
+  const checkMachineVersion = useCallback(() => void desktop.machineVersion(true).then(setMachineVersion), [])
   useEffect(() => {
     const check = () => void desktop.machineVersion().then(setMachineVersion)
     check()
-    const timer = setInterval(check, 60 * 60 * 1000)
+    const timer = setInterval(check, 10 * 60 * 1000)
     return () => clearInterval(timer)
   }, [])
-  const host = useMemo(() => desktopHost(daemonUrl, machineVersion), [daemonUrl, machineVersion])
+  const host = useMemo(() => desktopHost(daemonUrl, machineVersion, checkMachineVersion), [daemonUrl, machineVersion, checkMachineVersion])
   return (
     <WorkbenchHostProvider host={host}>
       <MachineDirectoryProvider directory={directory}>

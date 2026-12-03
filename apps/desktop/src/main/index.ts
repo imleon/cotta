@@ -177,7 +177,7 @@ app.whenReady().then(() => {
     if (typeof url === 'string' && /^https?:\/\//.test(url)) return shell.openExternal(url)
   })
   // What machines are offered in Settings: this app's release, or a later one published since.
-  ipcMain.handle('app:machine-version', async () => newestVersion(daemonVersion(), await latestCotta()))
+  ipcMain.handle('app:machine-version', async (_event, fresh: unknown) => newestVersion(daemonVersion(), await latestCotta({ fresh: fresh === true })))
   ipcMain.handle('cloud:state', () => cloudAccount.state())
   ipcMain.handle('cloud:sign-in', async () => {
     await cloudAccount.signIn()

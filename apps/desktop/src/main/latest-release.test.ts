@@ -21,7 +21,7 @@ describe('latest release', () => {
     ).toBeNull()
   })
 
-  it('asks GitHub once an hour, and again soon after a failure', async () => {
+  it('asks GitHub every ten minutes, and again soon after a failure', async () => {
     let time = 0
     let calls = 0
     let answer: unknown = [{ tag_name: 'v0.2.0-alpha.11' }]
@@ -35,11 +35,11 @@ describe('latest release', () => {
     )
     await Promise.all([lookUp(), lookUp()])
     expect(calls).toBe(1)
-    time = 59 * 60 * 1000
+    time = 9 * 60 * 1000
     expect(await lookUp()).toBe('0.2.0-alpha.11')
     expect(calls).toBe(1)
     answer = 'broken'
-    time = 61 * 60 * 1000
+    time = 11 * 60 * 1000
     expect(await lookUp()).toBeNull()
     answer = [{ tag_name: 'v0.2.0-alpha.12' }]
     time += 6 * 60 * 1000
@@ -51,5 +51,27 @@ describe('latest release', () => {
     expect(newestVersion('0.2.0-alpha.9', '0.2.0-alpha.11')).toBe('0.2.0-alpha.11')
     expect(newestVersion('0.2.0-alpha.12', '0.2.0-alpha.11')).toBe('0.2.0-alpha.12')
     expect(newestVersion('0.2.0-alpha.9', null)).toBe('0.2.0-alpha.9')
+  })
+
+  it('asks again when Settings opens, unless it just did', async () => {
+    let time = 0
+    let calls = 0
+    let tag = 'v0.2.0-alpha.12'
+    const lookUp = latestRelease(
+      'o/r',
+      async () => {
+        calls += 1
+        return { ok: true, json: async () => [{ tag_name: tag }] }
+      },
+      () => time,
+    )
+    expect(await lookUp()).toBe('0.2.0-alpha.12')
+    tag = 'v0.2.0-alpha.13'
+    time = 20 * 1000
+    expect(await lookUp({ fresh: true })).toBe('0.2.0-alpha.12')
+    time = 2 * 60 * 1000
+    expect(await lookUp()).toBe('0.2.0-alpha.12')
+    expect(await lookUp({ fresh: true })).toBe('0.2.0-alpha.13')
+    expect(calls).toBe(2)
   })
 })

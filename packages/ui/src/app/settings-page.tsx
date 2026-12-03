@@ -50,7 +50,11 @@ export function preferencesFromSettings(settings: AppSettings): AccountPreferenc
  * uses). Elsewhere (the transitional web app), the one machine's settings as before.
  */
 export function SettingsPage(props: Props) {
-  const { account } = useWorkbenchHost()
+  const { account, checkMachineVersion } = useWorkbenchHost()
+  // A release published while the app was open shows as an update as soon as Settings opens.
+  useEffect(() => {
+    checkMachineVersion?.()
+  }, [checkMachineVersion])
   const directory = useMachineDirectory()
   const [tab, setTab] = useState(ACCOUNT_TAB)
   if (!account) return <SettingsPanel {...props} />

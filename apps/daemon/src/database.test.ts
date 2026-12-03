@@ -1,8 +1,11 @@
+import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdtemp, rm, stat } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
 import { cacheDatabasePath, createCottaDatabase } from './database.js'
 
@@ -220,6 +223,21 @@ describe('Cotta database', () => {
     expect(backup.prepare('SELECT count(*) AS n FROM session_raw_transcript_lines').get()).toEqual({ n: 1 })
     backup.close()
   })
+
+  it('is set up once when several processes open a new database at the same moment (daemon, cotta status)', async () => {
+    const path = await databasePath()
+    const loader = createRequire(import.meta.url).resolve('tsx')
+    const script = `import { createCottaDatabase } from ${JSON.stringify(new URL('./database.ts', import.meta.url).href)}; createCottaDatabase(${JSON.stringify(path)}, { cache: false }).close(); process.stdout.write('ok')`
+    const run = () =>
+      promisify(execFile)(process.execPath, ['--import', loader, '--input-type=module', '-e', script], {
+        env: { ...process.env, TSX_TSCONFIG_PATH: new URL('../tsconfig.dev.json', import.meta.url).pathname },
+      })
+    const results = await Promise.all([run(), run(), run(), run()])
+    expect(results.map(({ stdout }) => stdout)).toEqual(['ok', 'ok', 'ok', 'ok'])
+    const db = createCottaDatabase(path, { cache: false })
+    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 51 })
+    db.close()
+  }, 30_000)
 
   it('adds the runner table to a version 50 database without splitting it again', async () => {
     const path = await databasePath()

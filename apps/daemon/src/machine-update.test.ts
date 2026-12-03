@@ -5,11 +5,11 @@ import { Hono } from 'hono'
 import { describe, expect, it } from 'vitest'
 import { detachedSpawn, registerMachineUpdateRoutes, runsAsService, updateLogPath, updateScript } from './machine-update.js'
 
-function app(options: { installRoot?: string; service?: boolean } = {}) {
+function app(options: { installRoot?: string; service?: boolean; now?: () => number } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'cotta-update-'))
   const started: Array<{ script: string; logFile: string }> = []
   const server = new Hono()
-  registerMachineUpdateRoutes(server, { home, installRoot: options.installRoot, service: options.service, spawn: (script, logFile) => started.push({ script, logFile }) })
+  registerMachineUpdateRoutes(server, { home, installRoot: options.installRoot, service: options.service, now: options.now, spawn: (script, logFile) => started.push({ script, logFile }) })
   const post = (body: unknown) => server.request('/api/machine/update', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   return { server, home, started, post }
 }
@@ -24,6 +24,20 @@ describe('updating a machine', () => {
     expect(started[0]?.script).toContain('https://github.com/imleon/cotta/releases/download/v0.2.0-alpha.7/install.sh')
     expect(started[0]?.script).toContain('sh -s -- --version 0.2.0-alpha.7\n')
     expect(started[0]?.script).not.toContain('restart')
+  })
+
+  it('starts one update at a time; another request waits until it is over or long overdue', async () => {
+    let now = 0
+    const { started, post } = app({ installRoot: '/x', now: () => now })
+    expect((await post({ version: '0.2.1' })).status).toBe(202)
+    const second = await post({ version: '0.2.1' })
+    expect(second.status).toBe(409)
+    expect(await second.json()).toEqual({ error: 'update_in_progress' })
+    expect(started).toHaveLength(1)
+    // An update that never restarted the daemon (it failed) does not block the next one for good.
+    now += 5 * 60 * 1000
+    expect((await post({ version: '0.2.1' })).status).toBe(202)
+    expect(started).toHaveLength(2)
   })
 
   it('installs without the service and restarts itself when it was started in the background', () => {

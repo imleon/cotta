@@ -93,6 +93,19 @@ describe('TrustedClientStore', () => {
     expect(() => clients.requestPairing({ publicKey: clientKey().publicKey, name: 'one too many' })).toThrow('too_many_pending_pairings')
   })
 
+  it('refuses a pairing request made before its client was revoked, on every try, without marking it approved', async () => {
+    const clients = await store()
+    const key = clientKey()
+    clients.approvePairing(clients.requestPairing({ publicKey: key.publicKey, name: 'Phone' }).code)
+    const pending = clients.requestPairing({ publicKey: key.publicKey, name: 'Phone again' })
+    clients.revoke(key.clientId)
+
+    expect(() => clients.approvePairing(pending.code)).toThrow('client_revoked')
+    expect(() => clients.approvePairing(pending.code)).toThrow('client_revoked')
+    expect(clients.pairing(pending.code)?.approvedAtMs).toBeNull()
+    expect(clients.activeClient(key.clientId)).toBeNull()
+  })
+
   it('revokes by unambiguous prefix and never re-trusts a revoked key', async () => {
     const clients = await store()
     const key = clientKey()

@@ -12,6 +12,7 @@ export function noopAuth(): CottaAuth {
     },
     registerRoutes: () => {},
     trustedClient: () => true,
+    watchClient: () => () => true,
   }
 }
 
@@ -19,7 +20,7 @@ export function noopAuth(): CottaAuth {
  * Access for trusted clients only (Desktop and other apps that hold a key this machine approved): each request carries
  * a bearer token from the client's signed challenge. Health, direct pairing and the challenge itself answer without one.
  */
-export function createAuth(input: { clientAuthenticator?: Pick<ClientAuthenticator, 'authenticate'> } = {}) {
+export function createAuth(input: { clientAuthenticator?: Pick<ClientAuthenticator, 'authenticate' | 'stillTrusted'> } = {}) {
   const authenticate = (authorization: string | undefined) => {
     const token = bearerToken(authorization)
     return token ? (input.clientAuthenticator?.authenticate(token) ?? null) : null
@@ -50,5 +51,14 @@ export function createAuth(input: { clientAuthenticator?: Pick<ClientAuthenticat
     registerRoutes,
     /** Whether an `Authorization` header carries a trusted client's session. */
     trustedClient: (authorization: string | undefined) => Boolean(authenticate(authorization)),
+    /**
+     * For a connection that outlives its request (a terminal): the client behind `authorization`, as a check that stays
+     * true until that client is revoked. Its token expiring does not end the connection. Null when not trusted now.
+     */
+    watchClient: (authorization: string | undefined): (() => boolean) | null => {
+      const client = authenticate(authorization)
+      if (!client) return null
+      return () => input.clientAuthenticator?.stillTrusted(client.clientId) ?? true
+    },
   }
 }

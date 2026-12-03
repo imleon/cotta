@@ -306,6 +306,71 @@ describe('LiveTurnManager', () => {
     expect(deleted).toEqual(['session-gone', 'session-1'])
   })
 
+  it('ends the turn as failed when the stream moves on while an external owner interrupts it', async () => {
+    let next!: () => void
+    queryMock.mockImplementation(({ prompt }: { prompt: AsyncIterable<SDKUserMessage> }) => {
+      const generator = (async function* () {
+        for await (const _message of prompt) {
+          yield { type: 'stream_event', event: { type: 'message_start' } } as unknown as SDKMessage
+          // The next streaming message arrives while the interrupt is still in flight.
+          await new Promise<void>((resolve) => {
+            next = resolve
+          })
+          yield { type: 'stream_event', event: { type: 'content_block_delta' } } as unknown as SDKMessage
+          await new Promise(() => {})
+        }
+      })()
+      return queryFromGenerator(generator, {
+        interrupt: vi.fn(async () => {
+          next()
+          await new Promise((resolve) => setTimeout(resolve, 50))
+        }),
+      })
+    })
+    const manager = new LiveTurnManager()
+    const projectId = Buffer.from('/repo/a').toString('base64url')
+    const events: LiveTurnEvent[] = []
+    manager.subscribe('session-1', (event) => events.push(event))
+    try {
+      await manager.startTurn({ projectId, sessionId: 'session-1', resume: false, text: 'hello', userMessageUuid: 'user-1', permissionMode: 'default' })
+      await vi.waitFor(() => expect(events.some((event) => event.type === 'stream_event')).toBe(true))
+      await manager.closeForExternalOwner('session-1')
+      expect(manager.sessionRunState('session-1')).toMatchObject({ phase: 'idle', lastTurn: { id: 'user-1', outcome: 'error' } })
+      const failures = events.filter((event) => event.type === 'cotta_live_turn_failed')
+      expect(failures).toHaveLength(1)
+      expect(failures[0]).toMatchObject({ error: 'Session was interrupted because it was taken over by Claude Code CLI/background agent.' })
+    } finally {
+      await manager.closeAll()
+    }
+  })
+
+  it("updates the cached models when a session's Claude Code reports others (a gateway's), and only the models", async () => {
+    const stock = { value: 'default', displayName: 'Default', description: 'stock' }
+    const gateway = { value: 'gw/model', displayName: 'Gateway model', description: 'from the gateway' }
+    let reported = [stock, gateway]
+    queryMock.mockImplementation(({ prompt }: { prompt: AsyncIterable<SDKUserMessage> }) =>
+      streamingQuery(prompt, { initializationResult: vi.fn().mockResolvedValue({ models: reported, commands: [{ name: 'project-only' }] }) } as Partial<Query>),
+    )
+    let stored: Record<string, unknown> = { modelCatalog: { models: [stock], account: 'kept' } }
+    const setMany = vi.fn((_scope: string, values: Record<string, unknown>) => {
+      stored = { ...stored, ...values }
+    })
+    const manager = new LiveTurnManager(undefined, undefined, undefined, { getAll: () => stored, setMany } as never)
+    const projectId = Buffer.from('/repo/a').toString('base64url')
+    try {
+      await manager.ensureRuntime({ projectId, sessionId: 'session-1' })
+      expect(setMany).toHaveBeenCalledWith('global', { modelCatalog: { models: [stock, gateway], account: 'kept' } })
+      await manager.closeAll()
+      // The same models again: nothing to write.
+      setMany.mockClear()
+      reported = [stock, gateway]
+      await manager.ensureRuntime({ projectId, sessionId: 'session-2' })
+      expect(setMany).not.toHaveBeenCalled()
+    } finally {
+      await manager.closeAll()
+    }
+  })
+
   it('returns the SDK initialization result after ensuring runtime', async () => {
     const initializationResult = { models: [{ value: 'model-a' }], raw: { source: 'sdk' } }
     queryMock.mockImplementation(({ prompt }: { prompt: AsyncIterable<SDKUserMessage> }) =>

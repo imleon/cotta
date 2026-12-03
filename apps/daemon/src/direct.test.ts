@@ -1,16 +1,20 @@
+import { execFile } from 'node:child_process'
 import { generateKeyPairSync, type KeyObject, randomBytes, sign } from 'node:crypto'
+import { utimesSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { request as httpsRequest } from 'node:https'
+import { createRequire } from 'node:module'
 import { type AddressInfo, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { connect } from 'node:tls'
+import { promisify } from 'node:util'
 import { Hono } from 'hono'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ClientAuthenticator, clientAuthMessage } from './client-auth.js'
 import { createCottaDatabase } from './database.js'
-import { currentInterfaceAddress, DirectListener, directGuard, interfaceFor, readDirectStatus, resolveAddress, writeDirectConfig } from './direct-listener.js'
+import { currentInterfaceAddress, DirectListener, directGuard, interfaceFor, loadOrCreateDirectCertificate, readDirectStatus, resolveAddress, writeDirectConfig } from './direct-listener.js'
 import { DIRECT_PAIR_CODE_TTL_MS, DirectPairError, DirectPairing, directPairProofs, registerDirectPairRoute } from './direct-pairing.js'
 import { createApp } from './index.js'
 import { keyId, rawPublicKey } from './machine-identity.js'
@@ -71,6 +75,19 @@ describe('direct pairing', () => {
     expect(response).toEqual({ clientId: client.clientId, machine, proof: expectedDaemonProof })
     expect(new TrustedClientStore(db).activeClient(client.clientId)?.name).toBe('Test Mac')
     expect(pairing.pendingCount()).toBe(0)
+  })
+
+  it('leaves the key untrusted when spending its code fails (both happen, or neither)', async () => {
+    const db = await database()
+    const pairing = new DirectPairing(db, new TrustedClientStore(db))
+    const code = newCode()
+    pairing.addCode(code)
+    const { client, request } = pairRequest(code, certificate)
+    db.exec(`CREATE TEMP TRIGGER fail_spend BEFORE UPDATE ON direct_pair_codes BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
+
+    expect(() => pairing.pair(request, { certificateFingerprint: certificate, machine })).toThrow('disk full')
+    expect(new TrustedClientStore(db).activeClient(client.clientId)).toBeNull()
+    expect(pairing.pendingCount()).toBe(1)
   })
 
   it('refuses a client that saw another certificate (a machine in the middle), a spent code, and an expired one', async () => {
@@ -206,6 +223,37 @@ describe('DirectListener', () => {
     })
   }
 
+  it("closes promptly while a client holds an event stream open (it would otherwise hold the daemon's shutdown)", async () => {
+    const db = await database()
+    const settings = new SqliteSettingsStore(db)
+    const certificate = createSelfSignedCertificate()
+    const app = new Hono()
+    app.get(
+      '/events',
+      () => new Response(new ReadableStream({ start: (controller) => controller.enqueue(new TextEncoder().encode(': open\n\n')) }), { headers: { 'Content-Type': 'text/event-stream' } }),
+    )
+    const listener = new DirectListener({
+      app,
+      settings,
+      certificate: () => certificate,
+      interfaces: () => ({ lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true, netmask: '255.0.0.0', mac: '00:00:00:00:00:00', cidr: '127.0.0.1/8' }] }),
+      log: () => {},
+    })
+    closers.push(() => listener.close())
+    const port = await freePort()
+    writeDirectConfig(settings, { enabled: true, address: '127.0.0.1', interface: 'lo0', family: 'IPv4', port })
+    await listener.reconcile()
+    await new Promise<void>((resolve, reject) => {
+      const outgoing = httpsRequest({ host: '127.0.0.1', port, path: '/events', rejectUnauthorized: false }, (incoming) => incoming.once('data', () => resolve()))
+      outgoing.on('error', () => {})
+      outgoing.once('error', reject)
+      outgoing.end()
+    })
+    const started = Date.now()
+    await listener.close()
+    expect(Date.now() - started).toBeLessThan(1_000)
+  })
+
   it('listens with TLS on the interface address, marks its requests direct, and stops when the interface loses its address or it is turned off', async () => {
     const db = await database()
     const settings = new SqliteSettingsStore(db)
@@ -296,4 +344,46 @@ describe('DirectListener', () => {
     expect(JSON.parse(response.body)).toEqual({ clientId: client.clientId, machine, proof: expectedDaemonProof })
     expect(clients.activeClient(client.clientId)).not.toBeNull()
   })
+})
+
+describe('direct certificate', () => {
+  const dirs: string[] = []
+  afterEach(async () => {
+    await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
+  })
+  const tempDir = async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cotta-cert-'))
+    dirs.push(dir)
+    return dir
+  }
+
+  it('is made once and kept', async () => {
+    const dir = await tempDir()
+    const first = loadOrCreateDirectCertificate(dir)
+    expect(loadOrCreateDirectCertificate(dir).fingerprint).toBe(first.fingerprint)
+  })
+
+  it('is made again when a process died between writing the key and the certificate', async () => {
+    const dir = await tempDir()
+    writeFileSync(join(dir, 'direct-tls.key'), 'half-written', { mode: 0o600 })
+    const old = new Date(Date.now() - 60_000)
+    utimesSync(join(dir, 'direct-tls.key'), old, old)
+    const made = loadOrCreateDirectCertificate(dir)
+    expect(made.keyPem).toContain('PRIVATE KEY')
+    expect(loadOrCreateDirectCertificate(dir).fingerprint).toBe(made.fingerprint)
+  })
+
+  it('comes out the same for processes that make it at once (the daemon and cotta connect)', async () => {
+    const dir = await tempDir()
+    const loader = createRequire(import.meta.url).resolve('tsx')
+    const script = `import { loadOrCreateDirectCertificate } from ${JSON.stringify(new URL('./direct-listener.ts', import.meta.url).href)}; process.stdout.write(loadOrCreateDirectCertificate(${JSON.stringify(dir)}).fingerprint)`
+    const run = () =>
+      promisify(execFile)(process.execPath, ['--import', loader, '--input-type=module', '-e', script], {
+        env: { ...process.env, TSX_TSCONFIG_PATH: new URL('../tsconfig.dev.json', import.meta.url).pathname },
+      })
+    const results = await Promise.all([run(), run(), run(), run()])
+    const fingerprints = new Set(results.map(({ stdout }) => stdout))
+    expect(fingerprints.size).toBe(1)
+    expect(loadOrCreateDirectCertificate(dir).fingerprint).toBe([...fingerprints][0])
+  }, 30_000)
 })

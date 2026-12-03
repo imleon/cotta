@@ -96,30 +96,51 @@ export function probeShellEnvironment(shell: string, timeoutMs = DETECT_TIMEOUT_
     const node = `'${process.execPath.replaceAll("'", `'\\''`)}'`
     const code = 'const m=process.argv[1]+process.argv[2]+"__";process.stdout.write("\\n"+m+Buffer.from(JSON.stringify(process.env)).toString("base64")+m+"\\n")'
     const script = `${node} -e '${code}' __COTTA_ENV_ ${nonce}`
-    const child = spawn(shell, ['-l', '-i', '-c', script], { env: base, stdio: ['ignore', 'pipe', 'ignore'], detached: false })
+    // Its own process group, so a timeout ends whatever the rc files started too.
+    const child = spawn(shell, ['-l', '-i', '-c', script], { env: base, stdio: ['ignore', 'pipe', 'ignore'], detached: true })
     let output = ''
-    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs)
+    let settled = false
+    const finish = (env: Record<string, string> | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(env)
+    }
+    const kill = () => {
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL')
+      } catch {
+        child.kill('SIGKILL')
+      }
+      // A process the rc files started may still hold stdout open (and with it 'close'): stop waiting for it.
+      child.stdout.destroy()
+      finish(null)
+    }
+    const timer = setTimeout(kill, timeoutMs)
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => {
       output += chunk
-      if (output.length > 4_000_000) child.kill('SIGKILL')
+      if (output.length > 4_000_000) return kill()
+      // Done as soon as the whole payload is in: what the rc files left running may hold stdout open long after.
+      const env = parseProbe(output, marker)
+      if (env) finish(env)
     })
-    child.on('error', () => {
-      clearTimeout(timer)
-      resolve(null)
-    })
-    child.on('close', () => {
-      clearTimeout(timer)
-      const match = output.match(new RegExp(`${marker}([A-Za-z0-9+/=]*)${marker}`))
-      try {
-        const parsed = match?.[1] ? (JSON.parse(Buffer.from(match[1], 'base64').toString('utf8')) as Record<string, unknown>) : null
-        const env = parsed ? Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === 'string')) : null
-        resolve(env?.PATH ? env : null)
-      } catch {
-        resolve(null)
-      }
-    })
+    child.on('error', () => finish(null))
+    child.on('close', () => finish(parseProbe(output, marker)))
+    // The shell exited without a payload: whatever still holds its stdout gets a moment, not the whole timeout.
+    child.on('exit', () => setTimeout(() => finish(parseProbe(output, marker)), 1_000).unref())
   })
+}
+
+function parseProbe(output: string, marker: string): Record<string, string> | null {
+  const match = output.match(new RegExp(`${marker}([A-Za-z0-9+/=]*)${marker}`))
+  try {
+    const parsed = match?.[1] ? (JSON.parse(Buffer.from(match[1], 'base64').toString('utf8')) as Record<string, unknown>) : null
+    const env = parsed ? Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === 'string')) : null
+    return env?.PATH ? env : null
+  } catch {
+    return null
+  }
 }
 
 /** The PATH of the user's login + interactive shell; null when it cannot be read. */

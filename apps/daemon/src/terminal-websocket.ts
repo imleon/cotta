@@ -55,15 +55,46 @@ function reject(socket: Duplex, status: number, message: string): void {
 }
 
 /** Serves terminal WebSockets on `server` (the loopback server and the direct listener both). */
-export function attachTerminalWebSocket(input: { server: Pick<Server, 'on'>; registry: TerminalRegistry; trustedClient: TrustedClientCheck }): void {
+/** How often an open terminal checks that its client has not been revoked, besides on every message. */
+const TRUST_RECHECK_MS = 60_000
+/** Close code for a terminal whose client was revoked. */
+export const CLOSE_CLIENT_REVOKED = 4401
+
+export function attachTerminalWebSocket(input: {
+  server: Pick<Server, 'on'>
+  registry: TerminalRegistry
+  trustedClient: TrustedClientCheck
+  /** The client behind a connection, as a check that holds until it is revoked (auth.watchClient). */
+  watchClient?: (authorization: string | undefined) => (() => boolean) | null
+  recheckMs?: number
+}): void {
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_INPUT_BYTES })
   input.server.on('upgrade', (request: IncomingMessage, socket: Duplex, head: Buffer) => {
     if (request.method !== 'GET') return reject(socket, 405, 'Method Not Allowed')
-    const id = new URL(request.url ?? '/', 'http://localhost').pathname.match(SOCKET_PATH)?.[1]
+    // Before authentication: a target Node's parser accepts but URL rejects (`//:80/`) must not throw out of this
+    // listener, which would take the daemon down.
+    let pathname: string
+    try {
+      pathname = new URL(request.url ?? '/', 'http://localhost').pathname
+    } catch {
+      return reject(socket, 400, 'Bad Request')
+    }
+    const id = pathname.match(SOCKET_PATH)?.[1]
     if (!id) return reject(socket, 404, 'Not Found')
     if (!trusted(input.trustedClient, { authorization: request.headers.authorization, origin: request.headers.origin })) return reject(socket, 403, 'Forbidden')
     if (!input.registry.get(id)) return reject(socket, 404, 'Not Found')
+    const stillTrusted = input.watchClient?.(request.headers.authorization) ?? (() => true)
     wss.handleUpgrade(request, socket, head, (websocket) => {
+      // Checked at the handshake only, a revoked client would keep its shell: check again on every message and now
+      // and then, and end the connection once the client is revoked.
+      const revoked = () => {
+        if (stillTrusted()) return false
+        websocket.close(CLOSE_CLIENT_REVOKED, 'client revoked')
+        return true
+      }
+      const recheck = setInterval(revoked, input.recheckMs ?? TRUST_RECHECK_MS)
+      recheck.unref()
+      websocket.once('close', () => clearInterval(recheck))
       // ws emits 'error' (e.g. RangeError on a frame exceeding maxPayload); an unhandled 'error' event crashes the process.
       websocket.on('error', () => websocket.close(1011, 'terminal error'))
       let terminal: ReturnType<TerminalRegistry['attach']>
@@ -74,6 +105,7 @@ export function attachTerminalWebSocket(input: { server: Pick<Server, 'on'>; reg
       }
       websocket.once('close', () => terminal.detach())
       websocket.on('message', (data, isBinary) => {
+        if (revoked()) return
         if (isBinary) return websocket.close(1003, 'invalid terminal message')
         let message: z.infer<typeof messageSchema>
         try {

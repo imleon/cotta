@@ -282,7 +282,9 @@ function MachineUpdate({ target }: { target: string }) {
       setState({ phase: 'updating', since: Date.now() })
     } catch (error) {
       const code = error instanceof Error ? error.message : String(error)
-      if (code === 'update_unsupported')
+      // Already updating (another click, another App): wait for it like this one's own.
+      if (code === 'update_in_progress') setState({ phase: 'updating', since: Date.now() })
+      else if (code === 'update_unsupported')
         setState({
           phase: 'failed',
           message: 'This version of Cotta cannot update itself yet. Run this on the machine once; later updates work from here:',

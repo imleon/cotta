@@ -1,7 +1,9 @@
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { attachQuery, isOwnedClaudeProcess } from './query.js'
 import { RunnerChild, removeStaleRunnerLogs, resolveRunnerExecutable } from './runner-child.js'
 import { CliTransport } from './transport.js'
 
@@ -120,6 +122,52 @@ describe.skipIf(!runner)('RunnerChild', { timeout: 20_000 }, () => {
     const child = new RunnerChild({ attach: join(directory, 'gone.sock') })
     const error = await new Promise<Error>((resolve) => child.once('error', resolve))
     expect(error.message).toContain('Unable to reach cotta-runner')
+  })
+
+  it('ends when signalled before the runner has answered (the signal goes to the runner itself)', async () => {
+    const child = start()
+    child.stdout.resume()
+    child.stderr.resume()
+    // Claude Code exits (TERM from the runner), or the runner ends before starting it: either way it ends.
+    const ended = new Promise<string>((resolve) => {
+      child.once('close', (code, signal) => resolve(`close ${signal ?? code}`))
+      child.once('error', (error: Error) => resolve(`error ${error.message}`))
+    })
+    expect(child.pid).toBeUndefined()
+    child.kill('SIGKILL')
+    expect(await ended).toMatch(/^(close (143|SIGTERM)|error cotta-runner exited before it accepted a connection)/)
+    await vi.waitFor(() => expect(spawnSync('pgrep', ['-f', child.socketPath]).status).not.toBe(0))
+  })
+
+  it('stops the runner and Claude Code when force-closed before the runner has answered, even if the daemon then goes', async () => {
+    const child = start()
+    const transport = new CliTransport(child, { processGroup: true, closeGraceMs: 10_000 })
+    expect(child.pid).toBeUndefined()
+    transport.forceClose()
+    // As the daemon exiting at its shutdown deadline: nothing more reaches the runner from here.
+    child.detach()
+    const running = () => spawnSync('pgrep', ['-f', child.socketPath]).status === 0
+    await vi.waitFor(() => expect(running()).toBe(false), { timeout: 8_000 })
+  })
+
+  it('refuses a runner directory that is not private to this user', () => {
+    const open = join(directory, 'open')
+    mkdirSync(open, { mode: 0o755 })
+    chmodSync(open, 0o755)
+    expect(() => new RunnerChild({ runner: runner as string, command: process.execPath, args: [script], env: process.env, socketDirectory: open })).toThrow('mode 0700')
+  })
+
+  it('releases a recorded Claude Code pid when the runner to take over is gone', async () => {
+    const pid = 2_000_000_000
+    const runtime = attachQuery({ prompt: (async function* () {})(), options: { socketPath: join(directory, 'gone.sock'), claudePid: pid, modelCatalog: { models: [] } } })
+    expect(isOwnedClaudeProcess(pid)).toBe(true)
+    await expect(
+      (async () => {
+        for await (const _message of runtime) {
+        }
+      })(),
+    ).rejects.toThrow('Unable to reach cotta-runner')
+    await vi.waitFor(() => expect(isOwnedClaudeProcess(pid)).toBe(false))
   })
 
   it('removes the logs of runners that are gone', () => {

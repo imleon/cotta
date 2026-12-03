@@ -24,6 +24,23 @@ export function cacheDatabasePath(dbPath = databasePath()): string {
  * Opens the state database and, unless `cache` is false, attaches the cache database (creating or rebuilding it).
  * Only the server opens the cache: a CLI command next to a running server of another version must not rebuild it.
  */
+/**
+ * Puts the database in WAL mode. Two processes opening a new database at once (the daemon starting, `cotta status`
+ * from the App or the installer) both try to switch it, and SQLite refuses one at once ("database is locked", without
+ * waiting, since waiting could deadlock): that one tries again shortly, by which time the switch is usually done.
+ */
+function useWal(db: DatabaseSync): void {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      db.exec('PRAGMA journal_mode = WAL;')
+      return
+    } catch (error) {
+      if (attempt >= 100 || !/database is locked/.test(String((error as Error).message))) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+    }
+  }
+}
+
 export function createCottaDatabase(dbPath = databasePath(), options: { cache?: boolean } = {}): DatabaseSync {
   const inMemory = dbPath === ':memory:'
   if (!inMemory) mkdirSync(dirname(dbPath), { recursive: true })
@@ -31,11 +48,11 @@ export function createCottaDatabase(dbPath = databasePath(), options: { cache?: 
   if (withCache && !inMemory) prepareCacheDatabase(cacheDatabasePath(dbPath))
   const db = new DatabaseSync(dbPath)
   if (!inMemory) chmodSync(dbPath, 0o600)
+  db.exec('PRAGMA busy_timeout = 5000;')
+  useWal(db)
   db.exec(`
-    PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     PRAGMA foreign_keys = ON;
-    PRAGMA busy_timeout = 5000;
     PRAGMA journal_size_limit = ${JOURNAL_SIZE_LIMIT_BYTES};
   `)
   initializeStateSchema(db, dbPath)
@@ -498,8 +515,12 @@ function createDirectPairTables(db: DatabaseSync): void {
   `)
 }
 
+function userVersion(db: DatabaseSync): number {
+  return Number((db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version ?? 0)
+}
+
 function initializeStateSchema(db: DatabaseSync, dbPath: string): void {
-  const version = Number((db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version ?? 0)
+  let version = userVersion(db)
   if (version === STATE_SCHEMA_VERSION) return
   if (version !== 0 && (version < 43 || version > STATE_SCHEMA_VERSION))
     throw new Error(
@@ -509,10 +530,21 @@ function initializeStateSchema(db: DatabaseSync, dbPath: string): void {
   const migrating = version !== 0 && version < 50
   // A copy of the database as it was, before the split, for the user to fall back on; never removed by Cotta.
   const backup = `${dbPath}.pre-split`
-  if (migrating && dbPath !== ':memory:' && !existsSync(backup)) db.prepare('VACUUM INTO ?').run(backup)
+  if (migrating && dbPath !== ':memory:' && !existsSync(backup)) {
+    db.prepare('VACUUM INTO ?').run(backup)
+    // It holds what the database holds (trusted clients, settings): as private as the database itself.
+    chmodSync(backup, 0o600)
+  }
 
-  db.exec('BEGIN')
+  // Another process (the daemon starting, `cotta status` from the App or the installer) may be setting the schema up
+  // at the same moment: take the write lock first, then read the version again under it.
+  db.exec('BEGIN IMMEDIATE')
   try {
+    version = userVersion(db)
+    if (version === STATE_SCHEMA_VERSION) {
+      db.exec('COMMIT')
+      return
+    }
     if (version === 0) {
       createSettingsTables(db)
       createTurnMetaLiveTables(db)

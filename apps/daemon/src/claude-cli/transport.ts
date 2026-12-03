@@ -317,6 +317,14 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
 
   private sendSignal(signal: NodeJS.Signals): void {
     if (this.childExited || this.exited) return
+    if (this.child.acknowledge) {
+      // Under cotta-runner the runner signals Claude Code's process group (K), and queues it until it has answered,
+      // when the pid is not known here yet. A kill also goes straight to the group when it is: forceClose runs just
+      // before the daemon exits, when a K may not leave the socket in time.
+      this.child.kill(signal)
+      if (signal === 'SIGKILL' && this.options.processGroup && this.child.pid !== undefined) this.signalProcessGroup(signal)
+      return
+    }
     if (this.options.processGroup) this.signalProcessGroup(signal)
     else this.child.kill(signal)
   }

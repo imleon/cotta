@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
@@ -127,6 +127,29 @@ describe('syncing in batches', () => {
 
     expect(syncedState(tiny.db)).toEqual(syncedState(whole.db))
     expect(syncedState(tiny.db).turns).toHaveLength(2)
+  })
+
+  it('records only what was committed when a sync stops after a batch, so the next scan does not skip the rest', async () => {
+    const lines = multiTurnTranscript()
+    const whole = await setup()
+    await writeFile(join(whole.projectDir, 'session.jsonl'), `${lines.join('\n')}\n`)
+    await whole.store.ensureSessionCached('session')
+
+    const tiny = await setup({ syncBatchBytes: 64 })
+    const path = join(tiny.projectDir, 'session.jsonl')
+    await writeFile(path, `${lines.join('\n')}\n`)
+    // A later batch fails (as if the daemon stopped there): the first lines are committed, the rest are not.
+    tiny.db.exec(`CREATE TEMP TRIGGER stop_mid_sync BEFORE INSERT ON cache.session_raw_transcript_lines WHEN NEW.line_no >= 6 BEGIN SELECT RAISE(ABORT, 'stopped mid-sync'); END`)
+    await expect(tiny.store.ensureSessionCached('session')).rejects.toThrow('stopped mid-sync')
+    expect((tiny.db.prepare('SELECT count(*) AS n FROM session_raw_transcript_lines').get() as { n: number }).n).toBeGreaterThan(0)
+    const indexed = tiny.db.prepare('SELECT file_size FROM session_index WHERE session_id = ?').get('session') as { file_size: number }
+    expect(indexed.file_size).toBeLessThan((await stat(path)).size)
+
+    tiny.db.exec('DROP TRIGGER stop_mid_sync')
+    await tiny.store.ensureSessionCached('session')
+    expect(syncedState(tiny.db)).toEqual(syncedState(whole.db))
+    const finished = tiny.db.prepare('SELECT file_size FROM session_index WHERE session_id = ?').get('session') as { file_size: number }
+    expect(finished.file_size).toBe((await stat(path)).size)
   })
 
   it('carries turn ownership from lines synced earlier into an append in batches', async () => {

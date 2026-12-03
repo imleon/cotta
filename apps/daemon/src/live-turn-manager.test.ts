@@ -197,6 +197,40 @@ describe('LiveTurnManager', () => {
     }
   })
 
+  it('records a runner-held runtime while its turn runs and forgets it on close', async () => {
+    let finish!: () => void
+    queryMock.mockImplementation(({ prompt }: { prompt: AsyncIterable<SDKUserMessage> }) =>
+      queryFromGenerator(
+        (async function* () {
+          for await (const message of prompt) {
+            yield { type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 't1', task_type: 'local_bash' }] } as unknown as SDKMessage
+            await new Promise<void>((resolve) => {
+              finish = resolve
+            })
+            yield { type: 'result', subtype: 'success', user_message_uuid: message.uuid } as unknown as SDKMessage
+          }
+        })(),
+        { runnerSocket: '/runners/a.sock', pid: 77 } as Partial<Query>,
+      ),
+    )
+    const saved: Array<{ currentUserMessageUuid: string | null; backgroundTasks: unknown[]; socketPath: string; claudePid: number | null }> = []
+    const deleted: string[] = []
+    const store = { save: (record: (typeof saved)[number]) => saved.push(record), delete: (_sessionId: string, socket: string) => deleted.push(socket) }
+    const manager = new LiveTurnManager(undefined, undefined, undefined, undefined, undefined, undefined, store as never)
+    const projectId = Buffer.from('/repo/a').toString('base64url')
+    try {
+      await manager.startTurn({ projectId, sessionId: 'session-1', resume: false, text: 'hello', userMessageUuid: 'user-1', permissionMode: 'default' })
+      await vi.waitFor(() => expect(saved.at(-1)?.backgroundTasks).toEqual([{ taskId: 't1', taskType: 'local_bash' }]))
+      expect(saved.at(-1)).toMatchObject({ currentUserMessageUuid: 'user-1', socketPath: '/runners/a.sock', claudePid: 77 })
+      finish()
+      await vi.waitFor(() => expect(saved.at(-1)?.currentUserMessageUuid).toBeNull())
+      expect(deleted).toEqual([])
+    } finally {
+      await manager.closeAll()
+    }
+    expect(deleted).toEqual(['/runners/a.sock'])
+  })
+
   it('returns the SDK initialization result after ensuring runtime', async () => {
     const initializationResult = { models: [{ value: 'model-a' }], raw: { source: 'sdk' } }
     queryMock.mockImplementation(({ prompt }: { prompt: AsyncIterable<SDKUserMessage> }) =>

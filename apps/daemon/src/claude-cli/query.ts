@@ -104,6 +104,7 @@ export function query({ prompt, options }: { prompt: AsyncIterable<SDKUserMessag
     get pid() {
       return child.pid
     },
+    ...(child instanceof RunnerChild ? { runnerSocket: child.socketPath } : {}),
     initializationResult: () => initialized,
     interrupt: async () => {
       await initialized

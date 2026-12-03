@@ -11,7 +11,7 @@ import { databasePath } from './cotta-home.js'
  *   derived from them. Deleted and rebuilt from `~/.claude` whenever its schema changes; never migrated.
  * Queries use unqualified table names, which SQLite resolves across both.
  */
-const STATE_SCHEMA_VERSION = 50
+const STATE_SCHEMA_VERSION = 51
 const CACHE_SCHEMA_VERSION = 1
 /** After a checkpoint the WAL is cut back to this size instead of keeping its largest. */
 const JOURNAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024
@@ -232,6 +232,24 @@ function createSessionSettingsTables(db: DatabaseSync): void {
       turn_options_observed_at_ms INTEGER CHECK (turn_options_observed_at_ms IS NULL OR turn_options_observed_at_ms >= 0),
       context_usage_json TEXT CHECK (context_usage_json IS NULL OR json_valid(context_usage_json)),
       context_usage_updated_at_ms INTEGER CHECK (context_usage_updated_at_ms IS NULL OR context_usage_updated_at_ms >= 0),
+      updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0)
+    );
+  `)
+}
+
+/** Sessions whose Claude Code runs under cotta-runner (live-runtime-store.ts). */
+function createLiveRuntimeTables(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE live_runtimes (
+      session_id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL,
+      socket_path TEXT NOT NULL,
+      claude_pid INTEGER,
+      permission_mode TEXT NOT NULL,
+      current_user_message_uuid TEXT,
+      slash_submission_uuid TEXT,
+      background_tasks_json TEXT NOT NULL CHECK (json_valid(background_tasks_json)),
+      started_at_ms INTEGER NOT NULL CHECK (started_at_ms >= 0),
       updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0)
     );
   `)
@@ -487,7 +505,8 @@ function initializeStateSchema(db: DatabaseSync, dbPath: string): void {
     throw new Error(
       `Unsupported Cotta database schema version ${version}; preserve the database and apply a one-time transactional migration to version ${STATE_SCHEMA_VERSION} based on the actual DDL differences`,
     )
-  const migrating = version !== 0
+  // Before 50 the state and the transcript cache shared one file; splitting them is the one large migration.
+  const migrating = version !== 0 && version < 50
   // A copy of the database as it was, before the split, for the user to fall back on; never removed by Cotta.
   const backup = `${dbPath}.pre-split`
   if (migrating && dbPath !== ':memory:' && !existsSync(backup)) db.prepare('VACUUM INTO ?').run(backup)
@@ -502,12 +521,14 @@ function initializeStateSchema(db: DatabaseSync, dbPath: string): void {
       createRequestReceiptTables(db)
       createTrustedClientTables(db)
       createDirectPairTables(db)
+      createLiveRuntimeTables(db)
     } else {
       if (version <= 45) createRequestReceiptTables(db)
       if (version <= 46) createTrustedClientTables(db)
       if (version <= 47) createDirectPairTables(db)
       if (version <= 48) dropRemovedFeatures(db)
-      splitIntoStateDatabase(db)
+      if (version < 50) splitIntoStateDatabase(db)
+      createLiveRuntimeTables(db)
     }
     db.exec(`PRAGMA user_version = ${STATE_SCHEMA_VERSION};`)
     db.exec('COMMIT')

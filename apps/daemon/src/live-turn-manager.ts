@@ -21,6 +21,7 @@ import { query } from './claude-cli/query.js'
 import { resolveRunnerExecutable } from './claude-cli/runner-child.js'
 import type { PermissionResult, PermissionUpdate, Query, SDKControlGetContextUsageResponse, SDKMessage, SDKUserMessage } from './claude-cli/types.js'
 import { projectPathFromId } from './claude-code-api.js'
+import type { LiveRuntimeStore } from './live-runtime-store.js'
 import type { SessionContextUsageStore } from './session-context-usage-store.js'
 import type { SettingsStore } from './settings-store.js'
 import { readSettings } from './turn-options.js'
@@ -169,6 +170,7 @@ type SessionRuntime = {
   contextUsageRefresh: Promise<void> | null
   closed: boolean
   idleTimer: ReturnType<typeof setTimeout> | null
+  startedAtMs: number
 }
 
 type RuntimeOptions = { projectId?: string; sessionId: string; permissionMode: PermissionMode; model?: ModelSelection | DefaultTurnOption; effort?: EffortLevel | null }
@@ -202,7 +204,32 @@ export class LiveTurnManager {
     private readonly settingsStore?: SettingsStore,
     private readonly externalOwnershipReader?: (sessionId: string) => unknown | null,
     private readonly prePlanPermissionModeReader?: (sessionId: string) => PermissionMode | null,
+    private readonly liveRuntimeStore?: LiveRuntimeStore,
   ) {}
+
+  /**
+   * Records a runner-held runtime's state before the lines that changed it are acknowledged (they are once the drain
+   * loop asks for the next message), so a daemon that takes the runner over later knows what only this one knew.
+   */
+  private persistRuntime(runtime: SessionRuntime, activeUserMessageUuid: string | null = runtime.currentUserMessageUuid): void {
+    const socketPath = runtime.query.runnerSocket
+    if (!this.liveRuntimeStore || !socketPath || runtime.closed) return
+    try {
+      this.liveRuntimeStore.save({
+        sessionId: runtime.sessionId,
+        projectId: runtime.projectId,
+        socketPath,
+        claudePid: runtime.query.pid ?? null,
+        permissionMode: runtime.permissionMode,
+        currentUserMessageUuid: activeUserMessageUuid,
+        slashSubmissionUuid: runtime.slashSubmissionUuid,
+        backgroundTasks: runtime.liveBackgroundTasks,
+        startedAtMs: runtime.startedAtMs,
+      })
+    } catch (error) {
+      console.error('live-runtime:persist failed', error)
+    }
+  }
 
   private runnerPath: string | null | undefined
 
@@ -460,6 +487,8 @@ export class LiveTurnManager {
   private setRunState(runtime: Pick<SessionRuntime, 'sessionId' | 'projectId'>, state: SessionRunState): void {
     const previous = this.runStateBySession.get(runtime.sessionId)
     this.runStateBySession.set(runtime.sessionId, state)
+    const current = this.runtimes.get(runtime.sessionId)
+    if (current) this.persistRuntime(current, state.phase === 'idle' ? null : state.activeUserMessageUuid)
     this.signalRuntimeChange(runtime)
     // Entering/leaving requires_action, or swapping to the next pending approval while still in requires_action
     // (parallel tool calls surface one at a time), has no accompanying SDK message, so notify subscribers
@@ -559,6 +588,7 @@ export class LiveTurnManager {
     this.denyPendingToolApprovals(runtime, 'Session closed before permission was answered.')
     if (hadPendingApprovals && !activeUserMessageUuid) this.setRunState(runtime, { phase: 'idle', activeUserMessageUuid: null })
     this.clearIdleTimer(runtime)
+    if (runtime.query.runnerSocket) this.liveRuntimeStore?.delete(runtime.sessionId, runtime.query.runnerSocket)
     const removedCurrentRuntime = this.runtimes.get(runtime.sessionId) === runtime
     if (removedCurrentRuntime) this.runtimes.delete(runtime.sessionId)
     // A stale runtime is mid external-owner handoff / CLI-idle rebuild, which still reads these counters;
@@ -976,6 +1006,7 @@ export class LiveTurnManager {
       contextUsageRefresh: null,
       closed: false,
       idleTimer: null,
+      startedAtMs: Date.now(),
     }
     runtime.ready = sdkQuery
       .initializationResult()
@@ -994,6 +1025,7 @@ export class LiveTurnManager {
         throw error
       })
     this.runtimes.set(input.sessionId, runtime)
+    this.persistRuntime(runtime)
     this.signalRuntimeChange(runtime)
     this.scheduleIdleClose(runtime)
     void this.drainRuntime(runtime)
@@ -1100,6 +1132,7 @@ export class LiveTurnManager {
           throw new Error('Invalid Claude Code background task.')
         return { taskId: task.task_id, taskType: task.task_type, ...(task.ambient === undefined ? {} : { ambient: task.ambient }) }
       })
+      this.persistRuntime(runtime)
       this.scheduleIdleClose(runtime)
       this.signalRuntimeChange(runtime)
     }

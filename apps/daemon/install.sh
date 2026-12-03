@@ -122,12 +122,24 @@ mv "$tmp/$name" "$COTTA_HOME/versions/$version"
 # Replace the link itself: a plain `mv` onto the old link follows it and drops the new link inside the old version's
 # directory (GNU takes -T, BSD/macOS -h for this; otherwise remove, then move). Earlier installers left such links
 # behind; they go too.
+previous=$(readlink "$COTTA_HOME/current" 2>/dev/null | sed -n 's#^versions/##p')
 rm -f "$COTTA_HOME/current.new" "$COTTA_HOME"/versions/*/current.new
 ln -s "versions/$version" "$COTTA_HOME/current.new"
 mv -fT "$COTTA_HOME/current.new" "$COTTA_HOME/current" 2>/dev/null \
   || mv -fh "$COTTA_HOME/current.new" "$COTTA_HOME/current" 2>/dev/null \
   || { rm -f "$COTTA_HOME/current"; mv "$COTTA_HOME/current.new" "$COTTA_HOME/current"; }
 [ "$(readlink "$COTTA_HOME/current")" = "versions/$version" ] || fail "could not switch $COTTA_HOME/current to $version"
+# Older versions go (each is about 200 MB): this one stays, and so does the one it replaces, which the daemon may
+# still be running until it restarts and which is the way back.
+removed=""
+for dir in "$COTTA_HOME"/versions/*; do
+  [ -d "$dir" ] || continue
+  kept=${dir##*/}
+  if [ "$kept" = "$version" ] || [ "$kept" = "$previous" ]; then continue; fi
+  rm -rf "$dir"
+  removed="$removed $kept"
+done
+[ -z "$removed" ] || say "Removed older versions:$removed"
 ln -sf "$COTTA_HOME/current/bin/cotta" "$BIN_DIR/cotta"
 cotta="$COTTA_HOME/current/bin/cotta"
 say "Installed Cotta $("$cotta" --version) to $COTTA_HOME/versions/$version"

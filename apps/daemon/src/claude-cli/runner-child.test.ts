@@ -1,8 +1,8 @@
-import { mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { RunnerChild, resolveRunnerExecutable } from './runner-child.js'
+import { RunnerChild, removeStaleRunnerLogs, resolveRunnerExecutable } from './runner-child.js'
 import { CliTransport } from './transport.js'
 
 const runner = resolveRunnerExecutable({})
@@ -10,7 +10,6 @@ const runner = resolveRunnerExecutable({})
 // A stand-in for Claude Code's stream-json mode: answers control requests, echoes user messages, exits on EOF.
 const FAKE_CLAUDE = `
 const readline = require('node:readline')
-process.stderr.write('fake claude ready\\n')
 const rl = readline.createInterface({ input: process.stdin })
 const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
 rl.on('line', (line) => {
@@ -20,6 +19,8 @@ rl.on('line', (line) => {
 })
 rl.on('close', () => process.exit(3))
 process.on('SIGTERM', () => process.exit(143))
+// Ready only once the SIGTERM handler is in place (the kill test waits for this line).
+process.stderr.write('fake claude ready\\n')
 `
 
 // Each test starts real processes (the runner and Node), which can be slow while the whole suite runs in parallel.
@@ -118,6 +119,16 @@ describe.skipIf(!runner)('RunnerChild', { timeout: 20_000 }, () => {
     const child = new RunnerChild({ attach: join(directory, 'gone.sock') })
     const error = await new Promise<Error>((resolve) => child.once('error', resolve))
     expect(error.message).toContain('Unable to reach cotta-runner')
+  })
+
+  it('removes the logs of runners that are gone', () => {
+    const runners = join(directory, 'stale')
+    mkdirSync(runners)
+    writeFileSync(join(runners, 'gone.sock.log'), '')
+    writeFileSync(join(runners, 'live.sock'), '')
+    writeFileSync(join(runners, 'live.sock.log'), '')
+    removeStaleRunnerLogs(runners)
+    expect(readdirSync(runners).sort()).toEqual(['live.sock', 'live.sock.log'])
   })
 
   it('removes the runner log once done', async () => {

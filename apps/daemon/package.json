@@ -15,7 +15,7 @@
     "node": ">=22.13"
   },
   "scripts": {
-    "dev": "COTTA_DB_PATH=data/cotta.sqlite tsx --tsconfig tsconfig.dev.json src/cli.ts start -f",
+    "dev": "cargo build --release --quiet --manifest-path ../runner/Cargo.toml && COTTA_DB_PATH=data/cotta.sqlite tsx --tsconfig tsconfig.dev.json src/cli.ts start -f",
     "dev:watch": "COTTA_DB_PATH=data/cotta.sqlite tsx watch --tsconfig tsconfig.dev.json src/cli.ts start -f",
     "build": "tsc -b tsconfig.json",
     "bundle": "tsup",

@@ -1462,8 +1462,6 @@ export const appSettingsSchema = z
       .optional()
       .transform((value) => value ?? undefined),
     showDebugNav: z.boolean().default(false),
-    /** Start Claude Code under cotta-runner (apps/runner), which holds its pipes; experimental, off by default. */
-    claudeViaRunner: z.boolean().optional(),
     /** Set when the account's preferences (from the cloud) are in effect here, in place of the fields they set. */
     accountPreferencesVersion: z.number().int().nonnegative().optional(),
   })
@@ -1484,7 +1482,6 @@ export const appSettingsUpdateSchema = z
     useOneMillionContext: z.boolean().optional(),
     autoCompactPercent: z.number().int().min(1).max(100).nullable().optional(),
     showDebugNav: z.boolean().optional(),
-    claudeViaRunner: z.boolean().optional(),
   })
   .refine(({ defaultModel, defaultEffort }) => (defaultModel === undefined) === (defaultEffort === undefined), 'defaultModel and defaultEffort must be updated together')
 export type AppSettingsUpdate = z.infer<typeof appSettingsUpdateSchema>

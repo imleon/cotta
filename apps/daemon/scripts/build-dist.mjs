@@ -3,7 +3,7 @@
 //
 //   cotta-<version>-<platform>/
 //     bin/cotta        launcher: bundled Node on the bundled daemon
-//     bin/cotta-runner the runner that holds Claude Code's pipes (apps/runner), when built with --runner
+//     bin/cotta-runner the runner that holds Claude Code's pipes (apps/runner); required, Claude Code runs only under it
 //     node/bin/node    Node runtime (NODE_VERSION), checksum-verified from nodejs.org
 //     app/             the daemon package (dist/cli.js) with its production dependencies
 //
@@ -26,9 +26,13 @@ const SUPPORTED = new Set(['linux-x64', 'linux-arm64', 'darwin-arm64'])
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const { values } = parseArgs({ options: { out: { type: 'string', default: join(repoRoot, 'dist-release') }, runner: { type: 'string' } } })
 const outDir = resolve(values.out)
-// The runner binary built for this platform (cargo, in release CI); a local build may leave it out.
+// The runner binary built for this platform (cargo): the daemon starts Claude Code only under it.
 const runnerPath = values.runner ? resolve(values.runner) : null
-if (runnerPath && !existsSync(runnerPath)) {
+if (!runnerPath) {
+  console.error('--runner <path> is required (cargo build --release in apps/runner)')
+  process.exit(1)
+}
+if (!existsSync(runnerPath)) {
   console.error(`No runner binary at ${runnerPath}`)
   process.exit(1)
 }
@@ -117,10 +121,8 @@ exec "$root/node/bin/node" --disable-warning=ExperimentalWarning "$root/app/dist
 `,
   )
   chmodSync(join(stage, 'bin/cotta'), 0o755)
-  if (runnerPath) {
-    copyFileSync(runnerPath, join(stage, 'bin/cotta-runner'))
-    chmodSync(join(stage, 'bin/cotta-runner'), 0o755)
-  }
+  copyFileSync(runnerPath, join(stage, 'bin/cotta-runner'))
+  chmodSync(join(stage, 'bin/cotta-runner'), 0o755)
 
   // 5. Smoke test: the launcher runs, and a PTY spawns under the bundled Node.
   run(join(stage, 'bin/cotta'), ['--version'])

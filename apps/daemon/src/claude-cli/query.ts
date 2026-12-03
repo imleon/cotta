@@ -1,7 +1,6 @@
-import { spawn } from 'node:child_process'
 import type { ModelCatalogResponse } from '@cotta/shared'
 import { claudeProcessEnv, resolveClaudeExecutable } from './executable.js'
-import { type ClaudeChild, RunnerChild } from './runner-child.js'
+import { type ClaudeChild, RunnerChild, resolveRunnerExecutable } from './runner-child.js'
 import { CliTransport } from './transport.js'
 import type { Query, QueryOptions, SDKControlGetContextUsageResponse, SDKUserMessage } from './types.js'
 
@@ -32,11 +31,12 @@ export function claudeArguments(options: QueryOptions): string[] {
 /** Persistent print-mode CLI; result frames end turns, never the input stream. */
 export function query({ prompt, options }: { prompt: AsyncIterable<SDKUserMessage>; options: QueryOptions }): Query {
   const args = claudeArguments(options)
-  // Through cotta-runner, Claude Code also reports its state, which a daemon reconnecting to it later relies on.
-  const env = claudeProcessEnv(options.runner ? { ...options.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' } : options.env)
-  const child: ClaudeChild = options.runner
-    ? new RunnerChild({ runner: options.runner, command: resolveClaudeExecutable(), args, cwd: options.cwd, env })
-    : spawn(resolveClaudeExecutable(), args, { cwd: options.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' })
+  // Claude Code reports its state, which a daemon reconnecting to it later relies on.
+  const env = claudeProcessEnv({ ...options.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' })
+  // Always under cotta-runner, which holds Claude Code's pipes so it outlives daemon restarts.
+  const runner = resolveRunnerExecutable()
+  if (!runner) throw new Error('cotta-runner was not found (bin/cotta-runner next to the daemon, or COTTA_RUNNER_PATH).')
+  const child: ClaudeChild = new RunnerChild({ runner, command: resolveClaudeExecutable(), args, cwd: options.cwd, env })
   const redactValues = Object.entries(env)
     .filter(([key]) => /token|secret|password|api.?key/i.test(key))
     .map(([, value]) => value ?? '')

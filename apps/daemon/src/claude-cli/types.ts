@@ -49,8 +49,6 @@ export type CanUseToolOptions = {
 }
 export type QueryOptions = {
   cwd: string
-  /** cotta-runner's path: Claude Code runs under it (apps/runner) instead of as this process's child. */
-  runner?: string
   env?: NodeJS.ProcessEnv
   sessionId?: string
   resume?: string

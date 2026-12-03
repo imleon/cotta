@@ -1,4 +1,5 @@
 import { readAccountPreferences, storeAccountPreferences } from './account-preferences.js'
+import { removeStaleRunnerLogs } from './claude-cli/runner-child.js'
 import { createClaudeCodeApi, projectIdFromPath, projectPathFromId } from './claude-code-api.js'
 import { createClaudeSessionRegistry } from './claude-session-registry.js'
 import { ClientAuthenticator } from './client-auth.js'
@@ -274,6 +275,7 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     (sessionId) => turnOptionsStore.getPrePlanPermissionMode(sessionId),
     new LiveRuntimeStore(cottaDb),
   )
+  removeStaleRunnerLogs()
   const recovered = liveTurnManager.recoverRunnerRuntimes()
   if (recovered > 0) console.log(`Taking over ${recovered} Claude Code session${recovered === 1 ? '' : 's'} left running under cotta-runner.`)
   activityVersion = (sessionId) => {

@@ -5,7 +5,7 @@
   "type": "module",
   "main": "out/main/index.js",
   "scripts": {
-    "dev": "node scripts/dev-app-name.mjs && npm --prefix ../.. run build --workspace @cotta/shared && electron-vite dev",
+    "dev": "node scripts/dev-app-name.mjs && cargo build --release --quiet --manifest-path ../runner/Cargo.toml && npm --prefix ../.. run build --workspace @cotta/shared && electron-vite dev",
     "build": "npm --prefix ../.. run build --workspace @cotta/shared && electron-vite build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run src",

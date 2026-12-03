@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdirSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
 import { connect, type Socket } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
@@ -42,6 +42,19 @@ export function runnerSocketDirectory(): string {
   const preferred = join(dirname(databasePath()), 'runners')
   if (preferred.length + 18 <= MAX_SOCKET_PATH) return preferred
   return join('/tmp', `cotta-runners-${process.getuid?.() ?? 'user'}`)
+}
+
+/** Removes the logs of runners that are gone (their socket is): one killed, or one this daemon exited too soon to clean up after. */
+export function removeStaleRunnerLogs(directory = runnerSocketDirectory()): void {
+  let names: string[]
+  try {
+    names = readdirSync(directory)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    if (name.endsWith('.sock.log') && !names.includes(name.slice(0, -'.log'.length))) rmSync(join(directory, name), { force: true })
+  }
 }
 
 type RunnerExit = { code?: number; signal?: string | number }
@@ -217,6 +230,8 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
       this.exit = JSON.parse(body.toString('utf8')) as RunnerExit
       // Claude Code is gone: nothing it wrote can be needed again, and the runner exits once all is acknowledged.
       this.acknowledge(this.lastSeq)
+      // The runner keeps its log open, so its last lines go to the removed file; nothing is left behind.
+      this.removeLog()
       this.finish()
     }
   }

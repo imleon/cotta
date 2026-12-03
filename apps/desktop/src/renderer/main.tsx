@@ -52,8 +52,12 @@ function desktopHost(daemonUrl: string, machineVersion: string | undefined): Wor
 /** A workbench for every machine: one sidebar section per connected machine, panes of any of them side by side. */
 function Workbench({ primary, daemonUrl, directory, banners }: { primary: MachineScope; daemonUrl: string; directory: MachineDirectory; banners: MachineSummary[] }) {
   const [machineVersion, setMachineVersion] = useState<string>()
+  // The newest release, asked again every hour so an app left open sees one published since.
   useEffect(() => {
-    void desktop.machineVersion().then(setMachineVersion)
+    const check = () => void desktop.machineVersion().then(setMachineVersion)
+    check()
+    const timer = setInterval(check, 60 * 60 * 1000)
+    return () => clearInterval(timer)
   }, [])
   const host = useMemo(() => desktopHost(daemonUrl, machineVersion), [daemonUrl, machineVersion])
   return (

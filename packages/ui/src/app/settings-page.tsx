@@ -1,4 +1,4 @@
-import type { AppSettings, AppSettingsUpdate, AuthSessionResponse } from '@cotta/shared'
+import { type AppSettings, type AppSettingsUpdate, type AuthSessionResponse, compareVersions } from '@cotta/shared'
 import { type AccountPreferences, accountPreferencesSchema } from '@cotta/shared/cloud-protocol'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
@@ -244,34 +244,12 @@ function AppTab({ settings, machines }: { settings: AppSettings; machines: reado
   )
 }
 
-/** Release versions in order (`0.2.0-alpha.6` < `0.2.0-alpha.7` < `0.2.0`); negative when `a` is older. */
-export function compareVersions(a: string, b: string): number {
-  const parse = (version: string) => {
-    const [core = '', pre] = version.split('-', 2)
-    return { core: core.split('.').map(Number), pre: pre?.split('.') ?? null }
-  }
-  const left = parse(a)
-  const right = parse(b)
-  for (let index = 0; index < 3; index += 1) {
-    const difference = (left.core[index] ?? 0) - (right.core[index] ?? 0)
-    if (difference) return difference
-  }
-  if (!left.pre || !right.pre) return left.pre ? -1 : right.pre ? 1 : 0
-  for (let index = 0; index < Math.max(left.pre.length, right.pre.length); index += 1) {
-    const x = left.pre[index]
-    const y = right.pre[index]
-    if (x === undefined || y === undefined) return x === undefined ? -1 : 1
-    const numeric = /^\d+$/.test(x) && /^\d+$/.test(y)
-    const difference = numeric ? Number(x) - Number(y) : x.localeCompare(y)
-    if (difference) return difference
-  }
-  return 0
-}
+export { compareVersions }
 
 const UPDATE_WAIT_MS = 5 * 60 * 1000
 
 /**
- * Updating a machine that runs an older release than this app: the daemon installs it and restarts, the app
+ * Updating a machine that runs an older release than the newest one (this app's, or a later one on GitHub): the daemon installs it and restarts, the app
  * reconnects by itself, and this waits until the machine reports the new version (or shows its installer's log).
  */
 function MachineUpdate({ target }: { target: string }) {
@@ -322,7 +300,7 @@ function MachineUpdate({ target }: { target: string }) {
         <p className="muted">
           {state.phase === 'updating'
             ? `Installing ${target}; the machine restarts and reconnects by itself…`
-            : `It runs ${current}; this app goes with ${target}. Updating installs the release from GitHub there and restarts Cotta (running turns stop).`}
+            : `It runs ${current}; the latest is ${target}. Updating installs the release from GitHub there and restarts Cotta (running turns stop).`}
         </p>
         {state.phase === 'failed' ? <p className="error-text">{state.message}</p> : null}
         {state.phase === 'failed' && state.log ? <pre className="settings-update-log">{state.log}</pre> : null}

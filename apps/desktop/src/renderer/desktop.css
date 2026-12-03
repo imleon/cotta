@@ -119,16 +119,24 @@
   white-space: nowrap;
 }
 
-.desktop-connection-banner {
+/* Connection and update notices, stacked at the top of the window. */
+.desktop-banners {
   position: absolute;
   z-index: 50;
   top: 8px;
   left: 50%;
   display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  transform: translateX(-50%);
+}
+
+.desktop-connection-banner {
+  display: flex;
   align-items: center;
   gap: 12px;
   padding: 6px 12px;
-  transform: translateX(-50%);
   border: 1px solid var(--border-default, #ddd5cc);
   border-radius: 8px;
   background: var(--surface-base, #faf7f4);

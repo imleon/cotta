@@ -59,25 +59,69 @@ function Workbench({ primary, directory, banners }: { primary: MachineScope; dir
     return () => clearInterval(timer)
   }, [])
   const host = useMemo(() => desktopHost(machineVersion, checkMachineVersion), [machineVersion, checkMachineVersion])
+  const newerApp = useNewerApp()
   return (
     <WorkbenchHostProvider host={host}>
       <MachineDirectoryProvider directory={directory}>
         <MachineScopeProvider scope={primary}>
           <main className="shell">
-            {banners.map((machine) => (
-              <div key={machine.id} className="desktop-connection-banner" role="status">
-                <span>{machine.state.phase === 'error' ? `${machine.label}: ${machine.state.message}` : `${machine.label} is disconnected; reconnecting…`}</span>
-                <button type="button" onClick={() => void desktop.machineAction(machine.id, 'retry')}>
-                  Retry now
-                </button>
-              </div>
-            ))}
+            <div className="desktop-banners">
+              {banners.map((machine) => (
+                <div key={machine.id} className="desktop-connection-banner" role="status">
+                  <span>{machine.state.phase === 'error' ? `${machine.label}: ${machine.state.message}` : `${machine.label} is disconnected; reconnecting…`}</span>
+                  <button type="button" onClick={() => void desktop.machineAction(machine.id, 'retry')}>
+                    Retry now
+                  </button>
+                </div>
+              ))}
+              {newerApp.offer ? (
+                <div className="desktop-connection-banner" role="status">
+                  <span>Cotta {newerApp.offer.version} is available.</span>
+                  <button type="button" onClick={() => newerApp.offer && void desktop.openExternal(newerApp.offer.url)}>
+                    Download
+                  </button>
+                  <button type="button" aria-label="Dismiss" onClick={newerApp.dismiss}>
+                    ×
+                  </button>
+                </div>
+              ) : null}
+            </div>
             <WorkspaceShell />
           </main>
         </MachineScopeProvider>
       </MachineDirectoryProvider>
     </WorkbenchHostProvider>
   )
+}
+
+const DISMISSED_APP_KEY = 'cotta.dismissedAppVersion'
+
+/** A newer app to download, checked on start and every ten minutes; dismissing hides that version (this window's storage). */
+function useNewerApp(): { offer: { version: string; url: string } | null; dismiss: () => void } {
+  const [offer, setOffer] = useState<{ version: string; url: string } | null>(null)
+  const [dismissed, setDismissed] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(DISMISSED_APP_KEY)
+    } catch {
+      return null
+    }
+  })
+  useEffect(() => {
+    const check = () => void desktop.newerApp().then(setOffer)
+    check()
+    const timer = setInterval(check, 10 * 60 * 1000)
+    return () => clearInterval(timer)
+  }, [])
+  return {
+    offer: offer && offer.version !== dismissed ? offer : null,
+    dismiss: () => {
+      if (!offer) return
+      setDismissed(offer.version)
+      try {
+        localStorage.setItem(DISMISSED_APP_KEY, offer.version)
+      } catch {}
+    },
+  }
 }
 
 function App() {

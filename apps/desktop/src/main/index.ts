@@ -7,7 +7,7 @@ import { app, BrowserWindow, ipcMain, net, protocol, safeStorage, shell } from '
 import type { MachineAction } from '../shared/machines.js'
 import { type ClientIdentity, developmentSecretBox, loadOrCreateClientIdentity, type SecretBox } from './client-identity.js'
 import { CloudAccount, DEFAULT_CLOUD_URL } from './cloud-account.js'
-import { latestRelease, newestVersion } from './latest-release.js'
+import { latestRelease, newerApp, newestVersion } from './latest-release.js'
 import { createDaemonCli, MachineConnection } from './machine-connection.js'
 import { MachineDirectory } from './machine-directory.js'
 import { createMachineProxy } from './machine-proxy.js'
@@ -177,7 +177,9 @@ app.whenReady().then(() => {
     if (typeof url === 'string' && /^https?:\/\//.test(url)) return shell.openExternal(url)
   })
   // What machines are offered in Settings: this app's release, or a later one published since.
-  ipcMain.handle('app:machine-version', async (_event, fresh: unknown) => newestVersion(daemonVersion(), await latestCotta({ fresh: fresh === true })))
+  ipcMain.handle('app:machine-version', async (_event, fresh: unknown) => newestVersion(daemonVersion(), (await latestCotta({ fresh: fresh === true }))?.machine))
+  // A newer app to download (its dmg published); a development build is never offered one.
+  ipcMain.handle('app:newer-app', async () => (app.isPackaged ? newerApp(app.getVersion(), await latestCotta()) : null))
   ipcMain.handle('cloud:state', () => cloudAccount.state())
   ipcMain.handle('cloud:sign-in', async () => {
     await cloudAccount.signIn()

@@ -1,4 +1,4 @@
-import type { ListVersionsEvent, ProjectSessionSearchResult, ProjectSummary, SessionSummary } from '@cotta/shared'
+import { type ListVersionsEvent, type MachineCompatibility, machineCompatibility, type ProjectSessionSearchResult, type ProjectSummary, type SessionSummary } from '@cotta/shared'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { type MutableRefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { PaginationCursorStaleError } from '../api'
@@ -121,6 +121,9 @@ export function MachineSection(props: MachineSectionProps) {
   const selectedSessionId = selected?.sessionId ?? null
   const { projectsQuery, projectList, selectedProjectSessionsQuery } = useProjectSessionData({ selectedProjectId, selectedSessionId })
   const sessionPins = useQuery({ queryKey: sessionQueryKeys.sessionPins, queryFn: api.fetchSessionPins, retry: false })
+  // Shared with Settings (same key in this machine's cache), so the version there and the notice here agree.
+  const buildInfo = useQuery({ queryKey: ['build-info'], queryFn: api.fetchBuildInfo, retry: false, enabled: machine.status === 'online' })
+  const compatibility = buildInfo.data ? machineCompatibility(buildInfo.data.apiVersion) : 'ok'
   const [expanded, setExpanded] = useState(true)
   const [pickingFolder, setPickingFolder] = useState(false)
   const [refreshingLists, setRefreshingLists] = useState(false)
@@ -504,7 +507,19 @@ export function MachineSection(props: MachineSectionProps) {
           </button>
         ) : null}
       </div>
+      {compatibility !== 'ok' ? <CompatibilityNotice compatibility={compatibility} label={machine.label} version={buildInfo.data?.version} /> : null}
       {expanded ? <div className="machine-node-projects">{content}</div> : null}
     </div>
+  )
+}
+
+/** A machine whose Cotta this app cannot fully work with: says which side to update. */
+function CompatibilityNotice({ compatibility, label, version }: { compatibility: Exclude<MachineCompatibility, 'ok'>; label: string; version: string | undefined }) {
+  return (
+    <p className="machine-node-notice" role="status">
+      {compatibility === 'machine_too_old'
+        ? `${label} runs an older Cotta${version ? ` (${version})` : ''} than this app works with. Update it from its tab in Settings.`
+        : `${label} runs a newer Cotta${version ? ` (${version})` : ''} than this app knows. Update this app.`}
+    </p>
   )
 }

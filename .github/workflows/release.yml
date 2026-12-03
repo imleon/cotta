@@ -14,6 +14,8 @@ jobs:
   # since the native binary must match the platform and the bundled Node.
   daemon:
     strategy:
+      # One platform failing (a runner or registry hiccup) must not cancel the others; rerun just that one.
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
@@ -84,14 +86,17 @@ jobs:
         if: always()
         run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
 
+  # The release comes out as soon as the daemon builds are in: machines can update without waiting for the app,
+  # whose macOS runner may queue for a long time. The dmg is added by desktop-upload when it is ready.
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [daemon, desktop]
+    needs: [daemon]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v8
         with:
+          pattern: daemon-*
           path: dist-release
           merge-multiple: true
       - name: Publish GitHub Release
@@ -104,7 +109,23 @@ jobs:
           # they stay out of "Latest" and don't pollute the default download.
           prerelease_flag=""
           case "$TAG" in *-*) prerelease_flag="--prerelease" ;; esac
-          gh release create "$TAG" dist-release/*.tar.gz dist-release/*.tar.gz.sha256 dist-release/install.sh dist-release/*.dmg \
+          gh release create "$TAG" dist-release/*.tar.gz dist-release/*.tar.gz.sha256 dist-release/install.sh \
             --title "$TAG" \
             --generate-notes \
             $prerelease_flag
+
+  # Adds the app to the release once both exist; rerunning a failed desktop build reruns this too.
+  desktop-upload:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [desktop, release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: desktop-darwin-arm64
+          path: dist-release
+      - name: Upload the dmg
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" dist-release/*.dmg --clobber --repo "$GITHUB_REPOSITORY"

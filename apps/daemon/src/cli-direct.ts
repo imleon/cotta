@@ -80,7 +80,7 @@ export async function connectCommand(options: { listen?: string; pair?: string; 
     io.error(`--port must be a port number, not ${options.port}.`)
     return 1
   }
-  const db = createCottaDatabase()
+  const db = createCottaDatabase(undefined, { cache: false })
   try {
     const settings = new SqliteSettingsStore(db)
     const previous = readDirectConfig(settings)
@@ -164,7 +164,7 @@ export function listenCommand(args: string[], io: Pick<Io, 'log' | 'error'>): nu
     io.error(LISTEN_HELP)
     return subcommand === 'help' ? 0 : 1
   }
-  const db = createCottaDatabase()
+  const db = createCottaDatabase(undefined, { cache: false })
   try {
     const settings = new SqliteSettingsStore(db)
     if (subcommand === 'off') {

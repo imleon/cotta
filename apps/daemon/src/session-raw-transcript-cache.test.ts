@@ -17,7 +17,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
 })
 
-async function setup() {
+async function setup(options: { syncBatchBytes?: number } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'cotta-raw-transcript-'))
   roots.push(root)
   const config = join(root, '.claude')
@@ -28,7 +28,7 @@ async function setup() {
   const db = createCottaDatabase(join(root, 'cotta.sqlite'))
   const turnMetaStore = new TurnMetaTranscriptStore(db)
   const subagentStore = new SessionSubagentStore(db)
-  return { root, config, projectDir, projectPath, projectId, db, subagentStore, store: new SessionRawTranscriptCacheStore(db, { claudeConfigDir: config, turnMetaStore, subagentStore }) }
+  return { root, config, projectDir, projectPath, projectId, db, subagentStore, store: new SessionRawTranscriptCacheStore(db, { claudeConfigDir: config, turnMetaStore, subagentStore, ...options }) }
 }
 
 function jsonl(...values: unknown[]): string {
@@ -64,6 +64,87 @@ function seedPerSessionRows(db: DatabaseSync, sessionId: string): void {
   db.prepare('INSERT INTO session_pins (session_id, pinned_at_ms) VALUES (?, ?)').run(sessionId, 1)
   db.prepare('INSERT OR REPLACE INTO session_index (session_id, is_valid_session_id, updated_at_ms) VALUES (?, ?, ?)').run(sessionId, 1, 1)
 }
+
+/** A transcript with turns, tool calls, an assistant message split over lines and a second prompt. */
+function multiTurnTranscript(): string[] {
+  const at = (n: number) => `2026-12-01T00:00:${String(n).padStart(2, '0')}.000Z`
+  const base = { sessionId: 'session', cwd: '/repo/cotta', entrypoint: 'cli', version: '2.1.333' }
+  return [
+    { ...base, type: 'user', uuid: 'u1', parentUuid: null, timestamp: at(1), message: { role: 'user', content: 'first question about the parser' } },
+    { ...base, type: 'assistant', uuid: 'a1', parentUuid: 'u1', timestamp: at(2), message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: 'Let me read it.' }] } },
+    {
+      ...base,
+      type: 'assistant',
+      uuid: 'a2',
+      parentUuid: 'a1',
+      timestamp: at(3),
+      message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'tool-1', name: 'Read', input: { file_path: 'a.ts' } }] },
+    },
+    { ...base, type: 'user', uuid: 'r1', parentUuid: 'a2', timestamp: at(4), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool-1', content: 'file body' }] } },
+    { ...base, type: 'assistant', uuid: 'a3', parentUuid: 'r1', timestamp: at(5), message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: 'The parser splits lines.' }] } },
+    { ...base, type: 'user', uuid: 'u2', parentUuid: 'a3', timestamp: at(6), message: { role: 'user', content: 'second question about search' } },
+    { ...base, type: 'assistant', uuid: 'a4', parentUuid: 'u2', timestamp: at(7), message: { id: 'm3', role: 'assistant', content: [{ type: 'text', text: 'Search indexes documents.' }] } },
+  ].map((line) => JSON.stringify(line))
+}
+
+/** Everything a sync derives for the session, comparable across stores. */
+function syncedState(db: DatabaseSync) {
+  return {
+    lines: db.prepare('SELECT byte_offset, byte_length, line_no, uuid, owner_turn_id FROM session_raw_transcript_lines ORDER BY byte_offset').all(),
+    index: db.prepare('SELECT current_cwd, first_prompt, last_visible_message_at_ms, file_size FROM session_index').all(),
+    search: db.prepare('SELECT field, logical_message_id, owner_turn_id, content_block_index, content FROM session_search_documents ORDER BY field, logical_message_id, content_block_index').all(),
+    turns: db.prepare('SELECT primary_user_uuid, primary_byte_offset FROM turn_meta_transcript ORDER BY primary_byte_offset').all(),
+  }
+}
+
+describe('syncing in batches', () => {
+  it('derives the same lines, turns, index and search however small the batches', async () => {
+    const lines = multiTurnTranscript()
+    const whole = await setup()
+    await writeFile(join(whole.projectDir, 'session.jsonl'), `${lines.join('\n')}\n`)
+    await whole.store.ensureSessionCached('session')
+
+    // A batch is about one line here, so the sync takes one step per line.
+    const tiny = await setup({ syncBatchBytes: 64 })
+    await writeFile(join(tiny.projectDir, 'session.jsonl'), `${lines.join('\n')}\n`)
+    const change = await tiny.store.ensureSessionCached('session')
+
+    expect(change.changed).toBe(true)
+    expect(syncedState(tiny.db)).toEqual(syncedState(whole.db))
+    expect((syncedState(tiny.db).lines as Array<{ owner_turn_id: string | null }>).map((line) => line.owner_turn_id)).toEqual(['u1', 'u1', 'u1', 'u1', 'u1', 'u2', 'u2'])
+  })
+
+  it('still derives turn metadata when the file ends in a line being written', async () => {
+    const lines = multiTurnTranscript()
+    const content = `${lines.join('\n')}\n${lines[0]!.slice(0, 30)}`
+    const whole = await setup()
+    await writeFile(join(whole.projectDir, 'session.jsonl'), content)
+    await whole.store.ensureSessionCached('session')
+
+    const tiny = await setup({ syncBatchBytes: 64 })
+    await writeFile(join(tiny.projectDir, 'session.jsonl'), content)
+    await tiny.store.ensureSessionCached('session')
+
+    expect(syncedState(tiny.db)).toEqual(syncedState(whole.db))
+    expect(syncedState(tiny.db).turns).toHaveLength(2)
+  })
+
+  it('carries turn ownership from lines synced earlier into an append in batches', async () => {
+    const lines = multiTurnTranscript()
+    const whole = await setup()
+    await writeFile(join(whole.projectDir, 'session.jsonl'), `${lines.join('\n')}\n`)
+    await whole.store.ensureSessionCached('session')
+
+    const tiny = await setup({ syncBatchBytes: 64 })
+    const path = join(tiny.projectDir, 'session.jsonl')
+    await writeFile(path, `${lines.slice(0, 3).join('\n')}\n`)
+    await tiny.store.ensureSessionCached('session')
+    await writeFile(path, `${lines.join('\n')}\n`)
+    await tiny.store.ensureSessionCached('session')
+
+    expect(syncedState(tiny.db)).toEqual(syncedState(whole.db))
+  })
+})
 
 describe('SessionRawTranscriptCacheStore', () => {
   it('does not use transcript mtime as project activity when syncing session metadata', async () => {
@@ -309,8 +390,8 @@ describe('SessionRawTranscriptCacheStore', () => {
     await writeFile(path, first)
     await store.ensureSessionCached('session')
     db.exec(`
-      CREATE TABLE owner_update_log (id INTEGER PRIMARY KEY);
-      CREATE TRIGGER log_old_owner_update
+      CREATE TEMP TABLE owner_update_log (id INTEGER PRIMARY KEY);
+      CREATE TEMP TRIGGER log_old_owner_update
       BEFORE UPDATE OF owner_turn_id ON session_raw_transcript_lines
       WHEN old.session_id = 'session' AND old.byte_offset < ${Buffer.byteLength(first)}
       BEGIN

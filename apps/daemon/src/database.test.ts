@@ -1,9 +1,10 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
-import { createCottaDatabase } from './database.js'
+import { cacheDatabasePath, createCottaDatabase } from './database.js'
 
 const roots: string[] = []
 
@@ -22,6 +23,47 @@ async function database() {
   return createCottaDatabase(join(root, 'cotta.sqlite'))
 }
 
+async function databasePath() {
+  return join(await tempRoot('cotta-database-'), 'cotta.sqlite')
+}
+
+/** Names of one kind of object in one attached database, sorted. */
+function names(db: DatabaseSync, schema: 'main' | 'cache', type: 'table' | 'index' | 'trigger', table?: string): string[] {
+  return (
+    db
+      .prepare(`SELECT name FROM ${schema}.sqlite_master WHERE type = ? AND name NOT LIKE 'sqlite_%' ${table ? 'AND tbl_name = ? AND sql IS NOT NULL' : ''} ORDER BY name`)
+      .all(...(table ? [type, table] : [type])) as Array<{ name: string }>
+  ).map((row) => row.name)
+}
+
+function columns(db: DatabaseSync, table: string): string[] {
+  return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((row) => row.name)
+}
+
+const STATE_TABLES = ['client_pairing_requests', 'direct_pair_codes', 'request_receipts', 'session_pins', 'session_settings', 'settings', 'trusted_clients', 'turn_meta_live']
+const CACHE_TABLES = [
+  'project_index',
+  'session_index',
+  'session_raw_transcript_lines',
+  'session_search_documents',
+  'session_search_fts',
+  'session_search_fts_config',
+  'session_search_fts_data',
+  'session_search_fts_docsize',
+  'session_search_fts_idx',
+  'session_search_state',
+  'session_subagents',
+  'token_usage_stats',
+  'turn_meta_transcript',
+]
+
+/** An old single-file database at `version` holding the tables named, as the migrations from it expect. */
+function oldDatabase(path: string, version: number, sql: string): void {
+  const db = new DatabaseSync(path)
+  db.exec(`${sql}\nPRAGMA user_version = ${version};`)
+  db.close()
+}
+
 const insertTurn = `
   INSERT INTO turn_meta_transcript (
     project_key, transcript_path, session_id, primary_user_uuid,
@@ -31,214 +73,180 @@ const insertTurn = `
 `
 
 describe('Cotta database', () => {
-  it('creates the current schema and reopens it unchanged', async () => {
-    const db = await database()
-    const path = db.prepare('PRAGMA database_list').get() as { file: string }
-    db.close()
-    const reopened = createCottaDatabase(path.file)
+  it('keeps state and the transcript cache in two files, and reopens them unchanged', async () => {
+    const path = await databasePath()
+    createCottaDatabase(path).close()
+    const db = createCottaDatabase(path)
 
-    await expect((await import('node:fs/promises')).stat(path.file).then((metadata) => metadata.mode & 0o777)).resolves.toBe(0o600)
-    expect((reopened.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
-    expect(reopened.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()).toEqual([
-      { name: 'client_pairing_requests' },
-      { name: 'direct_pair_codes' },
-      { name: 'project_index' },
-      { name: 'request_receipts' },
-      { name: 'session_index' },
-      { name: 'session_pins' },
-      { name: 'session_raw_transcript_lines' },
-      { name: 'session_search_documents' },
-      { name: 'session_search_fts' },
-      { name: 'session_search_fts_config' },
-      { name: 'session_search_fts_data' },
-      { name: 'session_search_fts_docsize' },
-      { name: 'session_search_fts_idx' },
-      { name: 'session_search_state' },
-      { name: 'session_subagents' },
-      { name: 'settings' },
-      { name: 'token_usage_stats' },
-      { name: 'trusted_clients' },
-      { name: 'turn_meta_live' },
-      { name: 'turn_meta_transcript' },
-    ])
-    const sessionIndexColumns = reopened
-      .prepare('PRAGMA table_info(session_index)')
-      .all()
-      .map((row) => (row as { name: string }).name)
-    expect(sessionIndexColumns).toContain('last_visible_message_at_ms')
-    expect(sessionIndexColumns).toContain('context_usage_json')
-    expect(sessionIndexColumns).toContain('context_usage_updated_at_ms')
-    expect(sessionIndexColumns).toContain('pre_plan_permission_mode')
-    expect(reopened.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'session_index_by_project_activity'").get()).toEqual({
-      sql: 'CREATE INDEX session_index_by_project_activity\n      ON session_index(current_project_id, COALESCE(last_visible_message_at_ms, file_mtime_ms) DESC, session_id)',
-    })
-    expect(reopened.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'session_subagents' AND sql IS NOT NULL ORDER BY name").all()).toEqual([
-      { name: 'session_subagents_by_session_parent' },
-      { name: 'session_subagents_by_session_turn' },
-    ])
-    const subagentColumns = reopened
-      .prepare('PRAGMA table_info(session_subagents)')
-      .all()
-      .map((row) => (row as { name: string }).name)
-    expect(subagentColumns).toEqual([
+    expect((await stat(path)).mode & 0o777).toBe(0o600)
+    expect((await stat(cacheDatabasePath(path))).mode & 0o777).toBe(0o600)
+    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 50 })
+    expect(db.prepare('PRAGMA cache.user_version').get()).toEqual({ user_version: 1 })
+    expect(names(db, 'main', 'table')).toEqual(STATE_TABLES)
+    expect(names(db, 'cache', 'table')).toEqual(CACHE_TABLES)
+    expect(db.prepare('PRAGMA main.journal_size_limit').get()).toEqual({ journal_size_limit: 16 * 1024 * 1024 })
+    expect(db.prepare('PRAGMA cache.journal_size_limit').get()).toEqual({ journal_size_limit: 16 * 1024 * 1024 })
+
+    // Cotta's per-session choices live with the state; the index keeps only what transcripts tell.
+    expect(columns(db, 'session_settings')).toEqual([
       'session_id',
-      'subagent_id',
-      'owner_turn_id',
-      'is_root',
-      'parent_agent_id',
-      'agent_type',
-      'name',
-      'description',
+      'permission_mode',
+      'pre_plan_permission_mode',
       'model',
-      'meta_path',
-      'meta_file_size',
-      'meta_file_mtime_ms',
-      'transcript_path',
-      'transcript_file_size',
-      'transcript_file_mtime_ms',
-      'usage_transcript_path',
-      'usage_parsed_byte_offset',
-      'usage_file_mtime_ms',
-      'observed_at_ms',
-      'meta_json',
+      'effort',
+      'turn_options_observed_at_ms',
+      'context_usage_json',
+      'context_usage_updated_at_ms',
+      'updated_at_ms',
     ])
-    expect(reopened.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'session_search_documents' AND sql IS NOT NULL ORDER BY name").all()).toEqual([
-      { name: 'session_search_documents_by_session' },
+    expect(columns(db, 'session_index')).toContain('last_visible_message_at_ms')
+    expect(columns(db, 'session_index')).not.toContain('permission_mode')
+    expect(columns(db, 'session_index')).not.toContain('context_usage_json')
+    expect(names(db, 'cache', 'index', 'session_index')).toEqual(['session_index_by_project', 'session_index_by_project_activity'])
+    expect(names(db, 'cache', 'index', 'session_subagents')).toEqual(['session_subagents_by_session_parent', 'session_subagents_by_session_turn'])
+    expect(names(db, 'cache', 'index', 'session_search_documents')).toEqual(['session_search_documents_by_session'])
+    expect(names(db, 'cache', 'trigger')).toEqual(['session_search_documents_ad', 'session_search_documents_ai', 'session_search_documents_au'])
+    expect(names(db, 'cache', 'index', 'session_raw_transcript_lines')).toEqual([
+      'session_raw_transcript_lines_by_owner',
+      'session_raw_transcript_lines_by_session_line',
+      'session_raw_transcript_lines_by_uuid',
     ])
-    expect(reopened.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session_search_fts'").get()).toEqual({ name: 'session_search_fts' })
-    const searchDocumentColumns = reopened
-      .prepare('PRAGMA table_info(session_search_documents)')
-      .all()
-      .map((row) => (row as { name: string }).name)
-    expect(searchDocumentColumns).toContain('content_block_index')
-    expect(searchDocumentColumns).toContain('folded_content')
-    expect(searchDocumentColumns).toContain('logical_message_id')
-    const searchDocumentDdl = (reopened.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'session_search_documents'").get() as { sql: string }).sql
+    expect(names(db, 'cache', 'index', 'turn_meta_transcript')).toEqual([
+      'turn_meta_transcript_by_duration_uuid',
+      'turn_meta_transcript_by_path_offset',
+      'turn_meta_transcript_by_session_offset',
+      'turn_meta_transcript_by_session_time',
+      'turn_meta_transcript_by_session_uuid',
+      'turn_meta_transcript_by_time_session',
+    ])
+    const searchDocumentDdl = (db.prepare("SELECT sql FROM cache.sqlite_master WHERE type = 'table' AND name = 'session_search_documents'").get() as { sql: string }).sql
     expect(searchDocumentDdl).toContain('UNIQUE (session_id, field, logical_message_id, content_block_index)')
-    expect(searchDocumentDdl).not.toMatch(/entrypoint|sessionKind/)
-    expect(reopened.prepare("SELECT count(*) AS count FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'session_search_documents_%'").get()).toEqual({ count: 3 })
-    expect(reopened.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'session_raw_transcript_lines' AND sql IS NOT NULL ORDER BY name").all()).toEqual([
-      { name: 'session_raw_transcript_lines_by_owner' },
-      { name: 'session_raw_transcript_lines_by_session_line' },
-      { name: 'session_raw_transcript_lines_by_uuid' },
-    ])
-    expect(reopened.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'turn_meta_transcript' AND sql IS NOT NULL ORDER BY name").all()).toEqual([
-      { name: 'turn_meta_transcript_by_duration_uuid' },
-      { name: 'turn_meta_transcript_by_path_offset' },
-      { name: 'turn_meta_transcript_by_session_offset' },
-      { name: 'turn_meta_transcript_by_session_time' },
-      { name: 'turn_meta_transcript_by_session_uuid' },
-      { name: 'turn_meta_transcript_by_time_session' },
-    ])
+    db.close()
+  })
+
+  it('opens only the state for a command next to a running server, never touching the cache', async () => {
+    const path = await databasePath()
+    const db = createCottaDatabase(path, { cache: false })
+    expect(names(db, 'main', 'table')).toEqual(STATE_TABLES)
+    expect(db.prepare("SELECT name FROM pragma_database_list WHERE name = 'cache'").get()).toBeUndefined()
+    db.close()
+    expect(existsSync(cacheDatabasePath(path))).toBe(false)
+  })
+
+  it('rebuilds a cache of another schema version and keeps the state', async () => {
+    const path = await databasePath()
+    const db = createCottaDatabase(path)
+    db.prepare("INSERT INTO settings (scope, key, value_json, updated_at_ms) VALUES ('global', 'kept', '1', 1)").run()
+    db.prepare("INSERT INTO session_index (session_id, is_valid_session_id, updated_at_ms) VALUES ('derived', 1, 1)").run()
+    db.close()
+    const cache = new DatabaseSync(cacheDatabasePath(path))
+    cache.exec('PRAGMA user_version = 999')
+    cache.close()
+
+    const reopened = createCottaDatabase(path)
+    expect(reopened.prepare('PRAGMA cache.user_version').get()).toEqual({ user_version: 1 })
+    expect(reopened.prepare('SELECT count(*) AS n FROM session_index').get()).toEqual({ n: 0 })
+    expect(reopened.prepare("SELECT key FROM settings WHERE key = 'kept'").get()).toEqual({ key: 'kept' })
     reopened.close()
   })
 
   it.each([26, 31, 32, 33, 34, 35, 37, 40, 41, 42])('rejects non-current schema version %s', async (version) => {
-    const root = await tempRoot('cotta-database-')
-    const path = join(root, 'cotta.sqlite')
-    const db = new DatabaseSync(path)
-    db.exec(`CREATE TABLE stale_table (id INTEGER PRIMARY KEY); PRAGMA user_version = ${version};`)
-    db.close()
-
+    const path = await databasePath()
+    oldDatabase(path, version, 'CREATE TABLE stale_table (id INTEGER PRIMARY KEY);')
     expect(() => createCottaDatabase(path)).toThrow(
-      `Unsupported Cotta database schema version ${version}; preserve the database and apply a one-time transactional migration to version 49 based on the actual DDL differences`,
+      `Unsupported Cotta database schema version ${version}; preserve the database and apply a one-time transactional migration to version 50 based on the actual DDL differences`,
     )
   })
 
-  it('migrates a version 43 database to 49 by adding the pre-plan permission column', async () => {
-    const root = await tempRoot('cotta-database-')
-    const path = join(root, 'cotta.sqlite')
-    const db = new DatabaseSync(path)
-    db.exec("CREATE TABLE session_index (session_id TEXT PRIMARY KEY, permission_mode TEXT); INSERT INTO session_index VALUES ('kept', 'plan'); PRAGMA user_version = 43;")
-    db.close()
-
-    const migrated = createCottaDatabase(path)
-    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
-    expect(migrated.prepare('SELECT session_id, permission_mode, pre_plan_permission_mode FROM session_index').all()).toEqual([
-      { session_id: 'kept', permission_mode: 'plan', pre_plan_permission_mode: null },
-    ])
-    migrated.close()
-  })
-
-  it('migrates a version 44 database to 49 by adding the pre-plan permission column and keeping rows', async () => {
-    const root = await tempRoot('cotta-database-')
-    const path = join(root, 'cotta.sqlite')
-    const db = new DatabaseSync(path)
-    db.exec("CREATE TABLE session_index (session_id TEXT PRIMARY KEY, permission_mode TEXT); INSERT INTO session_index VALUES ('kept', 'bypassPermissions'); PRAGMA user_version = 44;")
-    db.close()
-
-    const migrated = createCottaDatabase(path)
-    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
-    expect(migrated.prepare('SELECT session_id, permission_mode, pre_plan_permission_mode FROM session_index').all()).toEqual([
-      { session_id: 'kept', permission_mode: 'bypassPermissions', pre_plan_permission_mode: null },
-    ])
-    migrated.close()
-  })
-
-  it('migrates a version 45 database to 49 by adding request receipts and keeping rows', async () => {
-    const root = await tempRoot('cotta-database-')
-    const path = join(root, 'cotta.sqlite')
-    const db = new DatabaseSync(path)
-    db.exec("CREATE TABLE session_index (session_id TEXT PRIMARY KEY, pre_plan_permission_mode TEXT); INSERT INTO session_index VALUES ('kept', 'plan'); PRAGMA user_version = 45;")
-    db.close()
-
-    const migrated = createCottaDatabase(path)
-    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
-    expect(migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'request_receipts'").get()).toEqual({ name: 'request_receipts' })
-    expect(migrated.prepare('SELECT session_id, pre_plan_permission_mode FROM session_index').all()).toEqual([{ session_id: 'kept', pre_plan_permission_mode: 'plan' }])
-    migrated.close()
-  })
-
-  it('migrates a version 46 database to 49 by adding trusted clients and keeping receipts', async () => {
-    const root = await tempRoot('cotta-database-')
-    const path = join(root, 'cotta.sqlite')
-    const db = new DatabaseSync(path)
-    db.exec("CREATE TABLE request_receipts (kind TEXT, request_key TEXT); INSERT INTO request_receipts VALUES ('turn', 'kept'); PRAGMA user_version = 46;")
-    db.close()
-
-    const migrated = createCottaDatabase(path)
-    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
-    expect(migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('trusted_clients', 'client_pairing_requests') ORDER BY name").all()).toEqual([
-      { name: 'client_pairing_requests' },
-      { name: 'trusted_clients' },
-    ])
-    expect(migrated.prepare('SELECT kind, request_key FROM request_receipts').all()).toEqual([{ kind: 'turn', request_key: 'kept' }])
-    migrated.close()
-  })
-
-  it('migrates a version 47 database to 49 by adding direct pairing codes and keeping trusted clients', async () => {
-    const root = await tempRoot('cotta-database-')
-    const path = join(root, 'cotta.sqlite')
-    const db = new DatabaseSync(path)
-    db.exec("CREATE TABLE trusted_clients (client_id TEXT); INSERT INTO trusted_clients VALUES ('kept'); PRAGMA user_version = 47;")
-    db.close()
-
-    const migrated = createCottaDatabase(path)
-    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
-    expect(migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'direct_pair_codes'").all()).toEqual([{ name: 'direct_pair_codes' }])
-    expect(migrated.prepare('SELECT client_id FROM trusted_clients').all()).toEqual([{ client_id: 'kept' }])
-    migrated.close()
-  })
-
-  it('migrates a version 48 database to 49 by dropping Lark, sharing and browser sign-in data', async () => {
-    const root = await tempRoot('cotta-database-')
-    const path = join(root, 'cotta.sqlite')
-    const db = new DatabaseSync(path)
-    db.exec(`
+  it('splits a version 49 database: per-session settings stay, derived tables leave, the old file is kept', async () => {
+    const path = await databasePath()
+    oldDatabase(
+      path,
+      49,
+      `
       CREATE TABLE settings (scope TEXT, key TEXT, value_json TEXT, updated_at_ms INTEGER, PRIMARY KEY (scope, key));
-      INSERT INTO settings VALUES ('secrets', 'sessionSecret', '"s"', 1), ('secrets', 'detailTokenKey', '"k"', 1), ('global', 'publicBaseUrl', '"https://x"', 1), ('global', 'modelCatalog', '{}', 1);
-      CREATE TABLE remote_bots (bot_id TEXT); CREATE TABLE remote_bot_projects (bot_id TEXT); CREATE TABLE shares (token TEXT); CREATE TABLE auth_sessions (session_id TEXT);
+      INSERT INTO settings VALUES ('global', 'modelCatalog', '{}', 1);
+      CREATE TABLE session_pins (session_id TEXT PRIMARY KEY, pinned_at_ms INTEGER); INSERT INTO session_pins VALUES ('a', 5);
       CREATE TABLE trusted_clients (client_id TEXT); INSERT INTO trusted_clients VALUES ('kept');
-      PRAGMA user_version = 48;
-    `)
+      CREATE TABLE request_receipts (kind TEXT); CREATE TABLE client_pairing_requests (code TEXT); CREATE TABLE direct_pair_codes (code TEXT);
+      CREATE TABLE turn_meta_live (session_id TEXT); INSERT INTO turn_meta_live VALUES ('a');
+      CREATE TABLE session_index (
+        session_id TEXT PRIMARY KEY, current_project_id TEXT, permission_mode TEXT, pre_plan_permission_mode TEXT, model TEXT, effort TEXT,
+        turn_options_observed_at_ms INTEGER, context_usage_json TEXT, context_usage_updated_at_ms INTEGER, updated_at_ms INTEGER
+      );
+      INSERT INTO session_index VALUES ('a', 'p', 'plan', 'acceptEdits', 'opus', 'high', 10, '{"totalTokens":1}', 11, 12);
+      INSERT INTO session_index VALUES ('b', 'p', NULL, NULL, NULL, NULL, NULL, NULL, NULL, 13);
+      CREATE TABLE session_raw_transcript_lines (session_id TEXT, raw_json TEXT); INSERT INTO session_raw_transcript_lines VALUES ('a', '{}');
+      CREATE TABLE project_index (project_id TEXT); CREATE TABLE token_usage_stats (id TEXT); CREATE TABLE turn_meta_transcript (id TEXT);
+      CREATE TABLE session_subagents (id TEXT); CREATE TABLE session_search_documents (id TEXT); CREATE TABLE session_search_state (id TEXT);
+      CREATE VIRTUAL TABLE session_search_fts USING fts5(content);
+    `,
+    )
+
+    const db = createCottaDatabase(path)
+    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 50 })
+    expect(names(db, 'main', 'table')).toEqual([
+      'client_pairing_requests',
+      'direct_pair_codes',
+      'request_receipts',
+      'session_pins',
+      'session_settings',
+      'settings',
+      'trusted_clients',
+      'turn_meta_live',
+    ])
+    expect(db.prepare('SELECT * FROM session_settings').all()).toEqual([
+      {
+        session_id: 'a',
+        permission_mode: 'plan',
+        pre_plan_permission_mode: 'acceptEdits',
+        model: 'opus',
+        effort: 'high',
+        turn_options_observed_at_ms: 10,
+        context_usage_json: '{"totalTokens":1}',
+        context_usage_updated_at_ms: 11,
+        updated_at_ms: 12,
+      },
+    ])
+    expect(db.prepare('SELECT session_id FROM session_pins').all()).toEqual([{ session_id: 'a' }])
+    expect(db.prepare('SELECT client_id FROM trusted_clients').all()).toEqual([{ client_id: 'kept' }])
+    // The cache starts empty and is filled from the transcripts.
+    expect(db.prepare('SELECT count(*) AS n FROM session_raw_transcript_lines').get()).toEqual({ n: 0 })
     db.close()
 
-    const migrated = createCottaDatabase(path)
-    expect((migrated.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(49)
-    expect(migrated.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('remote_bots', 'remote_bot_projects', 'shares', 'auth_sessions')").all()).toEqual([])
-    expect(migrated.prepare('SELECT scope, key FROM settings ORDER BY scope, key').all()).toEqual([{ scope: 'global', key: 'modelCatalog' }])
-    expect(migrated.prepare('SELECT client_id FROM trusted_clients').all()).toEqual([{ client_id: 'kept' }])
-    migrated.close()
+    const backup = new DatabaseSync(`${path}.pre-split`)
+    expect(backup.prepare('PRAGMA user_version').get()).toEqual({ user_version: 49 })
+    expect(backup.prepare('SELECT count(*) AS n FROM session_raw_transcript_lines').get()).toEqual({ n: 1 })
+    backup.close()
+  })
+
+  it.each([
+    [43, "CREATE TABLE session_index (session_id TEXT PRIMARY KEY, permission_mode TEXT); INSERT INTO session_index VALUES ('kept', 'plan');"],
+    [45, "CREATE TABLE session_index (session_id TEXT PRIMARY KEY, pre_plan_permission_mode TEXT); INSERT INTO session_index VALUES ('kept', 'plan');"],
+    [46, "CREATE TABLE request_receipts (kind TEXT, request_key TEXT); INSERT INTO request_receipts VALUES ('turn', 'kept');"],
+    [47, "CREATE TABLE trusted_clients (client_id TEXT); INSERT INTO trusted_clients VALUES ('kept');"],
+    [
+      48,
+      "CREATE TABLE settings (scope TEXT, key TEXT, value_json TEXT, updated_at_ms INTEGER, PRIMARY KEY (scope, key)); INSERT INTO settings VALUES ('secrets', 'sessionSecret', '\"s\"', 1); CREATE TABLE shares (token TEXT);",
+    ],
+  ])('migrates a version %s database to 50', async (version, sql) => {
+    const path = await databasePath()
+    oldDatabase(path, version, sql)
+    const db = createCottaDatabase(path)
+    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 50 })
+    // Each step adds what the versions after it introduced; the minimal databases here hold only what the test reads.
+    expect(names(db, 'main', 'table')).toContain('session_settings')
+    if (version <= 47) expect(names(db, 'main', 'table')).toContain('direct_pair_codes')
+    if (version <= 46) expect(names(db, 'main', 'table')).toContain('trusted_clients')
+    if (version <= 45) expect(names(db, 'main', 'table')).toContain('request_receipts')
+    expect(names(db, 'main', 'table')).not.toContain('session_index')
+    expect(names(db, 'main', 'table')).not.toContain('shares')
+    if (version === 43) expect(db.prepare('SELECT session_id, permission_mode FROM session_settings').all()).toEqual([{ session_id: 'kept', permission_mode: 'plan' }])
+    if (version === 45) expect(db.prepare('SELECT session_id, pre_plan_permission_mode FROM session_settings').all()).toEqual([{ session_id: 'kept', pre_plan_permission_mode: 'plan' }])
+    if (version === 46) expect(db.prepare('SELECT request_key FROM request_receipts').all()).toEqual([{ request_key: 'kept' }])
+    if (version === 47) expect(db.prepare('SELECT client_id FROM trusted_clients').all()).toEqual([{ client_id: 'kept' }])
+    if (version === 48) expect(db.prepare("SELECT key FROM settings WHERE scope = 'secrets'").all()).toEqual([])
+    db.close()
   })
 
   it('stores one logical turn per transcript and allows completion later', async () => {

@@ -109,18 +109,24 @@ export class TurnMetaTranscriptStore {
       replaying = true
     }
 
-    const rows = this.db
+    // One line at a time: an unfinished last turn can be long, and its lines are read again on every sync.
+    const remaining = this.db
       .prepare(`
       SELECT byte_offset, byte_length, line_no, owner_turn_id, raw_json
       FROM session_raw_transcript_lines
       WHERE session_id = ? AND byte_offset >= ?
       ORDER BY byte_offset ASC
     `)
-      .all(sessionId, offset) as RawLineRow[]
-    if (rows.length === 0) {
+      .iterate(sessionId, offset) as IterableIterator<RawLineRow>
+    const firstRow = remaining.next()
+    if (firstRow.done) {
       if (options.replace) new TranscriptIndexStore(this.db).updateSessionActivity(sessionId, null)
       return
     }
+    const rows = (function* () {
+      yield firstRow.value
+      yield* remaining
+    })()
     const parentEvidence = new Map(
       (
         this.db
@@ -131,6 +137,12 @@ export class TurnMetaTranscriptStore {
           .all(sessionId) as Array<{ uuid: string; parent_uuid: string | null; is_sidechain: number | null }>
       ).map((row) => [row.uuid, row]),
     )
+    // Settings hold the model catalog, so reading them is not cheap: once per sync, and only if a turn needs them.
+    let settings: ReturnType<typeof readSettings> | undefined
+    const currentSettings = () => {
+      settings ??= readSettings(this.settingsStore)
+      return settings
+    }
     const crossesSidechain = (uuid: string): boolean => {
       const seen = new Set<string>()
       for (let current = parentEvidence.get(uuid); current && !seen.has(current.uuid); current = current.parent_uuid ? parentEvidence.get(current.parent_uuid) : undefined) {
@@ -163,7 +175,7 @@ export class TurnMetaTranscriptStore {
             currentEffort: current?.effort ?? null,
             observedModel: hasModel ? (options.model ?? null) : undefined,
             observedEffort: hasEffort ? (options.effort ?? null) : undefined,
-            settings: readSettings(this.settingsStore),
+            settings: currentSettings(),
           })
           model = merged.model
           effort = merged.effort

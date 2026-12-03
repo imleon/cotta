@@ -305,27 +305,42 @@ export class SessionSearchStore {
       }
       this.clearSession(sessionId)
       this.insertMetadata(sessionId)
-      const rows = this.db.prepare(`SELECT owner_turn_id, uuid, timestamp_ms, raw_json FROM session_raw_transcript_lines WHERE session_id = ? ORDER BY byte_offset`).all(sessionId) as Array<{
+      // A few hundred lines at a time, so a long session never sits in memory whole; documents upsert by message id.
+      const rows = this.db.prepare(`SELECT owner_turn_id, uuid, timestamp_ms, raw_json FROM session_raw_transcript_lines WHERE session_id = ? ORDER BY byte_offset`).iterate(sessionId) as Iterable<{
         owner_turn_id: string | null
         uuid: string | null
         timestamp_ms: number | null
         raw_json: string
       }>
-      this.insertMessageDocuments(
-        sessionId,
-        rows.map((row) => ({ ownerTurnId: row.owner_turn_id, uuid: row.uuid, timestampMs: row.timestamp_ms, value: JSON.parse(row.raw_json) as unknown })),
-      )
+      const localCommandRoots = this.localCommandRoots(sessionId)
+      let batch: Array<{ ownerTurnId: string | null; uuid: string | null; timestampMs: number | null; value: unknown }> = []
+      for (const row of rows) {
+        batch.push({ ownerTurnId: row.owner_turn_id, uuid: row.uuid, timestampMs: row.timestamp_ms, value: JSON.parse(row.raw_json) as unknown })
+        if (batch.length >= 500) {
+          this.insertMessageDocuments(sessionId, batch, localCommandRoots)
+          batch = []
+        }
+      }
+      if (batch.length > 0) this.insertMessageDocuments(sessionId, batch, localCommandRoots)
       this.markIndexed(sessionId)
       return true
     })
   }
 
-  appendSessionLines(sessionId: string, rows: readonly { ownerTurnId: string | null; uuid: string | null; timestampMs: number | null; value: unknown }[]): boolean {
+  /**
+   * Adds documents for lines appended to a session. `localCommandRoots` (the session's local commands, known to the
+   * sync from turn ownership) spares reading the whole session again for them.
+   */
+  appendSessionLines(
+    sessionId: string,
+    rows: readonly { ownerTurnId: string | null; uuid: string | null; timestampMs: number | null; value: unknown }[],
+    localCommandRoots?: ReadonlySet<string>,
+  ): boolean {
     return this.inSavepoint(() => {
       if (!this.index.getSession(sessionId)) return false
       this.db.prepare(`DELETE FROM session_search_documents WHERE session_id = ? AND field NOT IN ('user', 'assistant')`).run(sessionId)
       this.insertMetadata(sessionId)
-      this.insertMessageDocuments(sessionId, rows)
+      this.insertMessageDocuments(sessionId, rows, localCommandRoots ?? this.localCommandRoots(sessionId))
       this.markIndexed(sessionId)
       return true
     })
@@ -341,7 +356,11 @@ export class SessionSearchStore {
     insert('gitBranch', session.gitBranch)
   }
 
-  private insertMessageDocuments(sessionId: string, rows: readonly { ownerTurnId: string | null; uuid: string | null; timestampMs: number | null; value: unknown }[]): void {
+  private insertMessageDocuments(
+    sessionId: string,
+    rows: readonly { ownerTurnId: string | null; uuid: string | null; timestampMs: number | null; value: unknown }[],
+    localCommandRoots: ReadonlySet<string>,
+  ): void {
     const insert = this.documentInserter(sessionId)
     const assistantIds = new Map<string, Set<string>>()
     for (const row of rows) {
@@ -352,11 +371,6 @@ export class SessionSearchStore {
       assistantIds.set(row.uuid, ids)
     }
     const clearMessage = this.db.prepare(`DELETE FROM session_search_documents WHERE session_id = ? AND field = ? AND logical_message_id = ?`)
-    const localCommandRoots = new Set(
-      (this.db.prepare(`SELECT uuid, raw_json FROM session_raw_transcript_lines WHERE session_id = ? AND uuid IS NOT NULL`).all(sessionId) as Array<{ uuid: string; raw_json: string }>).flatMap(
-        (row) => (timelineLocalCommand(JSON.parse(row.raw_json) as unknown) !== null ? [row.uuid] : []),
-      ),
-    )
     for (const row of rows) {
       if (!row.ownerTurnId || !row.uuid) continue
       const field: ProjectSessionSearchMatchField | null =
@@ -369,6 +383,14 @@ export class SessionSearchStore {
       for (const block of visibleTextBlocks(row.value, localCommandRoots))
         insert(field, block.text, { turnId: row.ownerTurnId, messageUuid: row.uuid, logicalMessageId, blockIndex: block.index, messageTimestampMs: row.timestampMs })
     }
+  }
+
+  /** The session's local-command roots (e.g. /compact), read one line at a time rather than the whole session at once. */
+  private localCommandRoots(sessionId: string): Set<string> {
+    const roots = new Set<string>()
+    const rows = this.db.prepare(`SELECT uuid, raw_json FROM session_raw_transcript_lines WHERE session_id = ? AND uuid IS NOT NULL`).iterate(sessionId) as Iterable<{ uuid: string; raw_json: string }>
+    for (const row of rows) if (timelineLocalCommand(JSON.parse(row.raw_json) as unknown) !== null) roots.add(row.uuid)
+    return roots
   }
 
   private documentInserter(sessionId: string) {

@@ -39,7 +39,7 @@ export async function clientsCommand(args: string[], options: { yes: boolean; al
     io.error(CLIENTS_HELP)
     return subcommand === undefined || subcommand === 'help' ? 0 : 1
   }
-  const db = createCottaDatabase()
+  const db = createCottaDatabase(undefined, { cache: false })
   try {
     const store = new TrustedClientStore(db)
     if (subcommand === 'list') {

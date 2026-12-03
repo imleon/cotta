@@ -1,22 +1,123 @@
-import { chmodSync, mkdirSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { chmodSync, existsSync, mkdirSync, rmSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { databasePath } from './cotta-home.js'
 
-const SCHEMA_VERSION = 49
+/**
+ * Cotta keeps two SQLite files side by side:
+ * - the state database (`dbPath`, `cotta.sqlite`): what Cotta alone knows and must keep (settings, pins, trusted
+ *   clients and pairing, request receipts, per-session settings, live turn results). Migrated with care.
+ * - the cache database (`cache.sqlite`, attached as `cache`): the copy of Claude Code's transcripts and everything
+ *   derived from them. Deleted and rebuilt from `~/.claude` whenever its schema changes; never migrated.
+ * Queries use unqualified table names, which SQLite resolves across both.
+ */
+const STATE_SCHEMA_VERSION = 50
+const CACHE_SCHEMA_VERSION = 1
+/** After a checkpoint the WAL is cut back to this size instead of keeping its largest. */
+const JOURNAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024
 
-export function createCottaDatabase(dbPath = databasePath()): DatabaseSync {
-  mkdirSync(dirname(dbPath), { recursive: true })
+export function cacheDatabasePath(dbPath = databasePath()): string {
+  return join(dirname(dbPath), 'cache.sqlite')
+}
+
+/**
+ * Opens the state database and, unless `cache` is false, attaches the cache database (creating or rebuilding it).
+ * Only the server opens the cache: a CLI command next to a running server of another version must not rebuild it.
+ */
+export function createCottaDatabase(dbPath = databasePath(), options: { cache?: boolean } = {}): DatabaseSync {
+  const inMemory = dbPath === ':memory:'
+  if (!inMemory) mkdirSync(dirname(dbPath), { recursive: true })
+  const withCache = options.cache ?? true
+  if (withCache && !inMemory) prepareCacheDatabase(cacheDatabasePath(dbPath))
   const db = new DatabaseSync(dbPath)
-  if (dbPath !== ':memory:') chmodSync(dbPath, 0o600)
+  if (!inMemory) chmodSync(dbPath, 0o600)
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     PRAGMA foreign_keys = ON;
     PRAGMA busy_timeout = 5000;
+    PRAGMA journal_size_limit = ${JOURNAL_SIZE_LIMIT_BYTES};
   `)
-  initializeSchema(db)
+  initializeStateSchema(db, dbPath)
+  if (withCache) {
+    if (inMemory) {
+      // Tests: one in-memory database holds both.
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'session_index'").get()) createCacheTables(db)
+    } else {
+      db.prepare('ATTACH DATABASE ? AS cache').run(cacheDatabasePath(dbPath))
+      db.exec(`PRAGMA cache.synchronous = NORMAL; PRAGMA cache.journal_size_limit = ${JOURNAL_SIZE_LIMIT_BYTES};`)
+    }
+  }
   return db
+}
+
+/** Creates the cache database, or deletes and recreates one from another schema version (it is all derived). */
+function prepareCacheDatabase(path: string): void {
+  let cache = new DatabaseSync(path)
+  const version = Number((cache.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version ?? 0)
+  if (version === CACHE_SCHEMA_VERSION) {
+    cache.close()
+    return
+  }
+  if (version !== 0) {
+    cache.close()
+    for (const file of [path, `${path}-wal`, `${path}-shm`]) rmSync(file, { force: true })
+    cache = new DatabaseSync(path)
+  }
+  chmodSync(path, 0o600)
+  try {
+    cache.exec('PRAGMA journal_mode = WAL;')
+    cache.exec('BEGIN')
+    createCacheTables(cache)
+    cache.exec(`PRAGMA user_version = ${CACHE_SCHEMA_VERSION};`)
+    cache.exec('COMMIT')
+  } finally {
+    cache.close()
+  }
+}
+
+function createCacheTables(db: DatabaseSync): void {
+  createTurnMetaTranscriptTables(db)
+  createSubagentTables(db)
+  createTranscriptIndexTables(db)
+  createRawTranscriptTables(db)
+  createTokenUsageTables(db)
+  createSessionSearchTables(db)
+}
+
+/** Tables that version 50 moved out of the state database into the cache database. */
+const MOVED_TO_CACHE = [
+  'turn_meta_transcript',
+  'session_subagents',
+  'project_index',
+  'session_index',
+  'session_raw_transcript_lines',
+  'token_usage_stats',
+  'session_search_fts',
+  'session_search_documents',
+  'session_search_state',
+]
+
+/**
+ * Version 50 split the database: per-session settings move from `session_index` to `session_settings`, and the derived
+ * tables leave (the cache database rebuilds them from the transcripts). The file before is kept beside it.
+ */
+function splitIntoStateDatabase(db: DatabaseSync): void {
+  createSessionSettingsTables(db)
+  const columns = new Set((db.prepare('PRAGMA table_info(session_index)').all() as Array<{ name: string }>).map((row) => row.name))
+  if (columns.size > 0) {
+    const pick = (name: string) => (columns.has(name) ? name : 'NULL')
+    const settings = ['permission_mode', 'pre_plan_permission_mode', 'model', 'effort', 'turn_options_observed_at_ms', 'context_usage_json', 'context_usage_updated_at_ms']
+    const present = settings.filter((name) => columns.has(name))
+    if (present.length > 0)
+      db.exec(`
+        INSERT INTO session_settings (session_id, ${settings.join(', ')}, updated_at_ms)
+        SELECT session_id, ${settings.map(pick).join(', ')}, ${columns.has('updated_at_ms') ? 'updated_at_ms' : '0'}
+        FROM session_index
+        WHERE ${present.map((name) => `${name} IS NOT NULL`).join(' OR ')}
+      `)
+  }
+  for (const table of MOVED_TO_CACHE) db.exec(`DROP TABLE IF EXISTS ${table}`)
 }
 
 function createSettingsTables(db: DatabaseSync): void {
@@ -31,7 +132,7 @@ function createSettingsTables(db: DatabaseSync): void {
   `)
 }
 
-function createTurnMetaTables(db: DatabaseSync): void {
+function createTurnMetaTranscriptTables(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE turn_meta_transcript (
       id INTEGER PRIMARY KEY,
@@ -85,7 +186,11 @@ function createTurnMetaTables(db: DatabaseSync): void {
       ON turn_meta_transcript(session_id, transcript_path, primary_byte_offset);
     CREATE INDEX turn_meta_transcript_by_session_uuid
       ON turn_meta_transcript(session_id, transcript_path, primary_user_uuid);
+  `)
+}
 
+function createTurnMetaLiveTables(db: DatabaseSync): void {
+  db.exec(`
     CREATE TABLE turn_meta_live (
       session_id TEXT NOT NULL,
       primary_user_uuid TEXT NOT NULL,
@@ -104,7 +209,7 @@ function createTurnMetaTables(db: DatabaseSync): void {
   `)
 }
 
-function createSessionTables(db: DatabaseSync): void {
+function createSessionPinTables(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE session_pins (
       session_id TEXT PRIMARY KEY,
@@ -112,6 +217,28 @@ function createSessionTables(db: DatabaseSync): void {
     );
     CREATE INDEX session_pins_by_time
       ON session_pins(pinned_at_ms DESC, session_id);
+  `)
+}
+
+/** Per-session choices Cotta keeps (not derived from transcripts): turn options and the last known context usage. */
+function createSessionSettingsTables(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE session_settings (
+      session_id TEXT PRIMARY KEY,
+      permission_mode TEXT,
+      pre_plan_permission_mode TEXT,
+      model TEXT,
+      effort TEXT,
+      turn_options_observed_at_ms INTEGER CHECK (turn_options_observed_at_ms IS NULL OR turn_options_observed_at_ms >= 0),
+      context_usage_json TEXT CHECK (context_usage_json IS NULL OR json_valid(context_usage_json)),
+      context_usage_updated_at_ms INTEGER CHECK (context_usage_updated_at_ms IS NULL OR context_usage_updated_at_ms >= 0),
+      updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0)
+    );
+  `)
+}
+
+function createSubagentTables(db: DatabaseSync): void {
+  db.exec(`
 
     CREATE TABLE session_subagents (
       session_id TEXT NOT NULL,
@@ -171,16 +298,9 @@ function createTranscriptIndexTables(db: DatabaseSync): void {
       is_sidechain INTEGER CHECK (is_sidechain IS NULL OR is_sidechain IN (0, 1)),
       entrypoint TEXT,
       session_kind TEXT,
-      permission_mode TEXT,
-      pre_plan_permission_mode TEXT,
-      model TEXT,
-      effort TEXT,
-      turn_options_observed_at_ms INTEGER CHECK (turn_options_observed_at_ms IS NULL OR turn_options_observed_at_ms >= 0),
       task_snapshot_json TEXT CHECK (task_snapshot_json IS NULL OR json_valid(task_snapshot_json)),
       task_snapshot_version TEXT,
       task_snapshot_updated_at_ms INTEGER CHECK (task_snapshot_updated_at_ms IS NULL OR task_snapshot_updated_at_ms >= 0),
-      context_usage_json TEXT CHECK (context_usage_json IS NULL OR json_valid(context_usage_json)),
-      context_usage_updated_at_ms INTEGER CHECK (context_usage_updated_at_ms IS NULL OR context_usage_updated_at_ms >= 0),
       is_valid_session_id INTEGER NOT NULL DEFAULT 0 CHECK (is_valid_session_id IN (0, 1)),
       updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0),
       CHECK ((current_project_id IS NULL) = (current_cwd IS NULL))
@@ -360,38 +480,41 @@ function createDirectPairTables(db: DatabaseSync): void {
   `)
 }
 
-function initializeSchema(db: DatabaseSync): void {
+function initializeStateSchema(db: DatabaseSync, dbPath: string): void {
   const version = Number((db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version ?? 0)
-  if (version === SCHEMA_VERSION) return
+  if (version === STATE_SCHEMA_VERSION) return
+  if (version !== 0 && (version < 43 || version > STATE_SCHEMA_VERSION))
+    throw new Error(
+      `Unsupported Cotta database schema version ${version}; preserve the database and apply a one-time transactional migration to version ${STATE_SCHEMA_VERSION} based on the actual DDL differences`,
+    )
+  const migrating = version !== 0
+  // A copy of the database as it was, before the split, for the user to fall back on; never removed by Cotta.
+  const backup = `${dbPath}.pre-split`
+  if (migrating && dbPath !== ':memory:' && !existsSync(backup)) db.prepare('VACUUM INTO ?').run(backup)
 
   db.exec('BEGIN')
   try {
     if (version === 0) {
       createSettingsTables(db)
-      createTurnMetaTables(db)
-      createSessionTables(db)
-      createTranscriptIndexTables(db)
-      createRawTranscriptTables(db)
-      createTokenUsageTables(db)
-      createSessionSearchTables(db)
+      createTurnMetaLiveTables(db)
+      createSessionPinTables(db)
+      createSessionSettingsTables(db)
       createRequestReceiptTables(db)
       createTrustedClientTables(db)
       createDirectPairTables(db)
-      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`)
-    } else if (version >= 43 && version <= 48) {
-      if (version <= 44) db.exec('ALTER TABLE session_index ADD COLUMN pre_plan_permission_mode TEXT')
+    } else {
       if (version <= 45) createRequestReceiptTables(db)
       if (version <= 46) createTrustedClientTables(db)
       if (version <= 47) createDirectPairTables(db)
-      dropRemovedFeatures(db)
-      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`)
-    } else
-      throw new Error(
-        `Unsupported Cotta database schema version ${version}; preserve the database and apply a one-time transactional migration to version ${SCHEMA_VERSION} based on the actual DDL differences`,
-      )
+      if (version <= 48) dropRemovedFeatures(db)
+      splitIntoStateDatabase(db)
+    }
+    db.exec(`PRAGMA user_version = ${STATE_SCHEMA_VERSION};`)
     db.exec('COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')
     throw error
   }
+  // The derived tables left a large free area behind.
+  if (migrating) db.exec('VACUUM')
 }

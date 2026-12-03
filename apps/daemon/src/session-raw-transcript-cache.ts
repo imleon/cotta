@@ -11,7 +11,7 @@ import type { SessionSubagentStore } from './session-subagent-store.js'
 import type { TokenUsageStore } from './token-usage-store.js'
 import { TranscriptIndexStore } from './transcript-index-store.js'
 import { repairTranscriptOwnershipRows } from './transcript-ownership-repair.js'
-import { materializeTranscriptTurnOwnership, seedTranscriptTurnOwnershipState } from './transcript-turn-ownership.js'
+import { materializeTranscriptTurnOwnership, seedTranscriptTurnOwnershipState, type TranscriptOwnershipState } from './transcript-turn-ownership.js'
 import type { TurnMetaTranscriptStore } from './turn-meta-transcript.js'
 
 type JsonRecord = Record<string, unknown>
@@ -65,13 +65,24 @@ const rawLineColumns =
   'session_id, byte_offset, byte_length, line_no, uuid, type, timestamp_ms, parent_uuid, is_sidechain, user_type, entrypoint, cwd, version, git_branch, owner_turn_id, raw_json, created_at_ms'
 
 export async function readCompleteTranscriptLines(transcriptPath: string, startOffset: number, snapshotSize: number): Promise<ParsedTranscriptLine[]> {
+  return (await readTranscriptLineBatch(transcriptPath, startOffset, snapshotSize, Number.POSITIVE_INFINITY)).lines
+}
+
+/** How much of a transcript one sync step reads and commits; a long transcript syncs in steps of about this size. */
+const SYNC_BATCH_BYTES = 4 * 1024 * 1024
+
+/**
+ * The complete lines from `startOffset`, stopping after the first line that ends at or past `maxBytes` from the start
+ * (a longer line is still read whole), and the offset just after the last one: where the next batch starts.
+ */
+export async function readTranscriptLineBatch(transcriptPath: string, startOffset: number, snapshotSize: number, maxBytes: number): Promise<{ lines: ParsedTranscriptLine[]; nextOffset: number }> {
   const file = await open(transcriptPath, 'r')
   const output: ParsedTranscriptLine[] = []
   let offset = startOffset
   let remainder = Buffer.alloc(0)
   const buffer = Buffer.allocUnsafe(64 * 1024)
   try {
-    while (offset + remainder.length < snapshotSize) {
+    while (offset + remainder.length < snapshotSize && offset - startOffset < maxBytes) {
       const position = offset + remainder.length
       const length = Math.min(buffer.length, snapshotSize - position)
       const { bytesRead } = await file.read(buffer, 0, length, position)
@@ -95,9 +106,28 @@ export async function readCompleteTranscriptLines(transcriptPath: string, startO
       offset += lineStart
       remainder = data.subarray(lineStart)
     }
-    return output
+    return { lines: output, nextOffset: offset }
   } finally {
     await file.close()
+  }
+}
+
+/** Turn ownership carried through one sync's batches: seeded once from the lines committed before it. */
+type OwnershipProgress = { states: TranscriptOwnershipState; seeded: boolean }
+
+/** One sync's batches as one change: the last batch's version and project, everything any batch reset or touched. */
+function mergeChanges(earlier: RawTranscriptSyncResult, later: RawTranscriptSyncResult): RawTranscriptSyncResult {
+  if (!earlier.changed) return later
+  if (!later.changed) return earlier
+  const reset = earlier.reset || later.reset
+  return {
+    ...later,
+    ...((later.projectId ?? earlier.projectId) ? { projectId: later.projectId ?? earlier.projectId } : {}),
+    ...((earlier.previousProjectId ?? later.previousProjectId) ? { previousProjectId: earlier.previousProjectId ?? later.previousProjectId } : {}),
+    reset,
+    // The earliest batch's invalidation comes first in the transcript.
+    invalidateFromTurnId: reset ? null : (earlier.invalidateFromTurnId ?? later.invalidateFromTurnId),
+    subagentRootsChanged: Boolean(earlier.subagentRootsChanged || later.subagentRootsChanged),
   }
 }
 
@@ -116,11 +146,20 @@ export class SessionRawTranscriptCacheStore {
   private readonly subagentStore?: SessionSubagentStore
   private readonly tokenUsageStore?: TokenUsageStore
   private readonly sessionSearchStore: SessionSearchStore
+  private readonly syncBatchBytes: number
 
   constructor(
     private readonly db: DatabaseSync,
-    options: { claudeConfigDir?: string; turnMetaStore?: TurnMetaTranscriptStore; subagentStore?: SessionSubagentStore; tokenUsageStore?: TokenUsageStore } = {},
+    options: {
+      claudeConfigDir?: string
+      turnMetaStore?: TurnMetaTranscriptStore
+      subagentStore?: SessionSubagentStore
+      tokenUsageStore?: TokenUsageStore
+      /** Bytes read and committed per sync step (tests make it small to exercise many steps). */
+      syncBatchBytes?: number
+    } = {},
   ) {
+    this.syncBatchBytes = options.syncBatchBytes ?? SYNC_BATCH_BYTES
     this.projectsRoot = join(resolve(options.claudeConfigDir ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude')), 'projects')
     this.index = new TranscriptIndexStore(db)
     this.turnMetaStore = options.turnMetaStore
@@ -222,7 +261,7 @@ export class SessionRawTranscriptCacheStore {
     try {
       this.tokenUsageStore?.deleteSession(sessionId)
       this.sessionSearchStore.clearSession(sessionId)
-      for (const table of ['turn_meta_live', 'turn_meta_transcript', 'session_raw_transcript_lines', 'session_subagents', 'session_pins'])
+      for (const table of ['turn_meta_live', 'turn_meta_transcript', 'session_raw_transcript_lines', 'session_subagents', 'session_pins', 'session_settings'])
         this.db.prepare(`DELETE FROM ${table} WHERE session_id = ?`).run(sessionId)
       this.index.deleteSession(sessionId)
       this.db.exec('COMMIT')
@@ -390,18 +429,59 @@ export class SessionRawTranscriptCacheStore {
       (indexed?.transcriptPath && indexed.transcriptPath !== transcriptPath) ||
       (indexed?.fileSize === fileInfo.size && indexed.fileMtimeMs !== fileMtimeMs)
     )
-      return this.rebuildSession(sessionId, transcriptPath, fileInfo.mtimeMs, fileInfo.size)
-    return this.appendLines(sessionId, transcriptPath, checkpoint.cachedUntilByte, checkpoint.lineCount, fileInfo.mtimeMs, fileInfo.size)
+      return this.syncLines(sessionId, transcriptPath, 0, 0, fileInfo.mtimeMs, fileInfo.size, true)
+    return this.syncLines(sessionId, transcriptPath, checkpoint.cachedUntilByte, checkpoint.lineCount, fileInfo.mtimeMs, fileInfo.size, false)
   }
 
-  private async appendLines(sessionId: string, transcriptPath: string, startOffset: number, startLineNo: number, fileMtimeMs: number, snapshotSize: number): Promise<RawTranscriptSyncResult> {
-    const lines = await this.readCompleteLines(transcriptPath, startOffset, snapshotSize)
-    if (lines.length === 0) {
-      this.turnMetaStore?.syncCachedSession(sessionId)
-      if (!this.sessionSearchStore.hasIndexedSession(sessionId) && this.index.getSession(sessionId)?.transcriptPath) this.sessionSearchStore.rebuildSession(sessionId)
-      return { changed: false }
+  /**
+   * Reads and commits the transcript from `startOffset` in batches of about SYNC_BATCH_BYTES, so memory stays bounded
+   * however long the transcript is. `replace` (the file was rewritten) clears the session with the first batch. The
+   * turn-ownership state carries from batch to batch; the batches' changes merge into one.
+   */
+  private async syncLines(
+    sessionId: string,
+    transcriptPath: string,
+    startOffset: number,
+    startLineNo: number,
+    fileMtimeMs: number,
+    snapshotSize: number,
+    replace: boolean,
+  ): Promise<RawTranscriptSyncResult> {
+    let offset = startOffset
+    let lineNo = startLineNo
+    let first = true
+    const startedWithReplace = replace
+    let turnMetaSynced = false
+    let result: RawTranscriptSyncResult = { changed: false }
+    const ownership: OwnershipProgress = { states: new Map(), seeded: false }
+    for (;;) {
+      const { lines, nextOffset } = await readTranscriptLineBatch(transcriptPath, offset, snapshotSize, this.syncBatchBytes)
+      if (lines.length === 0) {
+        if (!first) {
+          // The last batch ended exactly at the batch size: nothing more came, so it still needs its turn metadata.
+          if (!turnMetaSynced) this.turnMetaStore?.syncCachedSession(sessionId, { replace: startedWithReplace })
+          break
+        }
+        if (replace) {
+          if (snapshotSize > 0) throw new Error(`no complete transcript lines for ${sessionId}`)
+          return this.commitLines(sessionId, transcriptPath, [], 0, fileMtimeMs, snapshotSize, true, ownership)
+        }
+        this.turnMetaStore?.syncCachedSession(sessionId)
+        if (!this.sessionSearchStore.hasIndexedSession(sessionId) && this.index.getSession(sessionId)?.transcriptPath) this.sessionSearchStore.rebuildSession(sessionId)
+        return { changed: false }
+      }
+      // Turn metadata rescans from its last unfinished turn, so it runs once, with the last batch: the one that did not
+      // fill a batch (no complete line follows; a line still being written may).
+      const last = nextOffset >= snapshotSize || nextOffset - offset < this.syncBatchBytes
+      result = mergeChanges(result, this.commitLines(sessionId, transcriptPath, lines, lineNo, fileMtimeMs, snapshotSize, replace, ownership, last ? { replace: startedWithReplace } : null))
+      if (last) turnMetaSynced = true
+      lineNo += lines.length
+      offset = nextOffset
+      replace = false
+      first = false
+      if (offset >= snapshotSize) break
     }
-    return this.commitLines(sessionId, transcriptPath, lines, startLineNo, fileMtimeMs, snapshotSize, false)
+    return result
   }
 
   private commitLines(
@@ -412,6 +492,9 @@ export class SessionRawTranscriptCacheStore {
     fileMtimeMs: number,
     snapshotSize: number,
     replace: boolean,
+    ownership: OwnershipProgress = { states: new Map(), seeded: false },
+    /** Turn metadata to sync with this batch (null: a later batch of the same sync does it); by default as `replace`. */
+    turnMeta: { replace: boolean } | null = { replace },
   ): RawTranscriptSyncResult {
     const priorForOwner = this.index.getSession(sessionId)
     const prior = replace ? null : priorForOwner
@@ -491,17 +574,26 @@ export class SessionRawTranscriptCacheStore {
             .all(sessionId) as Array<{ session_id: string; byte_offset: number; raw_json: string; owner_turn_id: string | null }>)
         : lines.map((line) => ({ session_id: sessionId, byte_offset: line.offset, raw_json: line.raw }))
       const previousOwners = new Map(ownershipLines.map((line) => [line.byte_offset, line.owner_turn_id ?? null]))
-      const states = replace
-        ? undefined
-        : seedTranscriptTurnOwnershipState(
-            this.db
-              .prepare(`
+      // Appending after lines committed earlier: rebuild the ownership state from them once, a few rows at a time.
+      if (!replace && !ownership.seeded && lines.length > 0) {
+        const earlier = this.db
+          .prepare(`
         SELECT session_id, byte_offset, uuid, owner_turn_id, raw_json
         FROM session_raw_transcript_lines WHERE session_id = ? AND byte_offset < ? ORDER BY byte_offset
       `)
-              .all(sessionId, lines[0]!.offset) as Array<{ session_id: string; byte_offset: number; uuid: string | null; owner_turn_id: string | null; raw_json: string }>,
-          )
-      const materialized = materializeTranscriptTurnOwnership(ownershipLines, states)
+          .iterate(sessionId, lines[0]!.offset) as Iterable<{ session_id: string; byte_offset: number; uuid: string | null; owner_turn_id: string | null; raw_json: string }>
+        let batch: Array<{ session_id: string; byte_offset: number; uuid: string | null; owner_turn_id: string | null; raw_json: string }> = []
+        for (const row of earlier) {
+          batch.push(row)
+          if (batch.length >= 1000) {
+            seedTranscriptTurnOwnershipState(batch, ownership.states)
+            batch = []
+          }
+        }
+        if (batch.length > 0) seedTranscriptTurnOwnershipState(batch, ownership.states)
+      }
+      ownership.seeded = true
+      const materialized = materializeTranscriptTurnOwnership(ownershipLines, ownership.states)
       const changedOwners = new Set<string>()
       const updateOwner = this.db.prepare(`
         UPDATE session_raw_transcript_lines SET owner_turn_id = ?
@@ -540,7 +632,7 @@ export class SessionRawTranscriptCacheStore {
         sessionKind,
         forceCurrent: priorForOwner?.transcriptPath !== undefined && priorForOwner.transcriptPath !== transcriptPath,
       })
-      this.turnMetaStore?.syncCachedSession(sessionId, { replace })
+      if (turnMeta) this.turnMetaStore?.syncCachedSession(sessionId, turnMeta)
       if (replace || !this.sessionSearchStore.hasIndexedSession(sessionId)) this.sessionSearchStore.rebuildSession(sessionId)
       else {
         const ownerByOffset = new Map(materialized.map((line) => [line.byte_offset, line.owner_turn_id]))
@@ -552,6 +644,8 @@ export class SessionRawTranscriptCacheStore {
             timestampMs: timestampMs(line.value.timestamp),
             value: line.value,
           })),
+          // Turn ownership already tracks the session's local commands, from every line synced so far.
+          ownership.states.get(sessionId)?.localCommandRoots,
         )
       }
       const invalidateFromTurnId = replace ? null : this.invalidationTurnId(sessionId, transcriptPath, changedOwners)
@@ -587,16 +681,6 @@ export class SessionRawTranscriptCacheStore {
     `)
       .get(sessionId, transcriptPath, ...owners) as { primary_user_uuid: string } | undefined
     return row?.primary_user_uuid ?? null
-  }
-
-  private async rebuildSession(sessionId: string, transcriptPath: string, fileMtimeMs: number, fileSize: number): Promise<RawTranscriptSyncResult> {
-    const lines = await this.readCompleteLines(transcriptPath, 0, fileSize)
-    if (lines.length === 0 && fileSize > 0) throw new Error(`no complete transcript lines for ${sessionId}`)
-    return this.commitLines(sessionId, transcriptPath, lines, 0, fileMtimeMs, fileSize, true)
-  }
-
-  private async readCompleteLines(transcriptPath: string, startOffset: number, snapshotSize: number): Promise<ParsedTranscriptLine[]> {
-    return readCompleteTranscriptLines(transcriptPath, startOffset, snapshotSize)
   }
 
   private async locateTranscript(sessionId: string): Promise<string> {

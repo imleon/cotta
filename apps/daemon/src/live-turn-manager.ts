@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import {
   type AskUserQuestionDecisionRequest,
@@ -7,6 +8,7 @@ import {
   type EffortLevel,
   isSlashLookingInput,
   type LiveBackgroundTask,
+  type ModelCatalogResponse,
   type ModelSelection,
   type PermissionMode,
   permissionModeSchema,
@@ -17,11 +19,11 @@ import {
   type ToolApprovalRequest,
   timelineLocalCommand,
 } from '@cotta/shared'
-import { query } from './claude-cli/query.js'
+import { attachQuery, query } from './claude-cli/query.js'
 import { resolveRunnerExecutable } from './claude-cli/runner-child.js'
-import type { PermissionResult, PermissionUpdate, Query, SDKControlGetContextUsageResponse, SDKMessage, SDKUserMessage } from './claude-cli/types.js'
+import type { PermissionResult, PermissionUpdate, Query, QueryOptions, SDKControlGetContextUsageResponse, SDKMessage, SDKUserMessage } from './claude-cli/types.js'
 import { projectPathFromId } from './claude-code-api.js'
-import type { LiveRuntimeStore } from './live-runtime-store.js'
+import type { LiveRuntimeRecord, LiveRuntimeStore } from './live-runtime-store.js'
 import type { SessionContextUsageStore } from './session-context-usage-store.js'
 import type { SettingsStore } from './settings-store.js'
 import { readSettings } from './turn-options.js'
@@ -444,12 +446,61 @@ export class LiveTurnManager {
     return options.rebuildAfterCliIdle === false ? closing.finally(() => this.clearExternalOwnerGeneration(sessionId, generation)) : closing
   }
 
-  async closeAll(): Promise<void> {
+  /**
+   * Closes every runtime. With `keepRunners` (the daemon shutting down), busy runtimes held by cotta-runner (a turn,
+   * a permission request or background tasks) are let go instead: Claude Code keeps running, and the next daemon
+   * takes them over (recoverRunnerRuntimes). An idle one closes: resuming it later costs less than a process kept.
+   */
+  async closeAll(options: { keepRunners?: boolean } = {}): Promise<void> {
     this.externalOwnerCloses.clear()
     this.externalOwnerGenerations.clear()
     this.rebuildAfterExternalOwnerGenerations.clear()
-    for (const runtime of Array.from(this.runtimes.values())) this.closeRuntime(runtime)
+    for (const runtime of Array.from(this.runtimes.values())) {
+      const busy = runtime.currentUserMessageUuid !== null || runtime.pendingToolApprovals.size > 0 || runtime.liveBackgroundTasks.length > 0
+      if (options.keepRunners && busy && runtime.query.detach && this.liveRuntimeStore) this.detachRuntime(runtime)
+      else this.closeRuntime(runtime)
+    }
     await Promise.allSettled(this.runtimeCloses.values())
+  }
+
+  private detachRuntime(runtime: SessionRuntime): void {
+    // Saved as it stands; nothing is denied or failed, since the turn goes on under the runner.
+    this.persistRuntime(runtime)
+    runtime.closed = true
+    this.clearIdleTimer(runtime)
+    if (this.runtimes.get(runtime.sessionId) === runtime) this.runtimes.delete(runtime.sessionId)
+    runtime.query.detach?.()
+  }
+
+  /**
+   * Takes over the runners a previous daemon left running (live_runtimes). A runner that is gone fails its runtime,
+   * which closes it and forgets the record; a turn it was running ends as failed.
+   */
+  recoverRunnerRuntimes(): number {
+    if (!this.liveRuntimeStore) return 0
+    let recovered = 0
+    for (const record of this.liveRuntimeStore.list()) {
+      if (this.runtimes.has(record.sessionId)) continue
+      if (!existsSync(record.socketPath)) {
+        // The runner has exited (it removes its socket); what Claude Code wrote is in the transcript.
+        console.log(`cotta-runner for session ${record.sessionId} is gone; not taking it over.`)
+        this.liveRuntimeStore.delete(record.sessionId, record.socketPath)
+        continue
+      }
+      try {
+        this.createRuntime({ projectId: record.projectId, sessionId: record.sessionId, resume: true, permissionMode: record.permissionMode, attach: record })
+        recovered++
+      } catch (error) {
+        console.error('live-runtime:recover failed', record.sessionId, error)
+        this.liveRuntimeStore.delete(record.sessionId, record.socketPath)
+      }
+    }
+    return recovered
+  }
+
+  /** The model catalog this machine cached (settings), for a runtime that is not initialized again. */
+  private cachedModelCatalog(): ModelCatalogResponse {
+    return readSettings(this.settingsStore).modelCatalog ?? { models: [] }
   }
 
   subscribe(sessionId: string, subscriber: LiveTurnSubscriber): () => void {
@@ -940,6 +991,8 @@ export class LiveTurnManager {
     permissionMode: PermissionMode
     model?: ModelSelection | DefaultTurnOption
     effort?: EffortLevel | null
+    /** A runner a previous daemon started, taken over instead of starting Claude Code. */
+    attach?: LiveRuntimeRecord
   }): SessionRuntime {
     const projectPath = projectPathFromId(input.projectId)
     if (!projectPath) throw new Error('Invalid project id')
@@ -947,44 +1000,50 @@ export class LiveTurnManager {
     const runner = claudeViaRunner ? this.runnerExecutable() : null
     // Claude Code only records the mode to restore on ExitPlanMode when it transitions into plan, so a plan
     // runtime is launched in the recorded pre-plan mode and switched to plan before it accepts any input.
-    const launchPermissionMode = (input.permissionMode === 'plan' ? this.prePlanPermissionModeReader?.(input.sessionId) : null) ?? input.permissionMode
+    const launchPermissionMode = input.attach ? input.permissionMode : ((input.permissionMode === 'plan' ? this.prePlanPermissionModeReader?.(input.sessionId) : null) ?? input.permissionMode)
     const runtimeInput = new AsyncQueue<SDKUserMessage>()
     let runtime!: SessionRuntime
-    const sdkQuery = query({
-      prompt: runtimeInput,
-      options: {
-        cwd: projectPath,
-        ...(input.resume ? { resume: input.sessionId } : { sessionId: input.sessionId }),
-        includePartialMessages: true,
-        ...(runner ? { runner } : {}),
-        permissionMode: launchPermissionMode,
-        ...(input.model ? { model: input.model } : {}),
-        ...(input.effort ? { effort: input.effort } : {}),
-        env: {
-          ...process.env,
-          ...(autoCompactPercent === undefined ? {} : { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: String(autoCompactPercent) }),
+    const canUseTool: NonNullable<QueryOptions['canUseTool']> = (toolName, toolInput, options) => {
+      this.logQuestion(input.sessionId, { requestId: options.requestId, toolUseID: options.toolUseID, toolName }, 'can_use_tool', 'sdk_request')
+      const suggestions = toolName === 'ExitPlanMode' ? [] : (options.suggestions?.slice(0, 1) ?? [])
+      return this.requestPermission(
+        runtime,
+        {
+          requestId: options.requestId,
+          toolUseID: options.toolUseID,
+          toolName,
+          input: toolInput,
+          ...(options.title ? { title: options.title } : {}),
+          ...(options.displayName ? { displayName: options.displayName } : {}),
+          ...(options.description ? { description: options.description } : {}),
+          ...(suggestions.length > 0 ? { suggestions } : {}),
         },
-        allowDangerouslySkipPermissions: true,
-        canUseTool: (toolName, toolInput, options) => {
-          this.logQuestion(input.sessionId, { requestId: options.requestId, toolUseID: options.toolUseID, toolName }, 'can_use_tool', 'sdk_request')
-          const suggestions = toolName === 'ExitPlanMode' ? [] : (options.suggestions?.slice(0, 1) ?? [])
-          return this.requestPermission(
-            runtime,
-            {
-              requestId: options.requestId,
-              toolUseID: options.toolUseID,
-              toolName,
-              input: toolInput,
-              ...(options.title ? { title: options.title } : {}),
-              ...(options.displayName ? { displayName: options.displayName } : {}),
-              ...(options.description ? { description: options.description } : {}),
-              ...(suggestions.length > 0 ? { suggestions } : {}),
+        options.signal,
+      )
+    }
+    const sdkQuery = input.attach
+      ? attachQuery({
+          prompt: runtimeInput,
+          options: { socketPath: input.attach.socketPath, claudePid: input.attach.claudePid, modelCatalog: this.cachedModelCatalog(), canUseTool },
+        })
+      : query({
+          prompt: runtimeInput,
+          options: {
+            cwd: projectPath,
+            ...(input.resume ? { resume: input.sessionId } : { sessionId: input.sessionId }),
+            includePartialMessages: true,
+            ...(runner ? { runner } : {}),
+            permissionMode: launchPermissionMode,
+            ...(input.model ? { model: input.model } : {}),
+            ...(input.effort ? { effort: input.effort } : {}),
+            env: {
+              ...process.env,
+              ...(autoCompactPercent === undefined ? {} : { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: String(autoCompactPercent) }),
             },
-            options.signal,
-          )
-        },
-      },
-    })
+            allowDangerouslySkipPermissions: true,
+            canUseTool,
+          },
+        })
     runtime = {
       projectId: input.projectId,
       sessionId: input.sessionId,
@@ -1006,7 +1065,13 @@ export class LiveTurnManager {
       contextUsageRefresh: null,
       closed: false,
       idleTimer: null,
-      startedAtMs: Date.now(),
+      startedAtMs: input.attach?.startedAtMs ?? Date.now(),
+    }
+    if (input.attach) {
+      // What the previous daemon knew; the runner's replay brings back what Claude Code said since.
+      runtime.currentUserMessageUuid = input.attach.currentUserMessageUuid
+      runtime.slashSubmissionUuid = input.attach.slashSubmissionUuid
+      runtime.liveBackgroundTasks = input.attach.backgroundTasks as LiveBackgroundTask[]
     }
     runtime.ready = sdkQuery
       .initializationResult()
@@ -1025,6 +1090,7 @@ export class LiveTurnManager {
         throw error
       })
     this.runtimes.set(input.sessionId, runtime)
+    if (runtime.currentUserMessageUuid) this.setRunState(runtime, { phase: 'running', activeUserMessageUuid: runtime.currentUserMessageUuid, lastTurn: null })
     this.persistRuntime(runtime)
     this.signalRuntimeChange(runtime)
     this.scheduleIdleClose(runtime)

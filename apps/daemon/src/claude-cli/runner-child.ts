@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { existsSync, mkdirSync, rmSync } from 'node:fs'
@@ -46,6 +46,19 @@ export function runnerSocketDirectory(): string {
 
 type RunnerExit = { code?: number; signal?: string | number }
 
+let systemdScope: boolean | undefined
+/**
+ * Under a systemd service, restarting the unit stops every process in its control group; the runner moves to a scope
+ * of its own (as the updater does) so it outlives the daemon.
+ */
+function inSystemdService(): boolean {
+  if (process.platform !== 'linux' || !process.env.INVOCATION_ID) return false
+  systemdScope ??= spawnSync('systemd-run', ['--user', '--scope', '--quiet', 'true'], { stdio: 'ignore', timeout: 5_000 }).status === 0
+  return systemdScope
+}
+
+export type RunnerLaunch = { runner: string; command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv; socketDirectory?: string }
+
 /**
  * Claude Code started by cotta-runner and reached over its socket (apps/runner/PROTOCOL.md), presented as a child
  * process: stdout carries the runner's numbered lines (acknowledged once handed on), stdin becomes `I` lines.
@@ -63,12 +76,17 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
   private ackedSeq = 0
   private exit: RunnerExit | null = null
   private finished = false
+  private detached = false
 
-  constructor(runner: string, command: string, args: string[], options: { cwd?: string; env: NodeJS.ProcessEnv; socketDirectory?: string }) {
+  /** Starts Claude Code under a new runner, or (with a socket path) takes over a runner a previous daemon started. */
+  constructor(target: RunnerLaunch | { attach: string }) {
     super()
-    const directory = options.socketDirectory ?? runnerSocketDirectory()
-    mkdirSync(directory, { recursive: true, mode: 0o700 })
-    this.socketPath = join(directory, `${randomBytes(6).toString('base64url')}.sock`)
+    if ('attach' in target) this.socketPath = target.attach
+    else {
+      const directory = target.socketDirectory ?? runnerSocketDirectory()
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
+      this.socketPath = join(directory, `${randomBytes(6).toString('base64url')}.sock`)
+    }
     let pending = ''
     this.stdin = new Writable({
       write: (chunk: Buffer | string, _encoding, callback) => {
@@ -88,16 +106,32 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
         this.flushed(callback)
       },
     })
-    const runnerArgs = ['claude', '--socket', this.socketPath, ...(options.cwd ? ['--cwd', options.cwd] : []), '--', command, ...args]
+    if ('attach' in target) {
+      this.connect(Date.now(), false)
+      return
+    }
+    const runnerArgs = ['claude', '--socket', this.socketPath, ...(target.cwd ? ['--cwd', target.cwd] : []), '--', target.command, ...target.args]
     // The runner calls setsid() itself; detached and no shared stdio so it outlives this process.
-    const process_ = spawn(runner, runnerArgs, { env: options.env, stdio: 'ignore', detached: true })
+    const [file, args] = inSystemdService() ? ['systemd-run', ['--user', '--scope', '--quiet', target.runner, ...runnerArgs]] : [target.runner, runnerArgs]
+    const process_ = spawn(file, args, { env: target.env, stdio: 'ignore', detached: true })
     process_.unref()
     process_.once('error', (error) => this.fail(`Unable to run cotta-runner: ${error.message}`))
     process_.once('exit', (code, signal) => {
       // The runner exits on its own only after the client has acknowledged everything; earlier means it failed to start.
       if (!this.socket && !this.finished) this.fail(`cotta-runner exited before it accepted a connection (${signal ?? code}).`)
     })
-    this.connect(Date.now())
+    this.connect(Date.now(), true)
+  }
+
+  /**
+   * Lets go of the runner without stopping Claude Code: the connection closes, unacknowledged lines stay with the
+   * runner for the next daemon, and this child never reports an exit.
+   */
+  detach(): void {
+    if (this.finished) return
+    this.detached = true
+    this.finished = true
+    this.socket?.destroy()
   }
 
   get pid(): number | undefined {
@@ -111,14 +145,15 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
     return true
   }
 
-  private connect(startedAt: number): void {
+  private connect(startedAt: number, retry: boolean): void {
     if (this.finished) return
     const socket = connect(this.socketPath)
     socket.once('error', (error: NodeJS.ErrnoException) => {
       socket.destroy()
       if (this.socket === socket) return this.lost(error.message)
-      if ((error.code === 'ENOENT' || error.code === 'ECONNREFUSED') && Date.now() - startedAt < CONNECT_TIMEOUT_MS) {
-        setTimeout(() => this.connect(startedAt), CONNECT_RETRY_MS)
+      // A runner just started may not listen yet; one left by a previous daemon either answers or is gone.
+      if (retry && (error.code === 'ENOENT' || error.code === 'ECONNREFUSED') && Date.now() - startedAt < CONNECT_TIMEOUT_MS) {
+        setTimeout(() => this.connect(startedAt, retry), CONNECT_RETRY_MS)
         return
       }
       this.fail(`Unable to reach cotta-runner at ${this.socketPath}: ${error.message}`)
@@ -127,7 +162,11 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
       this.socket = socket
       socket.on('data', (chunk: Buffer) => this.receive(chunk))
       // After the exit, the runner closing the connection means it is done with its log.
-      socket.once('close', () => (this.finished ? this.removeLog() : this.lost('connection closed')))
+      socket.once('close', () => {
+        if (this.detached) return
+        if (this.finished) this.removeLog()
+        else this.lost('connection closed')
+      })
     })
   }
 
@@ -149,6 +188,7 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
   private line(line: Buffer): void {
     const kind = line.length >= 1 ? String.fromCharCode(line[0] as number) : ''
     const body = line.subarray(2)
+    if (this.detached) return
     if (kind === 'H') {
       const hello = JSON.parse(body.toString('utf8')) as { runner?: string; protocol?: number; pid?: number }
       if (hello.runner !== 'cotta-runner' || hello.protocol !== RUNNER_PROTOCOL) {

@@ -1,13 +1,18 @@
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Query, SDKMessage, SDKUserMessage } from './claude-cli/types.js'
 
-const { queryMock, statMock } = vi.hoisted(() => ({
+const { queryMock, attachQueryMock, statMock } = vi.hoisted(() => ({
   queryMock: vi.fn(),
+  attachQueryMock: vi.fn(),
   statMock: vi.fn().mockResolvedValue({ isDirectory: () => true }),
 }))
 
 vi.mock('./claude-cli/query.js', () => ({
   query: queryMock,
+  attachQuery: attachQueryMock,
 }))
 vi.mock('node:fs/promises', () => ({ stat: statMock }))
 
@@ -229,6 +234,76 @@ describe('LiveTurnManager', () => {
       await manager.closeAll()
     }
     expect(deleted).toEqual(['/runners/a.sock'])
+  })
+
+  it('lets runner-held runtimes go on shutdown and takes them over on the next start', async () => {
+    const records = new Map<string, Record<string, unknown>>()
+    const deleted: string[] = []
+    const store = {
+      save: (record: { sessionId: string }) => records.set(record.sessionId, record),
+      delete: (sessionId: string) => {
+        deleted.push(sessionId)
+        records.delete(sessionId)
+      },
+      list: () => [...records.values()],
+    }
+    const detach = vi.fn()
+    // Takeover skips a runner whose socket is gone; this one is "still listening".
+    const socket = join(mkdtempSync(join(tmpdir(), 'runner-')), 'a.sock')
+    writeFileSync(socket, '')
+    queryMock.mockImplementation(({ prompt }: { prompt: AsyncIterable<SDKUserMessage> }) =>
+      queryFromGenerator(
+        (async function* () {
+          for await (const _message of prompt) await new Promise(() => {})
+        })(),
+        { runnerSocket: socket, pid: 77, detach } as Partial<Query>,
+      ),
+    )
+    const projectId = Buffer.from('/repo/a').toString('base64url')
+    const first = new LiveTurnManager(undefined, undefined, undefined, undefined, undefined, undefined, store as never)
+    await first.startTurn({ projectId, sessionId: 'session-1', resume: false, text: 'hello', userMessageUuid: 'user-1', permissionMode: 'default' })
+    await first.closeAll({ keepRunners: true })
+    expect(detach).toHaveBeenCalledOnce()
+    expect(deleted).toEqual([])
+    expect(records.get('session-1')).toMatchObject({ socketPath: socket, currentUserMessageUuid: 'user-1' })
+
+    // An idle runner-held runtime is closed on shutdown, not kept.
+    const idleDetach = vi.fn()
+    const idleClose = vi.fn()
+    queryMock.mockImplementationOnce(() => queryFromGenerator((async function* () {})(), { runnerSocket: socket, pid: 78, detach: idleDetach, close: idleClose } as Partial<Query>))
+    const idle = new LiveTurnManager(undefined, undefined, undefined, undefined, undefined, undefined, { ...store, save: () => {}, delete: () => {} } as never)
+    await idle.ensureRuntime({ projectId, sessionId: 'session-idle', permissionMode: 'default' })
+    await idle.closeAll({ keepRunners: true })
+    expect(idleDetach).not.toHaveBeenCalled()
+    expect(idleClose).toHaveBeenCalled()
+
+    let finish!: () => void
+    attachQueryMock.mockImplementation(({ options }: { options: { socketPath: string; claudePid: number } }) => {
+      expect(options).toMatchObject({ socketPath: socket, claudePid: 77 })
+      return queryFromGenerator(
+        (async function* () {
+          await new Promise<void>((resolve) => {
+            finish = resolve
+          })
+          yield { type: 'result', subtype: 'success' } as SDKMessage
+        })(),
+        { runnerSocket: socket, pid: 77 } as Partial<Query>,
+      )
+    })
+    records.set('session-gone', { ...records.get('session-1'), sessionId: 'session-gone', socketPath: join(tmpdir(), 'no-such-runner.sock') })
+    const second = new LiveTurnManager(undefined, undefined, undefined, undefined, undefined, undefined, store as never)
+    try {
+      expect(second.recoverRunnerRuntimes()).toBe(1)
+      expect(deleted).toEqual(['session-gone'])
+      expect(second.sessionRunState('session-1')).toMatchObject({ phase: 'running', activeUserMessageUuid: 'user-1' })
+      // Taking over starts no Claude Code (the two calls are the busy and the idle runtime above).
+      expect(queryMock).toHaveBeenCalledTimes(2)
+      finish()
+      await vi.waitFor(() => expect(second.sessionRunState('session-1')).toMatchObject({ phase: 'idle', lastTurn: { id: 'user-1', outcome: 'success' } }))
+    } finally {
+      await second.closeAll()
+    }
+    expect(deleted).toEqual(['session-gone', 'session-1'])
   })
 
   it('returns the SDK initialization result after ensuring runtime', async () => {

@@ -41,7 +41,7 @@ describe.skipIf(!runner)('RunnerChild', { timeout: 20_000 }, () => {
   })
 
   const start = () => {
-    const child = new RunnerChild(runner as string, process.execPath, [script], { cwd: directory, env: process.env, socketDirectory: join(directory, 's') })
+    const child = new RunnerChild({ runner: runner as string, command: process.execPath, args: [script], cwd: directory, env: process.env, socketDirectory: join(directory, 's') })
     children.push(child)
     return child
   }
@@ -81,12 +81,43 @@ describe.skipIf(!runner)('RunnerChild', { timeout: 20_000 }, () => {
   })
 
   it('reports a runner that cannot start the command', async () => {
-    const child = new RunnerChild(runner as string, join(directory, 'missing'), [], { env: process.env, socketDirectory: join(directory, 's') })
+    const child = new RunnerChild({ runner: runner as string, command: join(directory, 'missing'), args: [], env: process.env, socketDirectory: join(directory, 's') })
     const outcome = await new Promise<string>((resolve) => {
       child.once('error', (error: Error) => resolve(`error: ${error.message}`))
       child.once('exit', (code, signal) => resolve(`exit: ${signal ?? code}`))
     })
     expect(outcome).toMatch(/^(error|exit):/)
+  })
+
+  it('detaches without stopping Claude Code, and a new client gets the unacknowledged lines again', async () => {
+    const first = start()
+    const firstTransport = new CliTransport(first, { processGroup: true })
+    await firstTransport.request({ subtype: 'initialize' })
+    const firstMessages = firstTransport[Symbol.asyncIterator]()
+    await firstTransport.write({ type: 'user', message: 'before restart' })
+    expect((await firstMessages.next()).value).toMatchObject({ echo: 'before restart' })
+    const pid = first.pid
+    // The message was handed on but not acknowledged (no next() yet): it is replayed to the next client.
+    first.detach()
+    expect(() => process.kill(pid as number, 0)).not.toThrow()
+
+    const second = new RunnerChild({ attach: first.socketPath })
+    children.push(second)
+    const secondTransport = new CliTransport(second, { processGroup: true })
+    const secondMessages = secondTransport[Symbol.asyncIterator]()
+    expect((await secondMessages.next()).value).toMatchObject({ echo: 'before restart' })
+    expect(second.pid).toBe(pid)
+    await secondTransport.write({ type: 'user', message: 'after restart' })
+    expect((await secondMessages.next()).value).toMatchObject({ echo: 'after restart' })
+    const exited = new Promise((resolve) => second.once('exit', (code) => resolve(code)))
+    second.stdin.end()
+    expect(await exited).toBe(3)
+  })
+
+  it('reports a runner that is gone when attaching', async () => {
+    const child = new RunnerChild({ attach: join(directory, 'gone.sock') })
+    const error = await new Promise<Error>((resolve) => child.once('error', resolve))
+    expect(error.message).toContain('Unable to reach cotta-runner')
   })
 
   it('removes the runner log once done', async () => {

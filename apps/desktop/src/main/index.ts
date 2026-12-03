@@ -20,7 +20,8 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'cotta', privileges: { standard:
 
 // The installed app and a development checkout keep separate data (client key, known machines): they usually talk
 // to different daemons, and the installed one must not inherit a development daemon's identity.
-app.setName('Cotta')
+// A development build calls itself Cotta Dev (menus, Dock badge) so it is not mistaken for the installed app.
+app.setName(app.isPackaged ? 'Cotta' : 'Cotta Dev')
 app.setPath('userData', join(app.getPath('appData'), app.isPackaged ? 'Cotta' : 'Cotta Dev'))
 
 const devServerUrl = process.env.ELECTRON_RENDERER_URL
@@ -161,6 +162,7 @@ function createWindow(): void {
 }
 
 app.whenReady().then(() => {
+  if (!app.isPackaged) app.dock?.setBadge('DEV')
   protocol.handle('cotta', handleAppRequest)
   ipcMain.handle('machines:list', () => machines.list())
   ipcMain.handle('machines:action', (_event, id: string, action: MachineAction) => machines.get(String(id))?.act(action))

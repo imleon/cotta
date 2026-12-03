@@ -58,7 +58,7 @@ describe('TurnOptionsStore', () => {
     options.setSessionTurnOptions('session', { permissionMode: 'plan' }, 100)
     expect(options.timelineVersion('project', 'session')).toBe('turn-options=100:plan::')
 
-    db.prepare('UPDATE session_index SET context_usage_json = ?, context_usage_updated_at_ms = ?, updated_at_ms = ? WHERE session_id = ?').run(
+    db.prepare('UPDATE session_settings SET context_usage_json = ?, context_usage_updated_at_ms = ?, updated_at_ms = ? WHERE session_id = ?').run(
       '{"categories":[],"totalTokens":10,"autoCompactThreshold":null,"maxTokens":200,"percentage":5}',
       200,
       200,

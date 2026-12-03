@@ -210,7 +210,7 @@ async function statusJson(): Promise<number> {
 /** Direct connections, for `status --json`: where they listen and the certificate clients pin; null when off. */
 async function directStatus(): Promise<{ address: string; url: string | null; certificateFingerprint: string; error: string | null } | null> {
   const [{ createCottaDatabase }, { SqliteSettingsStore }, listener] = await Promise.all([import('./database.js'), import('./settings-store.js'), import('./direct-listener.js')])
-  const db = createCottaDatabase()
+  const db = createCottaDatabase(undefined, { cache: false })
   try {
     const settings = new SqliteSettingsStore(db)
     const config = listener.readDirectConfig(settings)

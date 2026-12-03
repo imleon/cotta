@@ -222,7 +222,7 @@ export class SessionRawTranscriptCacheStore {
     try {
       this.tokenUsageStore?.deleteSession(sessionId)
       this.sessionSearchStore.clearSession(sessionId)
-      for (const table of ['turn_meta_live', 'turn_meta_transcript', 'session_raw_transcript_lines', 'session_subagents', 'session_pins'])
+      for (const table of ['turn_meta_live', 'turn_meta_transcript', 'session_raw_transcript_lines', 'session_subagents', 'session_pins', 'session_settings'])
         this.db.prepare(`DELETE FROM ${table} WHERE session_id = ?`).run(sessionId)
       this.index.deleteSession(sessionId)
       this.db.exec('COMMIT')

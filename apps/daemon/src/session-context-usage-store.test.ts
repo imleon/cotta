@@ -29,15 +29,17 @@ describe('SessionContextUsageStore', () => {
       1,
     )
     expect(context.store.getContextUsage('session')).toMatchObject({ model: 'claude-sonnet-5', categories: [{ name: 'Messages', tokens: 10, kind: 'used' }], totalTokens: 10, percentage: 5 })
-    expect(context.db.prepare('SELECT session_id FROM session_index WHERE session_id = ?').get('session')).toEqual({ session_id: 'session' })
+    // Kept with Cotta's own state, not in the transcript cache.
+    expect(context.db.prepare('SELECT session_id FROM session_settings WHERE session_id = ?').get('session')).toEqual({ session_id: 'session' })
+    expect(context.db.prepare('SELECT session_id FROM session_index WHERE session_id = ?').get('session')).toBeUndefined()
 
     context.db
-      .prepare(`UPDATE session_index SET context_usage_json = ?, updated_at_ms = ? WHERE session_id = ?`)
+      .prepare(`UPDATE session_settings SET context_usage_json = ?, updated_at_ms = ? WHERE session_id = ?`)
       .run(JSON.stringify({ categories: [{ name: 'Messages', tokens: 20 }], totalTokens: 20, autoCompactThreshold: null, maxTokens: 200, percentage: 10 }), 100, 'session')
     expect(context.store.getContextUsage('session')).toBeNull()
 
     context.store.setContextUsage('session', { model: null, categories: [], totalTokens: 30, autoCompactThreshold: null, maxTokens: 200, percentage: 15, updatedAtMs: 2 }, 2)
-    expect(context.db.prepare('SELECT updated_at_ms FROM session_index WHERE session_id = ?').get('session')).toEqual({ updated_at_ms: 100 })
+    expect(context.db.prepare('SELECT updated_at_ms FROM session_settings WHERE session_id = ?').get('session')).toEqual({ updated_at_ms: 2 })
 
     context.store.setContextUsage('session', { model: null, categories: [], totalTokens: 30, autoCompactThreshold: null, maxTokens: 200, percentage: 15, updatedAtMs: 0 }, 0)
     expect(context.store.getContextUsage('session')).toEqual({ model: null, categories: [], totalTokens: 30, autoCompactThreshold: null, maxTokens: 200, percentage: 15, updatedAtMs: 2 })

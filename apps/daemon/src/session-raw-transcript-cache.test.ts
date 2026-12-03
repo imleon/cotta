@@ -309,8 +309,8 @@ describe('SessionRawTranscriptCacheStore', () => {
     await writeFile(path, first)
     await store.ensureSessionCached('session')
     db.exec(`
-      CREATE TABLE owner_update_log (id INTEGER PRIMARY KEY);
-      CREATE TRIGGER log_old_owner_update
+      CREATE TEMP TABLE owner_update_log (id INTEGER PRIMARY KEY);
+      CREATE TEMP TRIGGER log_old_owner_update
       BEFORE UPDATE OF owner_turn_id ON session_raw_transcript_lines
       WHEN old.session_id = 'session' AND old.byte_offset < ${Buffer.byteLength(first)}
       BEGIN

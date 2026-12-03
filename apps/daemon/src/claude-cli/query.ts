@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import type { ModelCatalogResponse } from '@cotta/shared'
 import { claudeProcessEnv, resolveClaudeExecutable } from './executable.js'
+import { type ClaudeChild, RunnerChild } from './runner-child.js'
 import { CliTransport } from './transport.js'
 import type { Query, QueryOptions, SDKControlGetContextUsageResponse, SDKUserMessage } from './types.js'
 
@@ -31,8 +32,11 @@ export function claudeArguments(options: QueryOptions): string[] {
 /** Persistent print-mode CLI; result frames end turns, never the input stream. */
 export function query({ prompt, options }: { prompt: AsyncIterable<SDKUserMessage>; options: QueryOptions }): Query {
   const args = claudeArguments(options)
-  const env = claudeProcessEnv(options.env)
-  const child = spawn(resolveClaudeExecutable(), args, { cwd: options.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' })
+  // Through cotta-runner, Claude Code also reports its state, which a daemon reconnecting to it later relies on.
+  const env = claudeProcessEnv(options.runner ? { ...options.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' } : options.env)
+  const child: ClaudeChild = options.runner
+    ? new RunnerChild(options.runner, resolveClaudeExecutable(), args, { cwd: options.cwd, env })
+    : spawn(resolveClaudeExecutable(), args, { cwd: options.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' })
   const transport = new CliTransport(child, {
     canUseTool: options.canUseTool,
     processGroup: process.platform !== 'win32',
@@ -40,8 +44,10 @@ export function query({ prompt, options }: { prompt: AsyncIterable<SDKUserMessag
       .filter(([key]) => /token|secret|password|api.?key/i.test(key))
       .map(([, value]) => value ?? ''),
   })
-  // Register synchronously; an error or close request does not prove the child exited.
+  // Register as soon as the pid is known (at once, or when the runner reports it); an error or close request does
+  // not prove the child exited.
   if (child.pid !== undefined) ownedProcesses.set(child.pid, transport)
+  else child.once('spawn', () => child.pid !== undefined && ownedProcesses.set(child.pid, transport))
   child.once('exit', () => {
     if (child.pid !== undefined) ownedProcesses.delete(child.pid)
   })
@@ -95,7 +101,9 @@ export function query({ prompt, options }: { prompt: AsyncIterable<SDKUserMessag
     }
   })()
   return {
-    pid: child.pid,
+    get pid() {
+      return child.pid
+    },
     initializationResult: () => initialized,
     interrupt: async () => {
       await initialized

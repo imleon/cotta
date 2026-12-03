@@ -342,8 +342,37 @@ function MachineTab({ machine }: { machine: WorkbenchMachine }) {
           </p>
         </div>
       </div>
+      {settings.data ? <RunnerSetting enabled={settings.data.settings.claudeViaRunner === true} /> : null}
       {machineVersion ? <MachineUpdate target={machineVersion} /> : null}
       {settings.data ? <MachineBuildInfo timeZone={settings.data.settings.timeZone} /> : null}
     </section>
+  )
+}
+
+/** This machine's own (experimental): start Claude Code under cotta-runner; applies to sessions started afterwards. */
+function RunnerSetting({ enabled }: { enabled: boolean }) {
+  const api = useMachineApi()
+  const queryClient = useQueryClient()
+  const [saving, setSaving] = useState(false)
+  const toggle = async () => {
+    setSaving(true)
+    try {
+      queryClient.setQueryData(['settings'], await api.saveSettings({ claudeViaRunner: !enabled }))
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <form className="settings-row" onSubmit={(event) => event.preventDefault()}>
+      <div className="settings-card-copy">
+        <h3>Run Claude Code through cotta-runner</h3>
+        <p className="muted">Experimental. Sessions started after the change use it.</p>
+      </div>
+      <div className="settings-card-controls">
+        <button type="button" className="settings-switch" role="switch" aria-label="Run Claude Code through cotta-runner" aria-checked={enabled} disabled={saving} onClick={() => void toggle()}>
+          <span className="settings-switch-thumb" />
+        </button>
+      </div>
+    </form>
   )
 }

@@ -1,6 +1,6 @@
-import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { COMPOSER_TURN_BODY_MAX_BYTES } from '@cotta/shared'
+import type { ClaudeChild } from './runner-child.js'
 import type { CanUseToolOptions, PermissionResult, PermissionUpdate, SDKMessage } from './types.js'
 
 // Must exceed COMPOSER_TURN_BODY_MAX_BYTES (20 MiB decoded images -> ~26.7 MiB base64 + JSON envelope).
@@ -39,7 +39,7 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
   readonly closed: Promise<void>
 
   constructor(
-    readonly child: ChildProcessWithoutNullStreams,
+    readonly child: ClaudeChild,
     private readonly options: TransportOptions = {},
   ) {
     let resolveClosed!: () => void

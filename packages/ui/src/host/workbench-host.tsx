@@ -56,6 +56,8 @@ export type WorkbenchHost = {
   terminal: boolean
   /** The newest Cotta release (this app's, or a later one published), which machines are offered; absent where the host cannot update them. */
   machineVersion?: string
+  /** Asks again for the newest release now (Settings opened), updating `machineVersion`. */
+  checkMachineVersion?: () => void
   /** The user's Cotta account; absent where the host has none (the transitional web app). */
   account?: HostAccount
 }

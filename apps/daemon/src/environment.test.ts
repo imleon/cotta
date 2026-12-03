@@ -9,6 +9,7 @@ import {
   detectEnvironment,
   loadEnvironmentAtStart,
   loginEnvironment,
+  loginSessionEnvironment,
   mergePath,
   probeShellEnvironment,
   probeShellPath,
@@ -173,5 +174,50 @@ describe('detected environment', () => {
       LANG: 'en_US.UTF-8',
       LC_ALL: 'C',
     })
+  })
+})
+
+describe('login session environment (what Claude Code starts with)', () => {
+  const daemon = {
+    HOME: '/home/u',
+    USER: 'u',
+    LANG: 'en_US.UTF-8',
+    PATH: '/opt/cotta/node/bin:/usr/bin:/bin',
+    XDG_RUNTIME_DIR: '/run/user/1000',
+    DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
+    INVOCATION_ID: 'abc',
+    JOURNAL_STREAM: '8:1',
+    XPC_SERVICE_NAME: 'io.cotta.daemon',
+    COTTA_INSTALL_ROOT: '/home/u/.cotta/current',
+    PORT: '3000',
+  }
+
+  it("is a fresh login with the user's shell setup, and nothing of the daemon's process", () => {
+    const detected = {
+      version: 2 as const,
+      shell: '/bin/zsh',
+      path: '/home/u/.nvm/bin:/usr/bin:/bin',
+      env: { HTTPS_PROXY: 'http://proxy:1', ANTHROPIC_BASE_URL: 'https://gw' },
+      detectedAt: '2026-12-03T00:00:00Z',
+    }
+    expect(loginSessionEnvironment(detected, daemon)).toEqual({
+      HOME: '/home/u',
+      USER: 'u',
+      LOGNAME: 'u',
+      SHELL: '/bin/zsh',
+      LANG: 'en_US.UTF-8',
+      XDG_RUNTIME_DIR: '/run/user/1000',
+      DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
+      HTTPS_PROXY: 'http://proxy:1',
+      ANTHROPIC_BASE_URL: 'https://gw',
+      PATH: '/home/u/.nvm/bin:/usr/bin:/bin:/usr/local/bin:/usr/sbin:/sbin',
+    })
+  })
+
+  it("keeps the daemon's PATH when no environment was ever detected", () => {
+    const env = loginSessionEnvironment(null, daemon)
+    expect(env.PATH).toBe(daemon.PATH)
+    expect(env).not.toHaveProperty('INVOCATION_ID')
+    expect(env).not.toHaveProperty('COTTA_INSTALL_ROOT')
   })
 })

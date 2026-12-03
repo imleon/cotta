@@ -1022,10 +1022,7 @@ export class LiveTurnManager {
             permissionMode: launchPermissionMode,
             ...(input.model ? { model: input.model } : {}),
             ...(input.effort ? { effort: input.effort } : {}),
-            env: {
-              ...process.env,
-              ...(autoCompactPercent === undefined ? {} : { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: String(autoCompactPercent) }),
-            },
+            ...(autoCompactPercent === undefined ? {} : { env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: String(autoCompactPercent) } }),
             allowDangerouslySkipPermissions: true,
             canUseTool,
           },

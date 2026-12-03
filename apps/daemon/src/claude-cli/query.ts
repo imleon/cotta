@@ -1,4 +1,5 @@
 import type { ModelCatalogResponse } from '@cotta/shared'
+import { loginSessionEnvironment } from '../environment.js'
 import { claudeProcessEnv, resolveClaudeExecutable } from './executable.js'
 import { type ClaudeChild, RunnerChild, resolveRunnerExecutable } from './runner-child.js'
 import { CliTransport } from './transport.js'
@@ -32,8 +33,9 @@ export function claudeArguments(options: QueryOptions): string[] {
 export function query({ prompt, options }: { prompt: AsyncIterable<SDKUserMessage>; options: QueryOptions }): Query {
   const args = claudeArguments(options)
   // Claude Code reports its state, which a daemon reconnecting to it later relies on.
-  // Without an env of its own, Claude Code gets the daemon's (PATH, HOME, XDG_RUNTIME_DIR for systemd-run, …).
-  const env = claudeProcessEnv({ ...(options.env ?? process.env), CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' })
+  // A fresh login's environment, as if the user had started Claude Code in a terminal; never the daemon's own. The
+  // caller adds only what this session needs (a provider for the model catalog, the auto-compact level).
+  const env = claudeProcessEnv({ ...loginSessionEnvironment(), ...options.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' })
   // Always under cotta-runner, which holds Claude Code's pipes so it outlives daemon restarts.
   const runner = resolveRunnerExecutable()
   if (!runner) throw new Error('cotta-runner was not found (bin/cotta-runner next to the daemon, or COTTA_RUNNER_PATH).')

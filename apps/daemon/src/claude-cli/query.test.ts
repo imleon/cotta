@@ -224,7 +224,8 @@ describe('persistent CLI query', () => {
       '--allow-dangerously-skip-permissions',
     ])
     expect(options.cwd).toBe('/project')
-    expect(options.env).toEqual({
+    // On top of a login's environment (environment.test.ts): what the caller passed, minus the host's identity.
+    expect(options.env).toMatchObject({
       PATH: '/bin',
       ANTHROPIC_BASE_URL: 'https://provider.example',
       ANTHROPIC_AUTH_TOKEN: 'secret',
@@ -233,20 +234,30 @@ describe('persistent CLI query', () => {
       CLAUDE_CODE_ENABLE_TODO_TOOLS: '1',
       CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1',
     })
+    expect(options.env).not.toHaveProperty('CLAUDECODE')
+    expect(options.env).not.toHaveProperty('CLAUDE_AGENT_SDK_VERSION')
     expect(args).not.toContain('--dangerously-skip-permissions')
     expect(args).not.toContain('--bare')
     expect(args).not.toContain('--system-prompt')
   })
 
-  it("passes the daemon's own environment when the caller gives none", async () => {
+  it("starts Claude Code from a login's environment, never the daemon's own process environment", async () => {
     await fakeCli()
-    const runtime = query({ prompt: (async function* () {})(), options: { cwd: '/tmp' } })
-    queries.push(runtime)
-    await runtime.initializationResult()
-    const env = spawnMock.mock.calls[0]?.[2].env as NodeJS.ProcessEnv
-    expect(env.PATH).toBe(process.env.PATH)
-    expect(env.HOME).toBe(process.env.HOME)
-    expect(env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS).toBe('1')
+    process.env.COTTA_TEST_DAEMON_ONLY = 'daemon'
+    process.env.INVOCATION_ID = 'service'
+    try {
+      const runtime = query({ prompt: (async function* () {})(), options: { cwd: '/tmp', env: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '80' } } })
+      queries.push(runtime)
+      await runtime.initializationResult()
+      const env = spawnMock.mock.calls[0]?.[2].env as NodeJS.ProcessEnv
+      expect(env).toMatchObject({ HOME: expect.any(String), USER: expect.any(String), SHELL: expect.any(String), PATH: expect.any(String) })
+      expect(env).toMatchObject({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '80', CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1', CLAUDE_CODE_ENTRYPOINT: 'cotta' })
+      expect(env).not.toHaveProperty('COTTA_TEST_DAEMON_ONLY')
+      expect(env).not.toHaveProperty('INVOCATION_ID')
+    } finally {
+      delete process.env.COTTA_TEST_DAEMON_ONLY
+      delete process.env.INVOCATION_ID
+    }
   })
 
   it('rejects contradictory new/resume identities rather than choosing one', () => {

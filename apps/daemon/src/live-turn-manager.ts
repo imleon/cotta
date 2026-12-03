@@ -18,6 +18,7 @@ import {
   timelineLocalCommand,
 } from '@cotta/shared'
 import { query } from './claude-cli/query.js'
+import { resolveRunnerExecutable } from './claude-cli/runner-child.js'
 import type { PermissionResult, PermissionUpdate, Query, SDKControlGetContextUsageResponse, SDKMessage, SDKUserMessage } from './claude-cli/types.js'
 import { projectPathFromId } from './claude-code-api.js'
 import type { SessionContextUsageStore } from './session-context-usage-store.js'
@@ -202,6 +203,17 @@ export class LiveTurnManager {
     private readonly externalOwnershipReader?: (sessionId: string) => unknown | null,
     private readonly prePlanPermissionModeReader?: (sessionId: string) => PermissionMode | null,
   ) {}
+
+  private runnerPath: string | null | undefined
+
+  /** cotta-runner, looked up once; without it the setting has no effect and Claude Code starts directly. */
+  private runnerExecutable(): string | null {
+    if (this.runnerPath === undefined) {
+      this.runnerPath = resolveRunnerExecutable()
+      console.log(this.runnerPath ? `Starting Claude Code through ${this.runnerPath}.` : 'cotta-runner not found; starting Claude Code directly.')
+    }
+    return this.runnerPath
+  }
 
   sessionRunState(sessionId: string): SessionRunState | null {
     return this.runStateBySession.get(sessionId) ?? null
@@ -901,7 +913,8 @@ export class LiveTurnManager {
   }): SessionRuntime {
     const projectPath = projectPathFromId(input.projectId)
     if (!projectPath) throw new Error('Invalid project id')
-    const autoCompactPercent = readSettings(this.settingsStore).autoCompactPercent
+    const { autoCompactPercent, claudeViaRunner } = readSettings(this.settingsStore)
+    const runner = claudeViaRunner ? this.runnerExecutable() : null
     // Claude Code only records the mode to restore on ExitPlanMode when it transitions into plan, so a plan
     // runtime is launched in the recorded pre-plan mode and switched to plan before it accepts any input.
     const launchPermissionMode = (input.permissionMode === 'plan' ? this.prePlanPermissionModeReader?.(input.sessionId) : null) ?? input.permissionMode
@@ -913,6 +926,7 @@ export class LiveTurnManager {
         cwd: projectPath,
         ...(input.resume ? { resume: input.sessionId } : { sessionId: input.sessionId }),
         includePartialMessages: true,
+        ...(runner ? { runner } : {}),
         permissionMode: launchPermissionMode,
         ...(input.model ? { model: input.model } : {}),
         ...(input.effort ? { effort: input.effort } : {}),

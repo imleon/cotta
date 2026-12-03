@@ -1,0 +1,101 @@
+import { mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { RunnerChild, resolveRunnerExecutable } from './runner-child.js'
+import { CliTransport } from './transport.js'
+
+const runner = resolveRunnerExecutable({})
+
+// A stand-in for Claude Code's stream-json mode: answers control requests, echoes user messages, exits on EOF.
+const FAKE_CLAUDE = `
+const readline = require('node:readline')
+process.stderr.write('fake claude ready\\n')
+const rl = readline.createInterface({ input: process.stdin })
+const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')
+rl.on('line', (line) => {
+  const frame = JSON.parse(line)
+  if (frame.type === 'control_request') send({ type: 'control_response', response: { subtype: 'success', request_id: frame.request_id, response: { models: [], cwd: process.cwd() } } })
+  else if (frame.type === 'user') send({ type: 'assistant', echo: frame.message, big: 'x'.repeat(frame.size ?? 0) })
+})
+rl.on('close', () => process.exit(3))
+process.on('SIGTERM', () => process.exit(143))
+`
+
+describe.skipIf(!runner)('RunnerChild', () => {
+  let directory: string
+  let script: string
+
+  beforeEach(() => {
+    // Short path: unix socket paths are limited to ~104 bytes.
+    directory = realpathSync(mkdtempSync(join(tmpdir().length < 40 ? tmpdir() : '/tmp', 'rc-')))
+    script = join(directory, 'fake-claude.cjs')
+    writeFileSync(script, FAKE_CLAUDE)
+  })
+  const children: RunnerChild[] = []
+  afterEach(() => {
+    // A failed test must not leave a runner waiting out its orphan timeout.
+    for (const child of children.splice(0)) child.kill('SIGKILL')
+    rmSync(directory, { recursive: true, force: true })
+  })
+
+  const start = () => {
+    const child = new RunnerChild(runner as string, process.execPath, [script], { cwd: directory, env: process.env, socketDirectory: join(directory, 's') })
+    children.push(child)
+    return child
+  }
+
+  it('carries control requests, messages and the exit code through the runner', async () => {
+    const child = start()
+    const transport = new CliTransport(child, { processGroup: true })
+    const init = await transport.request({ subtype: 'initialize' })
+    expect(init.cwd).toBe(directory)
+    expect(child.pid).toBeGreaterThan(1)
+
+    const iterator = transport[Symbol.asyncIterator]()
+    await transport.write({ type: 'user', message: 'hello', size: 200_000 })
+    const message = (await iterator.next()).value as unknown as { echo: string; big: string }
+    expect(message.echo).toBe('hello')
+    expect(message.big).toHaveLength(200_000)
+
+    const exited = new Promise<[number | null, string | null]>((resolve) => child.once('exit', (code, signal) => resolve([code, signal])))
+    child.stdin.end()
+    expect(await exited).toEqual([3, null])
+    await transport.closed
+  })
+
+  it('passes stderr and stops the child on kill', async () => {
+    const child = start()
+    let stderr = ''
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString()
+    })
+    const closed = new Promise<[number | null, string | null]>((resolve) => child.once('close', (code, signal) => resolve([code, signal])))
+    child.stdout.resume()
+    // Wait until the script has installed its SIGTERM handler.
+    while (!stderr.includes('fake claude ready')) await new Promise((resolve) => setTimeout(resolve, 10))
+    child.kill('SIGTERM')
+    expect(await closed).toEqual([143, null])
+    expect(stderr).toContain('fake claude ready')
+  })
+
+  it('reports a runner that cannot start the command', async () => {
+    const child = new RunnerChild(runner as string, join(directory, 'missing'), [], { env: process.env, socketDirectory: join(directory, 's') })
+    const outcome = await new Promise<string>((resolve) => {
+      child.once('error', (error: Error) => resolve(`error: ${error.message}`))
+      child.once('exit', (code, signal) => resolve(`exit: ${signal ?? code}`))
+    })
+    expect(outcome).toMatch(/^(error|exit):/)
+  })
+
+  it('removes the runner log once done', async () => {
+    const child = start()
+    child.stdout.resume()
+    child.stderr.resume()
+    await new Promise((resolve) => child.once('spawn', resolve))
+    child.stdin.end()
+    await new Promise((resolve) => child.once('close', resolve))
+    await new Promise((resolve) => setTimeout(resolve, 1_500))
+    expect(readdirSync(join(directory, 's'))).toEqual([])
+  })
+})

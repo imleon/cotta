@@ -22,7 +22,8 @@ rl.on('close', () => process.exit(3))
 process.on('SIGTERM', () => process.exit(143))
 `
 
-describe.skipIf(!runner)('RunnerChild', () => {
+// Each test starts real processes (the runner and Node), which can be slow while the whole suite runs in parallel.
+describe.skipIf(!runner)('RunnerChild', { timeout: 20_000 }, () => {
   let directory: string
   let script: string
 

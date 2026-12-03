@@ -26,8 +26,14 @@ function record(value: unknown): Record<string, unknown> | null {
 export class CliTransport implements AsyncIterable<SDKMessage> {
   private readonly pending = new Map<string, Pending>()
   private readonly callbacks = new Map<string, AbortController>()
-  private readonly messages: SDKMessage[] = []
+  private readonly messages: Array<{ message: SDKMessage; seq: number | undefined }> = []
   private readonly waiters: Array<{ resolve: (value: IteratorResult<SDKMessage>) => void; reject: (error: Error) => void }> = []
+  // Runner line numbers not yet safe to drop: an SDK message until its consumer asks for the next one, a permission
+  // request until it is answered. The runner keeps (and replays to a later daemon) everything from the lowest.
+  private readonly outstanding = new Set<number>()
+  private highestSeq = 0
+  private ackedSeq = 0
+  private deliveredSeq: number | undefined
   private readonly decoder = new TextDecoder('utf-8', { fatal: true })
   private frame = ''
   private stderr = ''
@@ -63,6 +69,24 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
       this.childExited = true
       if (this.options.processGroup) this.signalProcessGroup('SIGKILL')
     })
+    const acknowledge = child.acknowledge?.bind(child)
+    if (acknowledge) {
+      this.acknowledge = acknowledge
+      const lineDecoder = new TextDecoder('utf-8', { fatal: true })
+      child.on('line', (raw: Buffer, seq: number) => {
+        if (this.failure) return
+        try {
+          const line = lineDecoder.decode(raw).replace(/\r$/, '')
+          this.checkFrameSize(line)
+          if (!line) throw new Error('Empty Claude Code CLI protocol frame.')
+          this.highestSeq = Math.max(this.highestSeq, seq)
+          this.outstanding.add(seq)
+          this.receive(JSON.parse(line), seq)
+        } catch (error) {
+          this.fail(new Error(`Invalid Claude Code CLI stream: ${error instanceof SyntaxError ? 'malformed JSON' : this.safe(String(error))}`))
+        }
+      })
+    }
     child.stdout.on('data', (chunk: Buffer) => {
       if (this.failure) return
       try {
@@ -178,12 +202,26 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
     })
   }
 
-  private receive(value: unknown): void {
+  private readonly acknowledge: ((seq: number) => void) | undefined
+
+  /** A runner line is handled; acknowledge everything below the lowest line still outstanding. */
+  private settle(seq: number | undefined): void {
+    if (seq === undefined || !this.acknowledge) return
+    this.outstanding.delete(seq)
+    let safe = this.highestSeq
+    for (const pending of this.outstanding) safe = Math.min(safe, pending - 1)
+    if (safe <= this.ackedSeq) return
+    this.ackedSeq = safe
+    this.acknowledge(safe)
+  }
+
+  private receive(value: unknown, seq?: number): void {
     const frame = record(value)
     if (!frame || typeof frame.type !== 'string') throw new Error('Claude Code CLI frame is missing its type.')
     if (frame.type === 'control_response') {
       const response = record(frame.response)
       if (!response || typeof response.request_id !== 'string' || !['success', 'error'].includes(String(response.subtype))) throw new Error('Invalid Claude Code CLI control response.')
+      this.settle(seq)
       const pending = this.pending.get(response.request_id)
       if (!pending) return // Timed-out/cancelled requests can still receive a late response.
       clearTimeout(pending.timer)
@@ -197,20 +235,27 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
       if (typeof frame.request_id !== 'string') throw new Error('Invalid Claude Code CLI cancellation.')
       this.callbacks.get(frame.request_id)?.abort()
       this.callbacks.delete(frame.request_id)
+      this.settle(seq)
       return
     }
     if (frame.type === 'control_request') {
       const request = record(frame.request)
       if (typeof frame.request_id !== 'string' || !request || typeof request.subtype !== 'string') throw new Error('Invalid Claude Code CLI control request.')
       if (this.callbacks.has(frame.request_id)) throw new Error('Duplicate Claude Code CLI control request ID.')
-      void this.respond(frame.request_id, request)
+      // Held until answered: a daemon that restarts meanwhile gets the request again from the runner.
+      void this.respond(frame.request_id, request).finally(() => this.settle(seq))
       return
     }
-    if (frame.type === 'keep_alive') return
+    if (frame.type === 'keep_alive') {
+      this.settle(seq)
+      return
+    }
     const message = frame as SDKMessage
     const waiter = this.waiters.shift()
-    if (waiter) waiter.resolve({ done: false, value: message })
-    else this.messages.push(message)
+    if (waiter) {
+      this.deliveredSeq = seq
+      waiter.resolve({ done: false, value: message })
+    } else this.messages.push({ message, seq })
   }
 
   private async respond(requestId: string, request: Record<string, unknown>): Promise<void> {
@@ -245,8 +290,15 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
   [Symbol.asyncIterator](): AsyncIterator<SDKMessage> {
     return {
       next: () => {
-        const message = this.messages.shift()
-        if (message) return Promise.resolve({ value: message, done: false })
+        // Asking for the next message means the consumer is done with the previous one.
+        const previous = this.deliveredSeq
+        this.deliveredSeq = undefined
+        this.settle(previous)
+        const queued = this.messages.shift()
+        if (queued) {
+          this.deliveredSeq = queued.seq
+          return Promise.resolve({ value: queued.message, done: false })
+        }
         if (this.failure) return Promise.reject(this.failure)
         if (this.exited) return Promise.resolve({ done: true, value: undefined })
         return new Promise((resolve, reject) => this.waiters.push({ resolve, reject }))

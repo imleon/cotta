@@ -7,6 +7,7 @@ import { assertNoLegacyDatabase, cottaVersion } from './cotta-home.js'
 import { createCottaDatabase } from './database.js'
 import { DirectPairing } from './direct-pairing.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
+import { LiveRuntimeStore } from './live-runtime-store.js'
 import { LiveTurnManager } from './live-turn-manager.js'
 import { loadOrCreateMachineIdentity } from './machine-identity.js'
 import { defaultModelCatalogProvider, type ModelCatalogProvider } from './model-catalog.js'
@@ -270,6 +271,7 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     settingsStore,
     (sessionId) => claudeSessionRegistry.cliSessionMetadata(sessionId),
     (sessionId) => turnOptionsStore.getPrePlanPermissionMode(sessionId),
+    new LiveRuntimeStore(cottaDb),
   )
   activityVersion = (sessionId) => {
     const runState = liveTurnManager.sessionRunState(sessionId)

@@ -15,6 +15,8 @@ export interface ClaudeChild extends EventEmitter {
   readonly stdout: NodeJS.ReadableStream
   readonly stderr: NodeJS.ReadableStream
   kill(signal?: NodeJS.Signals): boolean
+  /** With a runner: stdout arrives as `line` events (raw line, sequence number) and is acknowledged up to `seq`. */
+  acknowledge?(seq: number): void
 }
 
 const RUNNER_PROTOCOL = 1
@@ -59,7 +61,6 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
   private outgoing: string[] = []
   private lastSeq = 0
   private ackedSeq = 0
-  private ackScheduled = false
   private exit: RunnerExit | null = null
   private finished = false
 
@@ -169,30 +170,22 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
       const seq = Number(body.subarray(0, space === -1 ? body.length : space).toString())
       if (!Number.isSafeInteger(seq) || seq <= this.lastSeq) return
       this.lastSeq = seq
-      this.stdout.write(Buffer.concat([space === -1 ? Buffer.alloc(0) : body.subarray(space + 1), Buffer.from('\n')]))
-      this.scheduleAck()
+      this.emit('line', space === -1 ? Buffer.alloc(0) : Buffer.from(body.subarray(space + 1)), seq)
       return
     }
     if (kind === 'X') {
       this.exit = JSON.parse(body.toString('utf8')) as RunnerExit
-      this.acknowledge()
+      // Claude Code is gone: nothing it wrote can be needed again, and the runner exits once all is acknowledged.
+      this.acknowledge(this.lastSeq)
       this.finish()
     }
   }
 
-  private scheduleAck(): void {
-    if (this.ackScheduled) return
-    this.ackScheduled = true
-    setImmediate(() => {
-      this.ackScheduled = false
-      this.acknowledge()
-    })
-  }
-
-  private acknowledge(): void {
-    if (this.lastSeq <= this.ackedSeq || !this.socket || this.socket.destroyed) return
-    this.ackedSeq = this.lastSeq
-    this.socket.write(`A ${this.ackedSeq}\n`)
+  /** Lets the runner drop every line up to `seq`; called by the transport once they are safely handled. */
+  acknowledge(seq: number): void {
+    if (seq <= this.ackedSeq || !this.socket || this.socket.destroyed) return
+    this.ackedSeq = seq
+    this.socket.write(`A ${seq}\n`)
   }
 
   private send(line: string): void {

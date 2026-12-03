@@ -19,3 +19,16 @@ jobs:
       - run: npm run format:check
       - run: npm run typecheck
       - run: npm run test
+
+  # The runner that holds Claude Code's pipes (apps/runner, Rust).
+  runner:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/runner
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked

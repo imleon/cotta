@@ -20,16 +20,16 @@ jobs:
       - run: npm run lint
       - run: npm run format:check
       - run: npm run typecheck
-      # The daemon starts Claude Code only under cotta-runner; its tests use the real binary.
-      - run: cargo build --release --locked --manifest-path apps/runner/Cargo.toml
+      # The daemon starts Claude Code only under cotta-shim; its tests use the real binary.
+      - run: cargo build --release --locked --manifest-path apps/shim/Cargo.toml
       - run: npm run test
 
-  # The runner that holds Claude Code's pipes (apps/runner, Rust).
-  runner:
+  # The shim that holds Claude Code's pipes (apps/shim, Rust).
+  shim:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: apps/runner
+        working-directory: apps/shim
     steps:
       - uses: actions/checkout@v5
       - run: rustup component add clippy rustfmt

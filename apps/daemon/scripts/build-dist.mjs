@@ -3,12 +3,12 @@
 //
 //   cotta-<version>-<platform>/
 //     bin/cotta        launcher: bundled Node on the bundled daemon
-//     bin/cotta-runner the runner that holds Claude Code's pipes (apps/runner); required, Claude Code runs only under it
+//     bin/cotta-shim   the shim that holds Claude Code's pipes (apps/shim); required, Claude Code runs only under it
 //     node/bin/node    Node runtime (NODE_VERSION), checksum-verified from nodejs.org
 //     app/             the daemon package (dist/cli.js) with its production dependencies
 //
 // Native modules (node-pty) must match the bundled Node, so each platform is built on its own machine; release CI
-// runs this on one runner per platform. Usage: node apps/daemon/scripts/build-dist.mjs [--out dir] [--runner path]
+// runs this on one runner per platform. Usage: node apps/daemon/scripts/build-dist.mjs [--out dir] [--shim path]
 
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -24,16 +24,16 @@ const NODE_VERSION = '24.22.3'
 const SUPPORTED = new Set(['linux-x64', 'linux-arm64', 'darwin-arm64'])
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
-const { values } = parseArgs({ options: { out: { type: 'string', default: join(repoRoot, 'dist-release') }, runner: { type: 'string' } } })
+const { values } = parseArgs({ options: { out: { type: 'string', default: join(repoRoot, 'dist-release') }, shim: { type: 'string' } } })
 const outDir = resolve(values.out)
-// The runner binary built for this platform (cargo): the daemon starts Claude Code only under it.
-const runnerPath = values.runner ? resolve(values.runner) : null
-if (!runnerPath) {
-  console.error('--runner <path> is required (cargo build --release in apps/runner)')
+// The shim binary built for this platform (cargo): the daemon starts Claude Code only under it.
+const shimPath = values.shim ? resolve(values.shim) : null
+if (!shimPath) {
+  console.error('--shim <path> is required (cargo build --release in apps/shim)')
   process.exit(1)
 }
-if (!existsSync(runnerPath)) {
-  console.error(`No runner binary at ${runnerPath}`)
+if (!existsSync(shimPath)) {
+  console.error(`No shim binary at ${shimPath}`)
   process.exit(1)
 }
 
@@ -121,8 +121,8 @@ exec "$root/node/bin/node" --disable-warning=ExperimentalWarning "$root/app/dist
 `,
   )
   chmodSync(join(stage, 'bin/cotta'), 0o755)
-  copyFileSync(runnerPath, join(stage, 'bin/cotta-runner'))
-  chmodSync(join(stage, 'bin/cotta-runner'), 0o755)
+  copyFileSync(shimPath, join(stage, 'bin/cotta-shim'))
+  chmodSync(join(stage, 'bin/cotta-shim'), 0o755)
 
   // 5. Smoke test: the launcher runs, and a PTY spawns under the bundled Node.
   run(join(stage, 'bin/cotta'), ['--version'])
@@ -134,10 +134,10 @@ exec "$root/node/bin/node" --disable-warning=ExperimentalWarning "$root/app/dist
     },
   )
 
-  // The runner starts on this platform: without arguments it prints its usage and exits 2.
-  if (runnerPath) {
-    const probe = spawnSync(join(stage, 'bin/cotta-runner'), [], { encoding: 'utf8' })
-    if (probe.status !== 2 || !probe.stderr.includes('usage: cotta-runner')) throw new Error(`bin/cotta-runner did not run: ${probe.error ?? probe.stderr}`)
+  // The shim starts on this platform: without arguments it prints its usage and exits 2.
+  if (shimPath) {
+    const probe = spawnSync(join(stage, 'bin/cotta-shim'), [], { encoding: 'utf8' })
+    if (probe.status !== 2 || !probe.stderr.includes('usage: cotta-shim')) throw new Error(`bin/cotta-shim did not run: ${probe.error ?? probe.stderr}`)
   }
 
   // 6. Archive and checksum.

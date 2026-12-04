@@ -24,7 +24,7 @@ describe('LiveRuntimeStore', () => {
     startedAtMs: 5,
   }
 
-  it('saves, updates and lists runner-held sessions', () => {
+  it('saves, updates and lists shim-held sessions', () => {
     const db = createCottaDatabase(join(directory, 'cotta.sqlite'), { cache: false })
     const store = new LiveRuntimeStore(db)
     store.save(record)
@@ -33,7 +33,7 @@ describe('LiveRuntimeStore', () => {
     db.close()
   })
 
-  it('deletes a record only for the runner it names', () => {
+  it('deletes a record only for the shim it names', () => {
     const db = createCottaDatabase(join(directory, 'cotta.sqlite'), { cache: false })
     const store = new LiveRuntimeStore(db)
     store.save(record)

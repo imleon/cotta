@@ -201,7 +201,7 @@ export function shutdownServer(server: { close(callback: () => void): unknown; c
     process.exit(0)
   }
   const deadline = setTimeout(finishShutdown, SHUTDOWN_DEADLINE_MS).unref()
-  // Resources first: busy runner-held sessions are let go at once, before anything can keep shutdown waiting, so the
+  // Resources first: busy shim-held sessions are let go at once, before anything can keep shutdown waiting, so the
   // deadline's force-close never reaches them.
   const resourcesClosed = closeResources()
   const serverClosed = new Promise<void>((resolve) => server.close(() => resolve()))
@@ -211,7 +211,7 @@ export function shutdownServer(server: { close(callback: () => void): unknown; c
 }
 
 /**
- * What a daemon closes on shutdown: the core (which lets busy Claude Code sessions go on under their runners) and the
+ * What a daemon closes on shutdown: the core (which lets busy Claude Code sessions go on under their shims) and the
  * direct listener, side by side. The core is never left waiting for the listener's connections.
  */
 export function closeDaemon(parts: { core: { close(): Promise<void> }; directListener: { close(): Promise<void> } }): Promise<void> {

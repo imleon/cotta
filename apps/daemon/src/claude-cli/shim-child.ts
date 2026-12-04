@@ -8,56 +8,56 @@ import { PassThrough, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { databasePath } from '../cotta-home.js'
 
-/** What CliTransport needs from Claude Code's process: a ChildProcess, or Claude Code held by cotta-runner. */
+/** What CliTransport needs from Claude Code's process: a ChildProcess, or Claude Code held by cotta-shim. */
 export interface ClaudeChild extends EventEmitter {
   readonly pid?: number | undefined
   readonly stdin: Writable
   readonly stdout: NodeJS.ReadableStream
   readonly stderr: NodeJS.ReadableStream
   kill(signal?: NodeJS.Signals): boolean
-  /** With a runner: stdout arrives as `line` events (raw line, sequence number) and is acknowledged up to `seq`. */
+  /** With a shim: stdout arrives as `line` events (raw line, sequence number) and is acknowledged up to `seq`. */
   acknowledge?(seq: number): void
 }
 
-const RUNNER_PROTOCOL = 1
+const SHIM_PROTOCOL = 1
 const CONNECT_TIMEOUT_MS = 10_000
 const CONNECT_RETRY_MS = 25
 // macOS limits a unix socket path to 104 bytes (Linux 108).
 const MAX_SOCKET_PATH = 100
 
 /**
- * The cotta-runner binary: COTTA_RUNNER_PATH, the installed tarball's bin/cotta-runner, or a cargo build in this
+ * The cotta-shim binary: COTTA_SHIM_PATH, the installed tarball's bin/cotta-shim, or a cargo build in this
  * checkout. Null when there is none, and the daemon starts Claude Code directly.
  */
-export function resolveRunnerExecutable(env: NodeJS.ProcessEnv = process.env): string | null {
-  const candidates = [env.COTTA_RUNNER_PATH, env.COTTA_INSTALL_ROOT ? join(env.COTTA_INSTALL_ROOT, 'bin/cotta-runner') : undefined]
-  const checkout = resolve(dirname(fileURLToPath(import.meta.url)), '../../../runner/target')
-  candidates.push(join(checkout, 'release/cotta-runner'), join(checkout, 'debug/cotta-runner'))
+export function resolveShimExecutable(env: NodeJS.ProcessEnv = process.env): string | null {
+  const candidates = [env.COTTA_SHIM_PATH, env.COTTA_INSTALL_ROOT ? join(env.COTTA_INSTALL_ROOT, 'bin/cotta-shim') : undefined]
+  const checkout = resolve(dirname(fileURLToPath(import.meta.url)), '../../../shim/target')
+  candidates.push(join(checkout, 'release/cotta-shim'), join(checkout, 'debug/cotta-shim'))
   for (const candidate of candidates) if (candidate && existsSync(candidate)) return candidate
   return null
 }
 
-/** Where runner sockets live: `runners/` next to the database, or a per-user temp directory when that path is too long. */
-export function runnerSocketDirectory(): string {
-  // Absolute: the runner binds the path from its own working directory.
-  const preferred = join(dirname(resolve(databasePath())), 'runners')
+/** Where shim sockets live: `shims/` next to the database, or a per-user temp directory when that path is too long. */
+export function shimSocketDirectory(): string {
+  // Absolute: the shim binds the path from its own working directory.
+  const preferred = join(dirname(resolve(databasePath())), 'shims')
   if (preferred.length + 18 <= MAX_SOCKET_PATH) return preferred
-  return join('/tmp', `cotta-runners-${process.getuid?.() ?? 'user'}`)
+  return join('/tmp', `cotta-shims-${process.getuid?.() ?? 'user'}`)
 }
 
 /**
- * The runner directory holds sockets to Claude Code and its spooled output: it must be this user's own and closed to
+ * The shim directory holds sockets to Claude Code and its spooled output: it must be this user's own and closed to
  * others. A directory another user made first (the /tmp fallback is a predictable path) is refused, not used.
  */
 function assertPrivateDirectory(directory: string): void {
   const info = lstatSync(directory)
   const uid = process.getuid?.()
   if (!info.isDirectory() || (uid !== undefined && info.uid !== uid) || (info.mode & 0o077) !== 0)
-    throw new Error(`Refusing to use ${directory} for cotta-runner: it must be a directory owned by this user with mode 0700.`)
+    throw new Error(`Refusing to use ${directory} for cotta-shim: it must be a directory owned by this user with mode 0700.`)
 }
 
-/** Removes the logs of runners that are gone (their socket is): one killed, or one this daemon exited too soon to clean up after. */
-export function removeStaleRunnerLogs(directory = runnerSocketDirectory()): void {
+/** Removes the logs of shims that are gone (their socket is): one killed, or one this daemon exited too soon to clean up after. */
+export function removeStaleShimLogs(directory = shimSocketDirectory()): void {
   let names: string[]
   try {
     names = readdirSync(directory)
@@ -70,11 +70,11 @@ export function removeStaleRunnerLogs(directory = runnerSocketDirectory()): void
   }
 }
 
-type RunnerExit = { code?: number; signal?: string | number }
+type ShimExit = { code?: number; signal?: string | number }
 
 let systemdScope: boolean | undefined
 /**
- * Under a systemd service, restarting the unit stops every process in its control group; the runner moves to a scope
+ * Under a systemd service, restarting the unit stops every process in its control group; the shim moves to a scope
  * of its own (as the updater does) so it outlives the daemon.
  */
 function inSystemdService(): boolean {
@@ -83,35 +83,35 @@ function inSystemdService(): boolean {
   return systemdScope
 }
 
-export type RunnerLaunch = { runner: string; command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv; socketDirectory?: string }
+export type ShimLaunch = { shim: string; command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv; socketDirectory?: string }
 
 /**
- * Claude Code started by cotta-runner and reached over its socket (apps/runner/PROTOCOL.md), presented as a child
- * process: stdout carries the runner's numbered lines (acknowledged once handed on), stdin becomes `I` lines.
+ * Claude Code started by cotta-shim and reached over its socket (apps/shim/PROTOCOL.md), presented as a child
+ * process: stdout carries the shim's numbered lines (acknowledged once handed on), stdin becomes `I` lines.
  */
-export class RunnerChild extends EventEmitter implements ClaudeChild {
+export class ShimChild extends EventEmitter implements ClaudeChild {
   readonly stdout = new PassThrough()
   readonly stderr = new PassThrough()
   readonly stdin: Writable
   readonly socketPath: string
   private childPid: number | undefined
-  /** The runner process this child started (not when taking one over): signalled directly before it has answered. */
-  private runnerPid: number | undefined
+  /** The shim process this child started (not when taking one over): signalled directly before it has answered. */
+  private shimPid: number | undefined
   private socket: Socket | null = null
   private buffer: Buffer = Buffer.alloc(0)
   private outgoing: string[] = []
   private lastSeq = 0
   private ackedSeq = 0
-  private exit: RunnerExit | null = null
+  private exit: ShimExit | null = null
   private finished = false
   private detached = false
 
-  /** Starts Claude Code under a new runner, or (with a socket path) takes over a runner a previous daemon started. */
-  constructor(target: RunnerLaunch | { attach: string }) {
+  /** Starts Claude Code under a new shim, or (with a socket path) takes over a shim a previous daemon started. */
+  constructor(target: ShimLaunch | { attach: string }) {
     super()
     if ('attach' in target) this.socketPath = target.attach
     else {
-      const directory = target.socketDirectory ?? runnerSocketDirectory()
+      const directory = target.socketDirectory ?? shimSocketDirectory()
       mkdirSync(directory, { recursive: true, mode: 0o700 })
       assertPrivateDirectory(directory)
       this.socketPath = join(directory, `${randomBytes(6).toString('base64url')}.sock`)
@@ -139,10 +139,10 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
       this.connect(Date.now(), false)
       return
     }
-    const runnerArgs = ['claude', '--socket', this.socketPath, ...(target.cwd ? ['--cwd', target.cwd] : []), '--', target.command, ...target.args]
-    // The runner calls setsid() itself; detached and no shared stdio so it outlives this process.
-    const [file, args] = inSystemdService() ? ['systemd-run', ['--user', '--scope', '--quiet', target.runner, ...runnerArgs]] : [target.runner, runnerArgs]
-    // The runner reports a failure to start on stderr; kept in a file beside the socket until it answers.
+    const shimArgs = ['claude', '--socket', this.socketPath, ...(target.cwd ? ['--cwd', target.cwd] : []), '--', target.command, ...target.args]
+    // The shim calls setsid() itself; detached and no shared stdio so it outlives this process.
+    const [file, args] = inSystemdService() ? ['systemd-run', ['--user', '--scope', '--quiet', target.shim, ...shimArgs]] : [target.shim, shimArgs]
+    // The shim reports a failure to start on stderr; kept in a file beside the socket until it answers.
     const errors = openSync(this.errorPath, 'w', 0o600)
     let process_: ReturnType<typeof spawn>
     try {
@@ -151,23 +151,23 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
       closeSync(errors)
     }
     process_.unref()
-    this.runnerPid = process_.pid
-    process_.once('error', (error) => this.fail(`Unable to run cotta-runner: ${error.message}`))
+    this.shimPid = process_.pid
+    process_.once('error', (error) => this.fail(`Unable to run cotta-shim: ${error.message}`))
     process_.once('exit', (code, signal) => {
-      // The runner exits on its own only after the client has acknowledged everything; earlier means it failed to start.
+      // The shim exits on its own only after the client has acknowledged everything; earlier means it failed to start.
       if (this.socket || this.finished) return
       let reason = ''
       try {
         reason = readFileSync(this.errorPath, 'utf8').trim().slice(-2_000)
       } catch {}
-      this.fail(`cotta-runner exited before it accepted a connection (${signal ?? code})${reason ? `: ${reason}` : '.'}`)
+      this.fail(`cotta-shim exited before it accepted a connection (${signal ?? code})${reason ? `: ${reason}` : '.'}`)
     })
     this.connect(Date.now(), true)
   }
 
   /**
-   * Lets go of the runner without stopping Claude Code: the connection closes, unacknowledged lines stay with the
-   * runner for the next daemon, and this child never reports an exit.
+   * Lets go of the shim without stopping Claude Code: the connection closes, unacknowledged lines stay with the
+   * shim for the next daemon, and this child never reports an exit.
    */
   detach(): void {
     if (this.finished) return
@@ -182,11 +182,11 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
 
   kill(signal: NodeJS.Signals = 'SIGTERM'): boolean {
     if (this.finished) return false
-    if (this.childPid === undefined && this.runnerPid !== undefined) {
+    if (this.childPid === undefined && this.shimPid !== undefined) {
       // Not answered yet: a K would wait in this process, and be lost should it exit first (a shutdown deadline). The
-      // runner stops Claude Code itself on TERM (KILL after 5 s), or ends before starting it.
+      // shim stops Claude Code itself on TERM (KILL after 5 s), or ends before starting it.
       try {
-        process.kill(this.runnerPid, 'SIGTERM')
+        process.kill(this.shimPid, 'SIGTERM')
       } catch {}
       return true
     }
@@ -201,12 +201,12 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
     socket.once('error', (error: NodeJS.ErrnoException) => {
       socket.destroy()
       if (this.socket === socket) return this.lost(error.message)
-      // A runner just started may not listen yet; one left by a previous daemon either answers or is gone.
+      // A shim just started may not listen yet; one left by a previous daemon either answers or is gone.
       if (retry && (error.code === 'ENOENT' || error.code === 'ECONNREFUSED') && Date.now() - startedAt < CONNECT_TIMEOUT_MS) {
         setTimeout(() => this.connect(startedAt, retry), CONNECT_RETRY_MS)
         return
       }
-      this.fail(`Unable to reach cotta-runner at ${this.socketPath}: ${error.message}`)
+      this.fail(`Unable to reach cotta-shim at ${this.socketPath}: ${error.message}`)
     })
     socket.once('connect', () => {
       // Detached or failed while connecting: this connection is not wanted.
@@ -216,7 +216,7 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
       }
       this.socket = socket
       socket.on('data', (chunk: Buffer) => this.receive(chunk))
-      // After the exit, the runner closing the connection means it is done with its log.
+      // After the exit, the shim closing the connection means it is done with its log.
       socket.once('close', () => {
         if (this.detached) return
         if (this.finished) this.removeLog()
@@ -234,7 +234,7 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
       try {
         this.line(line)
       } catch (error) {
-        this.fail(`Invalid cotta-runner line: ${error instanceof Error ? error.message : String(error)}`)
+        this.fail(`Invalid cotta-shim line: ${error instanceof Error ? error.message : String(error)}`)
       }
       newline = this.buffer.indexOf(10)
     }
@@ -245,9 +245,9 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
     const body = line.subarray(2)
     if (this.detached) return
     if (kind === 'H') {
-      const hello = JSON.parse(body.toString('utf8')) as { runner?: string; protocol?: number; pid?: number }
-      if (hello.runner !== 'cotta-runner' || hello.protocol !== RUNNER_PROTOCOL) {
-        this.fail(`Unsupported cotta-runner (protocol ${String(hello.protocol)}).`)
+      const hello = JSON.parse(body.toString('utf8')) as { shim?: string; protocol?: number; pid?: number }
+      if (hello.shim !== 'cotta-shim' || hello.protocol !== SHIM_PROTOCOL) {
+        this.fail(`Unsupported cotta-shim (protocol ${String(hello.protocol)}).`)
         return
       }
       this.childPid = typeof hello.pid === 'number' ? hello.pid : undefined
@@ -270,16 +270,16 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
       return
     }
     if (kind === 'X') {
-      this.exit = JSON.parse(body.toString('utf8')) as RunnerExit
-      // Claude Code is gone: nothing it wrote can be needed again, and the runner exits once all is acknowledged.
+      this.exit = JSON.parse(body.toString('utf8')) as ShimExit
+      // Claude Code is gone: nothing it wrote can be needed again, and the shim exits once all is acknowledged.
       this.acknowledge(this.lastSeq)
-      // The runner keeps its log open, so its last lines go to the removed file; nothing is left behind.
+      // The shim keeps its log open, so its last lines go to the removed file; nothing is left behind.
       this.removeLog()
       this.finish()
     }
   }
 
-  /** Lets the runner drop every line up to `seq`; called by the transport once they are safely handled. */
+  /** Lets the shim drop every line up to `seq`; called by the transport once they are safely handled. */
   acknowledge(seq: number): void {
     if (seq <= this.ackedSeq || !this.socket || this.socket.destroyed) return
     this.ackedSeq = seq
@@ -303,7 +303,7 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
         callback(error)
       }
       const drained = () => settle()
-      const closed = () => settle(new Error('cotta-runner connection closed.'))
+      const closed = () => settle(new Error('cotta-shim connection closed.'))
       socket.once('drain', drained)
       socket.once('close', closed)
     } else callback()
@@ -311,14 +311,14 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
 
   private lost(reason: string): void {
     if (this.finished) return
-    this.stderr.write(`cotta-runner ${reason} before Claude Code exited.\n`)
+    this.stderr.write(`cotta-shim ${reason} before Claude Code exited.\n`)
     this.exit = { code: 1 }
     this.finish()
   }
 
   private fail(message: string): void {
     if (this.finished) return
-    // Once Claude Code is known (the runner answered), a failure ends it like a lost connection: with exit and close,
+    // Once Claude Code is known (the shim answered), a failure ends it like a lost connection: with exit and close,
     // which the transport waits for. Before, the error alone ends the transport.
     if (this.childPid !== undefined) {
       this.stderr.write(`${message}\n`)
@@ -352,7 +352,7 @@ export class RunnerChild extends EventEmitter implements ClaudeChild {
   }
 
   private cleanup(): void {
-    // The runner removes its socket and spool and then closes the connection; the log is ours to remove.
+    // The shim removes its socket and spool and then closes the connection; the log is ours to remove.
     setTimeout(() => {
       this.socket?.end()
       this.removeLog()

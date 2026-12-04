@@ -202,7 +202,7 @@ describe('LiveTurnManager', () => {
     }
   })
 
-  it('records a runner-held runtime while its turn runs and forgets it on close', async () => {
+  it('records a shim-held runtime while its turn runs and forgets it on close', async () => {
     let finish!: () => void
     queryMock.mockImplementation(({ prompt }: { prompt: AsyncIterable<SDKUserMessage> }) =>
       queryFromGenerator(
@@ -215,7 +215,7 @@ describe('LiveTurnManager', () => {
             yield { type: 'result', subtype: 'success', user_message_uuid: message.uuid } as unknown as SDKMessage
           }
         })(),
-        { runnerSocket: '/runners/a.sock', pid: 77 } as Partial<Query>,
+        { shimSocket: '/shims/a.sock', pid: 77 } as Partial<Query>,
       ),
     )
     const saved: Array<{ currentUserMessageUuid: string | null; backgroundTasks: unknown[]; socketPath: string; claudePid: number | null }> = []
@@ -226,17 +226,17 @@ describe('LiveTurnManager', () => {
     try {
       await manager.startTurn({ projectId, sessionId: 'session-1', resume: false, text: 'hello', userMessageUuid: 'user-1', permissionMode: 'default' })
       await vi.waitFor(() => expect(saved.at(-1)?.backgroundTasks).toEqual([{ taskId: 't1', taskType: 'local_bash' }]))
-      expect(saved.at(-1)).toMatchObject({ currentUserMessageUuid: 'user-1', socketPath: '/runners/a.sock', claudePid: 77 })
+      expect(saved.at(-1)).toMatchObject({ currentUserMessageUuid: 'user-1', socketPath: '/shims/a.sock', claudePid: 77 })
       finish()
       await vi.waitFor(() => expect(saved.at(-1)?.currentUserMessageUuid).toBeNull())
       expect(deleted).toEqual([])
     } finally {
       await manager.closeAll()
     }
-    expect(deleted).toEqual(['/runners/a.sock'])
+    expect(deleted).toEqual(['/shims/a.sock'])
   })
 
-  it('lets runner-held runtimes go on shutdown and takes them over on the next start', async () => {
+  it('lets shim-held runtimes go on shutdown and takes them over on the next start', async () => {
     const records = new Map<string, Record<string, unknown>>()
     const deleted: string[] = []
     const store = {
@@ -248,32 +248,32 @@ describe('LiveTurnManager', () => {
       list: () => [...records.values()],
     }
     const detach = vi.fn()
-    // Takeover skips a runner whose socket is gone; this one is "still listening".
-    const socket = join(mkdtempSync(join(tmpdir(), 'runner-')), 'a.sock')
+    // Takeover skips a shim whose socket is gone; this one is "still listening".
+    const socket = join(mkdtempSync(join(tmpdir(), 'shim-')), 'a.sock')
     writeFileSync(socket, '')
     queryMock.mockImplementation(({ prompt }: { prompt: AsyncIterable<SDKUserMessage> }) =>
       queryFromGenerator(
         (async function* () {
           for await (const _message of prompt) await new Promise(() => {})
         })(),
-        { runnerSocket: socket, pid: 77, detach } as Partial<Query>,
+        { shimSocket: socket, pid: 77, detach } as Partial<Query>,
       ),
     )
     const projectId = Buffer.from('/repo/a').toString('base64url')
     const first = new LiveTurnManager(undefined, undefined, undefined, undefined, undefined, undefined, store as never)
     await first.startTurn({ projectId, sessionId: 'session-1', resume: false, text: 'hello', userMessageUuid: 'user-1', permissionMode: 'default' })
-    await first.closeAll({ keepRunners: true })
+    await first.closeAll({ keepShims: true })
     expect(detach).toHaveBeenCalledOnce()
     expect(deleted).toEqual([])
     expect(records.get('session-1')).toMatchObject({ socketPath: socket, currentUserMessageUuid: 'user-1' })
 
-    // An idle runner-held runtime is closed on shutdown, not kept.
+    // An idle shim-held runtime is closed on shutdown, not kept.
     const idleDetach = vi.fn()
     const idleClose = vi.fn()
-    queryMock.mockImplementationOnce(() => queryFromGenerator((async function* () {})(), { runnerSocket: socket, pid: 78, detach: idleDetach, close: idleClose } as Partial<Query>))
+    queryMock.mockImplementationOnce(() => queryFromGenerator((async function* () {})(), { shimSocket: socket, pid: 78, detach: idleDetach, close: idleClose } as Partial<Query>))
     const idle = new LiveTurnManager(undefined, undefined, undefined, undefined, undefined, undefined, { ...store, save: () => {}, delete: () => {} } as never)
     await idle.ensureRuntime({ projectId, sessionId: 'session-idle', permissionMode: 'default' })
-    await idle.closeAll({ keepRunners: true })
+    await idle.closeAll({ keepShims: true })
     expect(idleDetach).not.toHaveBeenCalled()
     expect(idleClose).toHaveBeenCalled()
 
@@ -287,13 +287,13 @@ describe('LiveTurnManager', () => {
           })
           yield { type: 'result', subtype: 'success' } as SDKMessage
         })(),
-        { runnerSocket: socket, pid: 77 } as Partial<Query>,
+        { shimSocket: socket, pid: 77 } as Partial<Query>,
       )
     })
-    records.set('session-gone', { ...records.get('session-1'), sessionId: 'session-gone', socketPath: join(tmpdir(), 'no-such-runner.sock') })
+    records.set('session-gone', { ...records.get('session-1'), sessionId: 'session-gone', socketPath: join(tmpdir(), 'no-such-shim.sock') })
     const second = new LiveTurnManager(undefined, undefined, undefined, undefined, undefined, undefined, store as never)
     try {
-      expect(second.recoverRunnerRuntimes()).toBe(1)
+      expect(second.recoverShimRuntimes()).toBe(1)
       expect(deleted).toEqual(['session-gone'])
       expect(second.sessionRunState('session-1')).toMatchObject({ phase: 'running', activeUserMessageUuid: 'user-1' })
       // Taking over starts no Claude Code (the two calls are the busy and the idle runtime above).

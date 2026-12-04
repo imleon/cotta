@@ -239,7 +239,7 @@ describe('Cotta database', () => {
     db.close()
   }, 30_000)
 
-  it('adds the runner table to a version 50 database without splitting it again', async () => {
+  it('adds the shim table to a version 50 database without splitting it again', async () => {
     const path = await databasePath()
     createCottaDatabase(path).close()
     const raw = new DatabaseSync(path)

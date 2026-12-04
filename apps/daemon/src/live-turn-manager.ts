@@ -211,11 +211,11 @@ export class LiveTurnManager {
   ) {}
 
   /**
-   * Records a runner-held runtime's state before the lines that changed it are acknowledged (they are once the drain
-   * loop asks for the next message), so a daemon that takes the runner over later knows what only this one knew.
+   * Records a shim-held runtime's state before the lines that changed it are acknowledged (they are once the drain
+   * loop asks for the next message), so a daemon that takes the shim over later knows what only this one knew.
    */
   private persistRuntime(runtime: SessionRuntime, activeUserMessageUuid: string | null = runtime.currentUserMessageUuid): void {
-    const socketPath = runtime.query.runnerSocket
+    const socketPath = runtime.query.shimSocket
     if (!this.liveRuntimeStore || !socketPath || runtime.closed) return
     try {
       this.liveRuntimeStore.save({
@@ -439,24 +439,24 @@ export class LiveTurnManager {
   }
 
   /**
-   * Closes every runtime. With `keepRunners` (the daemon shutting down), busy runtimes held by cotta-runner (a turn,
+   * Closes every runtime. With `keepShims` (the daemon shutting down), busy runtimes held by cotta-shim (a turn,
    * a permission request or background tasks) are let go instead: Claude Code keeps running, and the next daemon
-   * takes them over (recoverRunnerRuntimes). An idle one closes: resuming it later costs less than a process kept.
+   * takes them over (recoverShimRuntimes). An idle one closes: resuming it later costs less than a process kept.
    */
-  async closeAll(options: { keepRunners?: boolean } = {}): Promise<void> {
+  async closeAll(options: { keepShims?: boolean } = {}): Promise<void> {
     this.externalOwnerCloses.clear()
     this.externalOwnerGenerations.clear()
     this.rebuildAfterExternalOwnerGenerations.clear()
     for (const runtime of Array.from(this.runtimes.values())) {
       const busy = runtime.currentUserMessageUuid !== null || runtime.pendingToolApprovals.size > 0 || runtime.liveBackgroundTasks.length > 0
-      if (options.keepRunners && busy && runtime.query.detach && this.liveRuntimeStore) this.detachRuntime(runtime)
+      if (options.keepShims && busy && runtime.query.detach && this.liveRuntimeStore) this.detachRuntime(runtime)
       else this.closeRuntime(runtime)
     }
     await Promise.allSettled(this.runtimeCloses.values())
   }
 
   private detachRuntime(runtime: SessionRuntime): void {
-    // Saved as it stands; nothing is denied or failed, since the turn goes on under the runner.
+    // Saved as it stands; nothing is denied or failed, since the turn goes on under the shim.
     this.persistRuntime(runtime)
     runtime.closed = true
     this.clearIdleTimer(runtime)
@@ -465,17 +465,17 @@ export class LiveTurnManager {
   }
 
   /**
-   * Takes over the runners a previous daemon left running (live_runtimes). A runner that is gone fails its runtime,
+   * Takes over the shims a previous daemon left running (live_runtimes). A shim that is gone fails its runtime,
    * which closes it and forgets the record; a turn it was running ends as failed.
    */
-  recoverRunnerRuntimes(): number {
+  recoverShimRuntimes(): number {
     if (!this.liveRuntimeStore) return 0
     let recovered = 0
     for (const record of this.liveRuntimeStore.list()) {
       if (this.runtimes.has(record.sessionId)) continue
       if (!existsSync(record.socketPath)) {
-        // The runner has exited (it removes its socket); what Claude Code wrote is in the transcript.
-        console.log(`cotta-runner for session ${record.sessionId} is gone; not taking it over.`)
+        // The shim has exited (it removes its socket); what Claude Code wrote is in the transcript.
+        console.log(`cotta-shim for session ${record.sessionId} is gone; not taking it over.`)
         this.liveRuntimeStore.delete(record.sessionId, record.socketPath)
         continue
       }
@@ -648,7 +648,7 @@ export class LiveTurnManager {
     this.denyPendingToolApprovals(runtime, 'Session closed before permission was answered.')
     if (hadPendingApprovals && !activeUserMessageUuid) this.setRunState(runtime, { phase: 'idle', activeUserMessageUuid: null })
     this.clearIdleTimer(runtime)
-    if (runtime.query.runnerSocket) this.liveRuntimeStore?.delete(runtime.sessionId, runtime.query.runnerSocket)
+    if (runtime.query.shimSocket) this.liveRuntimeStore?.delete(runtime.sessionId, runtime.query.shimSocket)
     const removedCurrentRuntime = this.runtimes.get(runtime.sessionId) === runtime
     if (removedCurrentRuntime) this.runtimes.delete(runtime.sessionId)
     // A stale runtime is mid external-owner handoff / CLI-idle rebuild, which still reads these counters;
@@ -1000,7 +1000,7 @@ export class LiveTurnManager {
     permissionMode: PermissionMode
     model?: ModelSelection | DefaultTurnOption
     effort?: EffortLevel | null
-    /** A runner a previous daemon started, taken over instead of starting Claude Code. */
+    /** A shim a previous daemon started, taken over instead of starting Claude Code. */
     attach?: LiveRuntimeRecord
   }): SessionRuntime {
     const projectPath = projectPathFromId(input.projectId)
@@ -1072,7 +1072,7 @@ export class LiveTurnManager {
       startedAtMs: input.attach?.startedAtMs ?? Date.now(),
     }
     if (input.attach) {
-      // What the previous daemon knew; the runner's replay brings back what Claude Code said since.
+      // What the previous daemon knew; the shim's replay brings back what Claude Code said since.
       runtime.currentUserMessageUuid = input.attach.currentUserMessageUuid
       runtime.slashSubmissionUuid = input.attach.slashSubmissionUuid
       runtime.liveBackgroundTasks = input.attach.backgroundTasks as LiveBackgroundTask[]

@@ -62,9 +62,9 @@ export type QueryOptions = {
 }
 export interface Query extends AsyncIterable<SDKMessage> {
   readonly pid: number | undefined
-  /** The runner's socket, when Claude Code runs under cotta-runner. */
-  readonly runnerSocket?: string
-  /** With a runner: lets go of it, leaving Claude Code running for the next daemon to take over. */
+  /** The shim's socket, when Claude Code runs under cotta-shim. */
+  readonly shimSocket?: string
+  /** With a shim: lets go of it, leaving Claude Code running for the next daemon to take over. */
   detach?(): void
   initializationResult(): Promise<ModelCatalogResponse>
   interrupt(): Promise<void>

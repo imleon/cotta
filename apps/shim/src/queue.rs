@@ -159,7 +159,7 @@ mod tests {
     use super::*;
 
     fn temp_spool(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cotta-runner-queue-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cotta-shim-queue-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("spool")
     }

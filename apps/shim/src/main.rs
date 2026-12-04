@@ -1,6 +1,6 @@
-//! `cotta-runner`: holds one child's pipes (Claude Code, started by the Cotta daemon) so the child outlives daemon
+//! `cotta-shim`: holds one child's pipes (Claude Code, started by the Cotta daemon) so the child outlives daemon
 //! restarts. Every stdout line is numbered and kept until the connected client acknowledges it; the client reaches the
-//! runner over a private unix socket. The wire protocol is in PROTOCOL.md.
+//! shim over a private unix socket. The wire protocol is in PROTOCOL.md.
 
 mod queue;
 
@@ -23,7 +23,7 @@ const PROTOCOL: u32 = 1;
 const STDERR_TAIL_BYTES: usize = 64 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const KILL_GRACE: Duration = Duration::from_secs(5);
-const USAGE: &str = "usage: cotta-runner claude --socket <path> [--cwd <dir>] [--spool-dir <dir>] [--queue-memory-bytes N] [--orphan-timeout-secs N] -- <command> [args...]";
+const USAGE: &str = "usage: cotta-shim claude --socket <path> [--cwd <dir>] [--spool-dir <dir>] [--queue-memory-bytes N] [--orphan-timeout-secs N] -- <command> [args...]";
 
 struct Options {
     socket: PathBuf,
@@ -97,7 +97,7 @@ impl Log {
 
     fn line(&self, message: &str) {
         if let Some(file) = self.file.lock().unwrap().as_mut() {
-            let _ = writeln!(file, "{} [cotta-runner {}] {message}", utc_now(), std::process::id());
+            let _ = writeln!(file, "{} [cotta-shim {}] {message}", utc_now(), std::process::id());
         }
     }
 }
@@ -140,11 +140,11 @@ struct State {
     /// Since when no client is connected (start, or the last disconnect).
     alone_since: Option<Instant>,
     last_output: Instant,
-    /// Stopping the child because no client came back; the runner exits once it has.
+    /// Stopping the child because no client came back; the shim exits once it has.
     orphaned: bool,
 }
 
-struct Runner {
+struct Shim {
     state: Mutex<State>,
     changed: Condvar,
     stdin: Mutex<Option<ChildStdin>>,
@@ -171,14 +171,14 @@ fn main() -> ExitCode {
     match run(options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("cotta-runner: {error}");
+            eprintln!("cotta-shim: {error}");
             ExitCode::FAILURE
         }
     }
 }
 
 fn run(options: Options) -> io::Result<()> {
-    // Its own session: stopping the daemon's service (launchd stops the job's process group) leaves the runner be.
+    // Its own session: stopping the daemon's service (launchd stops the job's process group) leaves the shim be.
     unsafe {
         libc::setsid();
         libc::signal(libc::SIGTERM, request_stop as *const () as libc::sighandler_t);
@@ -231,9 +231,9 @@ fn run(options: Options) -> io::Result<()> {
             .socket
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "runner".into())
+            .unwrap_or_else(|| "shim".into())
     );
-    let runner = Arc::new(Runner {
+    let shim = Arc::new(Shim {
         state: Mutex::new(State {
             queue: Queue::new(spool_dir.join(spool_name), options.queue_memory_bytes),
             stderr_tail: VecDeque::new(),
@@ -255,26 +255,26 @@ fn run(options: Options) -> io::Result<()> {
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let stdout_thread = {
-        let runner = runner.clone();
-        thread::spawn(move || pump_stdout(&runner, stdout))
+        let shim = shim.clone();
+        thread::spawn(move || pump_stdout(&shim, stdout))
     };
     {
-        let runner = runner.clone();
-        thread::spawn(move || pump_stderr(&runner, stderr));
+        let shim = shim.clone();
+        thread::spawn(move || pump_stderr(&shim, stderr));
     }
     {
-        let runner = runner.clone();
-        thread::spawn(move || wait_child(&runner, child, stdout_thread));
+        let shim = shim.clone();
+        thread::spawn(move || wait_child(&shim, child, stdout_thread));
     }
     {
-        let runner = runner.clone();
-        thread::spawn(move || accept_clients(&runner, listener));
+        let shim = shim.clone();
+        thread::spawn(move || accept_clients(&shim, listener));
     }
 
-    supervise(&runner, &options);
+    supervise(&shim, &options);
     let _ = std::fs::remove_file(&options.socket);
-    runner.state.lock().unwrap().queue.drop_spool();
-    runner.log.line("exiting");
+    shim.state.lock().unwrap().queue.drop_spool();
+    shim.log.line("exiting");
     Ok(())
 }
 
@@ -290,7 +290,7 @@ fn bind_private(path: &Path) -> io::Result<UnixListener> {
         if UnixStream::connect(path).is_ok() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
-                format!("another runner listens on {}", path.display()),
+                format!("another shim listens on {}", path.display()),
             ));
         }
         std::fs::remove_file(path)?;
@@ -304,22 +304,22 @@ fn bind_private(path: &Path) -> io::Result<UnixListener> {
 }
 
 /// Writes to the connected client; a client that cannot take it is dropped (it reconnects and resumes).
-fn send(state: &mut State, runner: &Runner, line: &[u8]) {
+fn send(state: &mut State, shim: &Shim, line: &[u8]) {
     let Some(client) = state.client.as_mut() else { return };
     if client.stream.write_all(line).is_err() {
         let id = client.id;
-        drop_client(state, runner, id, "write failed");
+        drop_client(state, shim, id, "write failed");
     }
 }
 
-fn drop_client(state: &mut State, runner: &Runner, id: u64, reason: &str) {
+fn drop_client(state: &mut State, shim: &Shim, id: u64, reason: &str) {
     if state.client.as_ref().is_some_and(|client| client.id == id) {
         if let Some(client) = state.client.take() {
             let _ = client.stream.shutdown(std::net::Shutdown::Both);
         }
         state.alone_since = Some(Instant::now());
-        runner.log.line(&format!("client {id} disconnected ({reason})"));
-        runner.changed.notify_all();
+        shim.log.line(&format!("client {id} disconnected ({reason})"));
+        shim.changed.notify_all();
     }
 }
 
@@ -353,38 +353,38 @@ fn read_line(reader: &mut impl BufRead) -> Option<Vec<u8>> {
     }
 }
 
-fn pump_stdout(runner: &Runner, stdout: impl Read) {
+fn pump_stdout(shim: &Shim, stdout: impl Read) {
     let mut reader = BufReader::new(stdout);
     while let Some(line) = read_line(&mut reader) {
-        let mut state = runner.state.lock().unwrap();
+        let mut state = shim.state.lock().unwrap();
         state.last_output = Instant::now();
         match state.queue.push(line.clone()) {
             Ok((seq, spilled)) => {
                 if spilled {
-                    runner.log.line(&format!(
+                    shim.log.line(&format!(
                         "spilled to {} ({} lines spooled)",
                         state.queue.spool_path().display(),
                         state.queue.spooled_lines()
                     ));
                 }
-                send(&mut state, runner, &output_frame(seq, &line));
+                send(&mut state, shim, &output_frame(seq, &line));
             }
-            Err(error) => runner.log.line(&format!("could not keep line: {error}")),
+            Err(error) => shim.log.line(&format!("could not keep line: {error}")),
         }
     }
 }
 
-fn pump_stderr(runner: &Runner, stderr: impl Read) {
+fn pump_stderr(shim: &Shim, stderr: impl Read) {
     let mut reader = BufReader::new(stderr);
     while let Some(line) = read_line(&mut reader) {
-        let mut state = runner.state.lock().unwrap();
+        let mut state = shim.state.lock().unwrap();
         state.stderr_tail_bytes += line.len();
         state.stderr_tail.push_back(line.clone());
         while state.stderr_tail_bytes > STDERR_TAIL_BYTES {
             let Some(old) = state.stderr_tail.pop_front() else { break };
             state.stderr_tail_bytes -= old.len();
         }
-        send(&mut state, runner, &stderr_frame(&line));
+        send(&mut state, shim, &stderr_frame(&line));
     }
 }
 
@@ -407,50 +407,50 @@ fn exit_json(status: std::process::ExitStatus) -> String {
 }
 
 /// Records the exit once every output line is queued, so `X` always follows the child's last `O`.
-fn wait_child(runner: &Runner, mut child: Child, stdout_thread: thread::JoinHandle<()>) {
+fn wait_child(shim: &Shim, mut child: Child, stdout_thread: thread::JoinHandle<()>) {
     let _ = stdout_thread.join();
     let status = child.wait();
     let exit = match status {
         Ok(status) => exit_json(status),
         Err(_) => "{\"code\":null}".to_string(),
     };
-    let mut state = runner.state.lock().unwrap();
-    runner.log.line(&format!("child exited {exit}"));
+    let mut state = shim.state.lock().unwrap();
+    shim.log.line(&format!("child exited {exit}"));
     state.child_exit = Some(exit.clone());
     if state.client.is_some() {
-        send(&mut state, runner, format!("X {exit}\n").as_bytes());
+        send(&mut state, shim, format!("X {exit}\n").as_bytes());
         state.exit_delivered = state.client.is_some();
     }
-    runner.changed.notify_all();
+    shim.changed.notify_all();
 }
 
-fn accept_clients(runner: &Arc<Runner>, listener: UnixListener) {
+fn accept_clients(shim: &Arc<Shim>, listener: UnixListener) {
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
-        let runner = runner.clone();
-        thread::spawn(move || serve_client(&runner, stream));
+        let shim = shim.clone();
+        thread::spawn(move || serve_client(&shim, stream));
     }
 }
 
-fn hello(runner: &Runner, state: &State) -> String {
+fn hello(shim: &Shim, state: &State) -> String {
     format!(
-        "H {{\"runner\":\"cotta-runner\",\"protocol\":{PROTOCOL},\"mode\":\"claude\",\"version\":\"{}\",\"pid\":{},\"child_exited\":{}}}\n",
+        "H {{\"shim\":\"cotta-shim\",\"protocol\":{PROTOCOL},\"mode\":\"claude\",\"version\":\"{}\",\"pid\":{},\"child_exited\":{}}}\n",
         env!("CARGO_PKG_VERSION"),
-        runner.child_pid,
+        shim.child_pid,
         state.child_exit.as_deref().unwrap_or("null")
     )
 }
 
-fn serve_client(runner: &Runner, stream: UnixStream) {
-    let id = runner.next_client.fetch_add(1, Ordering::SeqCst);
+fn serve_client(shim: &Shim, stream: UnixStream) {
+    let id = shim.next_client.fetch_add(1, Ordering::SeqCst);
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let Ok(mut writer) = stream.try_clone() else { return };
     let mut reader = BufReader::new(stream);
 
     // Greeting and the stderr tail; the client then says where to resume.
     {
-        let state = runner.state.lock().unwrap();
-        let mut greeting = hello(runner, &state).into_bytes();
+        let state = shim.state.lock().unwrap();
+        let mut greeting = hello(shim, &state).into_bytes();
         for line in &state.stderr_tail {
             greeting.extend_from_slice(&stderr_frame(line));
         }
@@ -466,17 +466,17 @@ fn serve_client(runner: &Runner, stream: UnixStream) {
     {
         Some(seq) => seq,
         None => {
-            runner.log.line(&format!("client {id} did not resume; closing"));
+            shim.log.line(&format!("client {id} did not resume; closing"));
             return;
         }
     };
 
     // Replay and become the client under one lock, so no live line is missed or sent twice.
     {
-        let mut state = runner.state.lock().unwrap();
+        let mut state = shim.state.lock().unwrap();
         if let Some(previous) = state.client.take() {
             let _ = previous.stream.shutdown(std::net::Shutdown::Both);
-            runner.log.line(&format!("client {} replaced", previous.id));
+            shim.log.line(&format!("client {} replaced", previous.id));
         }
         let mut replay = Vec::new();
         match state.queue.lines_after(resume_after) {
@@ -485,7 +485,7 @@ fn serve_client(runner: &Runner, stream: UnixStream) {
                     replay.extend_from_slice(&output_frame(seq, &line));
                 }
             }
-            Err(error) => runner.log.line(&format!("could not read the queue: {error}")),
+            Err(error) => shim.log.line(&format!("could not read the queue: {error}")),
         }
         if let Some(exit) = &state.child_exit {
             replay.extend_from_slice(format!("X {exit}\n").as_bytes());
@@ -494,8 +494,8 @@ fn serve_client(runner: &Runner, stream: UnixStream) {
             // The previous client is gone and this one could not take the replay: no client now, so the orphan
             // timeout starts from here (without this it never would).
             state.alone_since = Some(Instant::now());
-            runner.log.line(&format!("client {id} could not take the replay; closing"));
-            runner.changed.notify_all();
+            shim.log.line(&format!("client {id} could not take the replay; closing"));
+            shim.changed.notify_all();
             return;
         }
         if state.child_exit.is_some() {
@@ -503,17 +503,17 @@ fn serve_client(runner: &Runner, stream: UnixStream) {
         }
         state.client = Some(Client { id, stream: writer });
         state.alone_since = None;
-        runner.log.line(&format!("client {id} connected, resumed after {resume_after}"));
-        runner.changed.notify_all();
+        shim.log.line(&format!("client {id} connected, resumed after {resume_after}"));
+        shim.changed.notify_all();
     }
 
     while let Some(line) = read_line(&mut reader) {
-        if !handle_command(runner, id, &line) {
+        if !handle_command(shim, id, &line) {
             break;
         }
     }
-    let mut state = runner.state.lock().unwrap();
-    drop_client(&mut state, runner, id, "closed");
+    let mut state = shim.state.lock().unwrap();
+    drop_client(&mut state, shim, id, "closed");
 }
 
 fn parse_u64(bytes: &[u8]) -> Option<u64> {
@@ -521,43 +521,42 @@ fn parse_u64(bytes: &[u8]) -> Option<u64> {
 }
 
 /// One client line; false when the client is no longer the current one.
-fn handle_command(runner: &Runner, id: u64, line: &[u8]) -> bool {
-    if !runner.state.lock().unwrap().client.as_ref().is_some_and(|client| client.id == id) {
+fn handle_command(shim: &Shim, id: u64, line: &[u8]) -> bool {
+    if !shim.state.lock().unwrap().client.as_ref().is_some_and(|client| client.id == id) {
         return false;
     }
     match line.first() {
         Some(b'A') if line.get(1) == Some(&b' ') => {
             if let Some(seq) = parse_u64(&line[2..]) {
-                let mut state = runner.state.lock().unwrap();
+                let mut state = shim.state.lock().unwrap();
                 state.queue.ack(seq);
-                runner.changed.notify_all();
+                shim.changed.notify_all();
             }
         }
         Some(b'I') if line.get(1) == Some(&b' ') => {
-            let mut stdin = runner.stdin.lock().unwrap();
+            let mut stdin = shim.stdin.lock().unwrap();
             if let Some(pipe) = stdin.as_mut() {
                 let mut input = line[2..].to_vec();
                 input.push(b'\n');
                 if pipe.write_all(&input).and_then(|_| pipe.flush()).is_err() {
-                    runner.log.line("child stdin closed");
+                    shim.log.line("child stdin closed");
                     *stdin = None;
                 }
             }
         }
         Some(b'E') if line.len() == 1 => {
-            runner.stdin.lock().unwrap().take();
-            runner.log.line("closed child stdin");
+            shim.stdin.lock().unwrap().take();
+            shim.log.line("closed child stdin");
         }
         Some(b'K') if line.get(1) == Some(&b' ') => match signal_named(&line[2..]) {
             Some(signal) => {
-                runner
-                    .log
+                shim.log
                     .line(&format!("signal {} to the child", String::from_utf8_lossy(&line[2..])));
-                signal_child(runner.child_pid, signal);
+                signal_child(shim.child_pid, signal);
             }
-            None => runner.log.line("ignored an unknown signal"),
+            None => shim.log.line("ignored an unknown signal"),
         },
-        _ => runner.log.line(&format!(
+        _ => shim.log.line(&format!(
             "ignored a client line starting {:?}",
             line.first().map(|byte| *byte as char)
         )),
@@ -584,13 +583,13 @@ fn signal_child(pid: u32, signal: libc::c_int) {
 }
 
 /// Waits until it is time to go: the child has exited and its output and exit reached a client (or nobody came for
-/// the orphan timeout), or the runner was asked to stop.
-fn supervise(runner: &Runner, options: &Options) {
+/// the orphan timeout), or the shim was asked to stop.
+fn supervise(shim: &Shim, options: &Options) {
     let mut term_sent_at: Option<Instant> = None;
     let mut killed = false;
     loop {
-        let state = runner.state.lock().unwrap();
-        let (mut state, _) = runner.changed.wait_timeout(state, Duration::from_millis(200)).unwrap();
+        let state = shim.state.lock().unwrap();
+        let (mut state, _) = shim.changed.wait_timeout(state, Duration::from_millis(200)).unwrap();
         let orphan = state.alone_since.is_some_and(|since| since.elapsed() >= options.orphan_timeout);
         let stop = STOP_REQUESTED.load(Ordering::SeqCst);
 
@@ -610,14 +609,14 @@ fn supervise(runner: &Runner, options: &Options) {
                 None
             };
             if let Some(reason) = reason {
-                runner.log.line(reason);
+                shim.log.line(reason);
                 state.orphaned = true;
                 term_sent_at = Some(Instant::now());
-                signal_child(runner.child_pid, libc::SIGTERM);
+                signal_child(shim.child_pid, libc::SIGTERM);
             }
         } else if !killed && term_sent_at.is_some_and(|at| at.elapsed() >= KILL_GRACE) {
-            runner.log.line("the child did not stop; killing it");
-            signal_child(runner.child_pid, libc::SIGKILL);
+            shim.log.line("the child did not stop; killing it");
+            signal_child(shim.child_pid, libc::SIGKILL);
             killed = true;
         }
     }

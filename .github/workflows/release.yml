@@ -35,14 +35,14 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      # The runner (apps/runner): static on Linux (musl), so it runs whatever the machine's glibc.
-      - name: Build the runner
+      # The shim (apps/shim): static on Linux (musl), so it runs whatever the machine's glibc.
+      - name: Build the shim
         run: |
           if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -y -q musl-tools; fi
           rustup target add ${{ matrix.rust_target }}
-          cargo build --release --locked --manifest-path apps/runner/Cargo.toml --target ${{ matrix.rust_target }}
-          file apps/runner/target/${{ matrix.rust_target }}/release/cotta-runner
-      - run: node apps/daemon/scripts/build-dist.mjs --out dist-release --runner apps/runner/target/${{ matrix.rust_target }}/release/cotta-runner
+          cargo build --release --locked --manifest-path apps/shim/Cargo.toml --target ${{ matrix.rust_target }}
+          file apps/shim/target/${{ matrix.rust_target }}/release/cotta-shim
+      - run: node apps/daemon/scripts/build-dist.mjs --out dist-release --shim apps/shim/target/${{ matrix.rust_target }}/release/cotta-shim
       - uses: actions/upload-artifact@v7
         with:
           name: daemon-${{ matrix.platform }}

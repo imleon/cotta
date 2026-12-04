@@ -23,4 +23,4 @@ dist-release/
 out/
 release/
 .DS_Store
-apps/runner/target/
+apps/shim/target/

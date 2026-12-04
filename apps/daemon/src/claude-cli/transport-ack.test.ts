@@ -1,11 +1,11 @@
 import { EventEmitter } from 'node:events'
 import { PassThrough, Writable } from 'node:stream'
 import { describe, expect, it } from 'vitest'
-import type { ClaudeChild } from './runner-child.js'
+import type { ClaudeChild } from './shim-child.js'
 import { CliTransport } from './transport.js'
 
-/** A runner-backed child without a runner: lines are fed by the test, acknowledgements recorded. */
-class FakeRunnerChild extends EventEmitter implements ClaudeChild {
+/** A shim-backed child without a shim: lines are fed by the test, acknowledgements recorded. */
+class FakeShimChild extends EventEmitter implements ClaudeChild {
   readonly pid = 4242
   readonly stdout = new PassThrough()
   readonly stderr = new PassThrough()
@@ -30,9 +30,9 @@ class FakeRunnerChild extends EventEmitter implements ClaudeChild {
 
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 
-describe('CliTransport acknowledgements through a runner', () => {
+describe('CliTransport acknowledgements through a shim', () => {
   it('acknowledges a message once its consumer asks for the next one', async () => {
-    const child = new FakeRunnerChild()
+    const child = new FakeShimChild()
     const transport = new CliTransport(child)
     const messages = transport[Symbol.asyncIterator]()
     child.line(1, { type: 'system', subtype: 'init' })
@@ -50,7 +50,7 @@ describe('CliTransport acknowledgements through a runner', () => {
   })
 
   it('holds a permission request (and everything after it) until it is answered', async () => {
-    const child = new FakeRunnerChild()
+    const child = new FakeShimChild()
     let answer!: () => void
     const transport = new CliTransport(child, {
       canUseTool: () =>
@@ -75,7 +75,7 @@ describe('CliTransport acknowledgements through a runner', () => {
   })
 
   it('acknowledges control responses at once', async () => {
-    const child = new FakeRunnerChild()
+    const child = new FakeShimChild()
     const transport = new CliTransport(child)
     const request = transport.request({ subtype: 'interrupt' })
     await tick()

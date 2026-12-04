@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { COMPOSER_TURN_BODY_MAX_BYTES } from '@cotta/shared'
-import type { ClaudeChild } from './runner-child.js'
+import type { ClaudeChild } from './shim-child.js'
 import type { CanUseToolOptions, PermissionResult, PermissionUpdate, SDKMessage } from './types.js'
 
 // Must exceed COMPOSER_TURN_BODY_MAX_BYTES (20 MiB decoded images -> ~26.7 MiB base64 + JSON envelope).
@@ -28,8 +28,8 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
   private readonly callbacks = new Map<string, AbortController>()
   private readonly messages: Array<{ message: SDKMessage; seq: number | undefined }> = []
   private readonly waiters: Array<{ resolve: (value: IteratorResult<SDKMessage>) => void; reject: (error: Error) => void }> = []
-  // Runner line numbers not yet safe to drop: an SDK message until its consumer asks for the next one, a permission
-  // request until it is answered. The runner keeps (and replays to a later daemon) everything from the lowest.
+  // Shim line numbers not yet safe to drop: an SDK message until its consumer asks for the next one, a permission
+  // request until it is answered. The shim keeps (and replays to a later daemon) everything from the lowest.
   private readonly outstanding = new Set<number>()
   private highestSeq = 0
   private ackedSeq = 0
@@ -204,7 +204,7 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
 
   private readonly acknowledge: ((seq: number) => void) | undefined
 
-  /** A runner line is handled; acknowledge everything below the lowest line still outstanding. */
+  /** A shim line is handled; acknowledge everything below the lowest line still outstanding. */
   private settle(seq: number | undefined): void {
     if (seq === undefined || !this.acknowledge) return
     this.outstanding.delete(seq)
@@ -242,7 +242,7 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
       const request = record(frame.request)
       if (typeof frame.request_id !== 'string' || !request || typeof request.subtype !== 'string') throw new Error('Invalid Claude Code CLI control request.')
       if (this.callbacks.has(frame.request_id)) throw new Error('Duplicate Claude Code CLI control request ID.')
-      // Held until answered: a daemon that restarts meanwhile gets the request again from the runner.
+      // Held until answered: a daemon that restarts meanwhile gets the request again from the shim.
       void this.respond(frame.request_id, request).finally(() => this.settle(seq))
       return
     }
@@ -318,7 +318,7 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
   private sendSignal(signal: NodeJS.Signals): void {
     if (this.childExited || this.exited) return
     if (this.child.acknowledge) {
-      // Under cotta-runner the runner signals Claude Code's process group (K), and queues it until it has answered,
+      // Under cotta-shim the shim signals Claude Code's process group (K), and queues it until it has answered,
       // when the pid is not known here yet. A kill also goes straight to the group when it is: forceClose runs just
       // before the daemon exits, when a K may not leave the socket in time.
       this.child.kill(signal)

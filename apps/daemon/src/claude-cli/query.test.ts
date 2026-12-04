@@ -8,13 +8,13 @@ import type { Query, SDKUserMessage } from './types.js'
 const { spawnMock } = vi.hoisted(() => ({ spawnMock: vi.fn() }))
 vi.mock('node:child_process', () => ({ spawn: spawnMock }))
 vi.mock('./executable.js', async (original) => ({ ...(await original<typeof import('./executable.js')>()), resolveClaudeExecutable: () => '/system/claude' }))
-// Claude Code always runs under cotta-runner (tested with the real runner in runner-child.test.ts); here the runner
+// Claude Code always runs under cotta-shim (tested with the real shim in shim-child.test.ts); here the shim
 // is left out and the planted child stands for Claude Code itself.
-vi.mock('./runner-child.js', () => ({
-  resolveRunnerExecutable: () => '/system/cotta-runner',
-  RunnerChild: class {
+vi.mock('./shim-child.js', () => ({
+  resolveShimExecutable: () => '/system/cotta-shim',
+  ShimChild: class {
     constructor(launch: { command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv }) {
-      // biome-ignore lint/correctness/noConstructorReturn: stands in for the runner with the planted child
+      // biome-ignore lint/correctness/noConstructorReturn: stands in for the shim with the planted child
       return spawnMock(launch.command, launch.args, { cwd: launch.cwd, env: launch.env })
     }
   },

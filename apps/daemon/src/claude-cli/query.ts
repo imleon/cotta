@@ -1,7 +1,7 @@
 import type { ModelCatalogResponse } from '@cotta/shared'
 import { loginSessionEnvironment } from '../environment.js'
 import { claudeProcessEnv, resolveClaudeExecutable } from './executable.js'
-import { type ClaudeChild, RunnerChild, resolveRunnerExecutable } from './runner-child.js'
+import { type ClaudeChild, resolveShimExecutable, ShimChild } from './shim-child.js'
 import { CliTransport } from './transport.js'
 import type { Query, QueryOptions, SDKControlGetContextUsageResponse, SDKUserMessage } from './types.js'
 
@@ -36,10 +36,10 @@ export function query({ prompt, options }: { prompt: AsyncIterable<SDKUserMessag
   // A fresh login's environment, as if the user had started Claude Code in a terminal; never the daemon's own. The
   // caller adds only what this session needs (a provider for the model catalog, the auto-compact level).
   const env = claudeProcessEnv({ ...loginSessionEnvironment(), ...options.env, CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS: '1' })
-  // Always under cotta-runner, which holds Claude Code's pipes so it outlives daemon restarts.
-  const runner = resolveRunnerExecutable()
-  if (!runner) throw new Error('cotta-runner was not found (bin/cotta-runner next to the daemon, or COTTA_RUNNER_PATH).')
-  const child: ClaudeChild = new RunnerChild({ runner, command: resolveClaudeExecutable(), args, cwd: options.cwd, env })
+  // Always under cotta-shim, which holds Claude Code's pipes so it outlives daemon restarts.
+  const shim = resolveShimExecutable()
+  if (!shim) throw new Error('cotta-shim was not found (bin/cotta-shim next to the daemon, or COTTA_SHIM_PATH).')
+  const child: ClaudeChild = new ShimChild({ shim, command: resolveClaudeExecutable(), args, cwd: options.cwd, env })
   const redactValues = Object.entries(env)
     .filter(([key]) => /token|secret|password|api.?key/i.test(key))
     .map(([, value]) => value ?? '')
@@ -47,8 +47,8 @@ export function query({ prompt, options }: { prompt: AsyncIterable<SDKUserMessag
 }
 
 /**
- * Takes over Claude Code held by a runner that a previous daemon started. It is not initialized again (each process
- * is, once, when it starts); the model catalog is the one this machine cached. The runner replays every line not
+ * Takes over Claude Code held by a shim that a previous daemon started. It is not initialized again (each process
+ * is, once, when it starts); the model catalog is the one this machine cached. The shim replays every line not
  * yet acknowledged, then forwards live ones.
  */
 export function attachQuery({
@@ -58,7 +58,7 @@ export function attachQuery({
   prompt: AsyncIterable<SDKUserMessage>
   options: { socketPath: string; claudePid: number | null; modelCatalog: ModelCatalogResponse; canUseTool?: QueryOptions['canUseTool'] }
 }): Query {
-  const child = new RunnerChild({ attach: options.socketPath })
+  const child = new ShimChild({ attach: options.socketPath })
   return queryOverChild(child, prompt, { canUseTool: options.canUseTool, redactValues: [], initialized: options.modelCatalog, expectedPid: options.claudePid })
 }
 
@@ -68,7 +68,7 @@ function queryOverChild(
   options: { canUseTool?: QueryOptions['canUseTool']; redactValues: string[]; initialized?: ModelCatalogResponse; expectedPid?: number | null },
 ): Query {
   const transport = new CliTransport(child, { canUseTool: options.canUseTool, processGroup: process.platform !== 'win32', redactValues: options.redactValues })
-  // Register as soon as the pid is known (at once, recorded by the daemon that started it, or when the runner reports
+  // Register as soon as the pid is known (at once, recorded by the daemon that started it, or when the shim reports
   // it); an error or close request does not prove the child exited.
   let ownedPid = child.pid ?? options.expectedPid ?? undefined
   if (ownedPid !== undefined) ownedProcesses.set(ownedPid, transport)
@@ -139,9 +139,9 @@ function queryOverChild(
     get pid() {
       return child.pid
     },
-    ...(child instanceof RunnerChild
+    ...(child instanceof ShimChild
       ? {
-          runnerSocket: child.socketPath,
+          shimSocket: child.socketPath,
           detach: () => {
             if (ownedPid !== undefined && ownedProcesses.get(ownedPid) === transport) ownedProcesses.delete(ownedPid)
             child.detach()

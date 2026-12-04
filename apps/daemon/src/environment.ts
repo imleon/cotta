@@ -194,12 +194,12 @@ let appliedEnvironment: DetectedEnvironment | null = null
 
 /**
  * What a login session carries beyond what login(1) hands the shell: on Linux pam_systemd sets these for an SSH login,
- * and `systemd-run --user` (which moves cotta-runner out of the daemon's service) needs them to reach the user's bus.
+ * and `systemd-run --user` (which moves cotta-shim out of the daemon's service) needs them to reach the user's bus.
  */
 const SESSION_VARIABLES = ['XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']
 
 /**
- * The environment Claude Code (and cotta-runner) start with: what a fresh login gives the user, as if they opened a
+ * The environment Claude Code (and cotta-shim) start with: what a fresh login gives the user, as if they opened a
  * terminal or came in over SSH. That is the login's own variables, the session's, and what their shell's profile and
  * rc files set (the detected environment, PATH included). Nothing of the daemon's process: not its service manager's
  * variables (INVOCATION_ID, XPC_SERVICE_NAME, …), nor its own (COTTA_*, PORT); so it is the same whether launchd,

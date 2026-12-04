@@ -1,5 +1,5 @@
 [package]
-name = "cotta-runner"
+name = "cotta-shim"
 version = "0.1.0"
 edition = "2024"
 description = "Holds a child's pipes (Claude Code) for the Cotta daemon, so it outlives daemon restarts"
@@ -7,7 +7,7 @@ license = "Apache-2.0"
 publish = false
 
 [[bin]]
-name = "cotta-runner"
+name = "cotta-shim"
 path = "src/main.rs"
 
 [dependencies]

@@ -2,9 +2,9 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { PermissionMode } from '@cotta/shared'
 
 /**
- * A session whose Claude Code runs under cotta-runner, as far as a later daemon needs to take it over: where the
- * runner listens, and what only the daemon knew (the turn in progress, background tasks). What Claude Code writes is
- * not here: the runner replays every line the daemon has not acknowledged.
+ * A session whose Claude Code runs under cotta-shim, as far as a later daemon needs to take it over: where the
+ * shim listens, and what only the daemon knew (the turn in progress, background tasks). What Claude Code writes is
+ * not here: the shim replays every line the daemon has not acknowledged.
  */
 export type LiveRuntimeRecord = {
   sessionId: string
@@ -51,7 +51,7 @@ export class LiveRuntimeStore {
       )
   }
 
-  /** Removes the record, only while it still names this runner (a newer runtime may have replaced it). */
+  /** Removes the record, only while it still names this shim (a newer runtime may have replaced it). */
   delete(sessionId: string, socketPath: string): void {
     this.db.prepare('DELETE FROM live_runtimes WHERE session_id = ? AND socket_path = ?').run(sessionId, socketPath)
   }

@@ -254,7 +254,7 @@ function createSessionSettingsTables(db: DatabaseSync): void {
   `)
 }
 
-/** Sessions whose Claude Code runs under cotta-runner (live-runtime-store.ts). */
+/** Sessions whose Claude Code runs under cotta-shim (live-runtime-store.ts). */
 function createLiveRuntimeTables(db: DatabaseSync): void {
   db.exec(`
     CREATE TABLE live_runtimes (

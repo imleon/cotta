@@ -140,7 +140,8 @@ export function TerminalPanel({ className, open = true, machineId, cwd, terminal
       host.removeEventListener('focusin', onFocus)
       host.removeEventListener('focusout', onBlur)
       input.dispose()
-      // Leaving the window or closing the tab detaches; the shell stays on the machine until it is closed or expires.
+      // Leaving the window detaches; the shell keeps running on the machine until it is closed or exits (the sidebar
+      // lists terminals no tab shows).
       const socket = socketRef.current
       socketRef.current = null
       socket?.close()
@@ -183,7 +184,7 @@ export function TerminalPanel({ className, open = true, machineId, cwd, terminal
       if (CLOSE_ENDED.has(event.code)) return ended('The shell exited.')
       if (event.code === CLOSE_TAKEN_OVER) return setPhase({ kind: 'disconnected', message: 'This terminal was opened in another window.' })
       setPhase({ kind: 'disconnected', message: 'The connection to the machine was lost.' })
-      // A terminal the machine no longer has (it restarted, or the terminal expired) cannot be reconnected.
+      // A terminal the machine no longer has (its shell exited, or it was closed elsewhere) cannot be reconnected.
       void api
         .listTerminals()
         .then((terminals) => {

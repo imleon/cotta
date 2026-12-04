@@ -1,4 +1,13 @@
-import { type AppSettings, appSettingsSchema, type ProjectSessionSearchMatch, type ProjectSessionSearchResult, type ProjectSummary, type SessionPin, type SessionSummary } from '@cotta/shared'
+import {
+  type AppSettings,
+  appSettingsSchema,
+  type ProjectSessionSearchMatch,
+  type ProjectSessionSearchResult,
+  type ProjectSummary,
+  type SessionPin,
+  type SessionSummary,
+  type TerminalInfo,
+} from '@cotta/shared'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Group, Panel, Separator, usePanelRef } from 'react-resizable-panels'
@@ -459,6 +468,13 @@ export function WorkspaceShell() {
     revealTools()
   }
 
+  /** Opens a tab on a terminal that runs on a machine already (no tab here shows it): the tab attaches to it. */
+  function openRunningTerminal(onMachineId: string, terminal: TerminalInfo) {
+    if (!host.terminal) return
+    setToolsArea((current) => addTab(current, current.focusedPaneId, { kind: 'terminal', id: defaultIdFactory(), machineId: onMachineId, cwd: terminal.cwd, terminalId: terminal.id }) ?? current)
+    revealTools()
+  }
+
   /** The sidebar's Terminal entry: shows the latest terminal tab, or opens one where the focused session works. */
   function toggleTerminal() {
     if (terminalShown) {
@@ -728,6 +744,17 @@ export function WorkspaceShell() {
   const toolsShown = workspaceActive && toolsOpen && (toolsMode === 'docked' || toolsOverlayOpen)
   const toolsActiveTab = focusedPane(toolsArea).tabs.find((tab) => tab.id === focusedPane(toolsArea).activeTabId)
   const terminalShown = toolsShown && toolsActiveTab?.kind === 'terminal'
+  /** Per machine, the terminals a tab here shows (the sidebar lists only the others). */
+  const openTerminalIdsByMachine = useMemo(() => {
+    const byMachine = new Map<string, Set<string>>()
+    for (const { tab } of terminalTabs(toolsArea)) {
+      if (!tab.terminalId) continue
+      const ids = byMachine.get(tab.machineId) ?? new Set<string>()
+      ids.add(tab.terminalId)
+      byMachine.set(tab.machineId, ids)
+    }
+    return byMachine
+  }, [toolsArea])
   const sidebarCollapsed = effectiveSidebarWidth <= APP_SIDEBAR_COLLAPSE_WIDTH
   // The selected machine's section resolves the selection; until it reports, nothing is shown for it.
   const selectedProject = selectedView?.project
@@ -1213,6 +1240,8 @@ export function WorkspaceShell() {
               handleRef={callbacks.handleRef}
               onOpenMachine={directory.onOpenMachine ? () => directory.onOpenMachine?.(machine.id) : undefined}
               onOpenTerminal={host.terminal ? (cwd) => openTerminal(machine.id, cwd) : undefined}
+              onOpenRunningTerminal={host.terminal ? (terminal) => openRunningTerminal(machine.id, terminal) : undefined}
+              openTerminalIds={openTerminalIdsByMachine.get(machine.id)}
             />
           </MachineScopeProvider>
         )

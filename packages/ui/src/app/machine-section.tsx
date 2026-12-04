@@ -1,10 +1,11 @@
-import { type ListVersionsEvent, type MachineCompatibility, machineCompatibility, type ProjectSessionSearchResult, type ProjectSummary, type SessionSummary } from '@cotta/shared'
+import { type ListVersionsEvent, type MachineCompatibility, machineCompatibility, type ProjectSessionSearchResult, type ProjectSummary, type SessionSummary, type TerminalInfo } from '@cotta/shared'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { type MutableRefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { PaginationCursorStaleError } from '../api'
 import { type MachineStatus, useMachineApi } from '../client/machine-scope'
 import { type DraggedSession, RailPanesProvider } from '../layout/session-drag'
 import { FolderPicker } from './folder-picker'
+import { RunningTerminals } from './running-terminals'
 import { ProjectListSkeleton, ProjectSessionRail, RailActionsProvider, useProjectSessionData } from './session-history'
 import {
   acknowledgeListRefresh,
@@ -24,6 +25,8 @@ import {
   shouldClearMissingSelection,
 } from './session-query-refresh'
 import type { ToastState } from './turn-composer'
+
+const NO_TERMINALS: ReadonlySet<string> = new Set()
 
 export type OpenSession = { projectId: string; sessionId: string }
 type RailSelection = { projectId: string; sessionId: string }
@@ -90,6 +93,10 @@ export type MachineSectionProps = {
   onOpenMachine?: () => void
   /** Opens a terminal on this machine in a directory (null: home); absent when the host has no terminals. */
   onOpenTerminal?: (cwd: string | null) => void
+  /** Opens a tab on a terminal already running on this machine; absent when the host has no terminals. */
+  onOpenRunningTerminal?: (terminal: TerminalInfo) => void
+  /** The terminals of this machine that a tab in this window shows. */
+  openTerminalIds?: ReadonlySet<string>
 }
 
 const STATUS_LABEL: Record<MachineStatus, string> = { online: 'Online', connecting: 'Connecting', offline: 'Disconnected', attention: 'Needs attention' }
@@ -466,6 +473,7 @@ export function MachineSection(props: MachineSectionProps) {
   const railActions = { openTerminal: props.onOpenTerminal, startInFolder: () => setPickingFolder(true) }
   const content = (
     <RailPanesProvider value={railPanes}>
+      {props.onOpenRunningTerminal ? <RunningTerminals online={machine.status === 'online'} openTerminalIds={props.openTerminalIds ?? NO_TERMINALS} onOpen={props.onOpenRunningTerminal} /> : null}
       <RailActionsProvider value={railActions}>{rail}</RailActionsProvider>
       {pickingFolder ? (
         <FolderPicker

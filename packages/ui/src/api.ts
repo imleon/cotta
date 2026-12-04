@@ -295,13 +295,6 @@ export function createCottaApi(transport: CottaTransport) {
     return ((await response.json()) as { log: string | null }).log
   }
 
-  /** Has the machine fetch the account's preferences now (after a client saved them); the settings then in effect. */
-  async function refreshAccountPreferences(): Promise<SettingsResponse> {
-    const response = await transport.fetch('/api/machine/account-preferences/refresh', { method: 'POST' })
-    if (!response.ok) throw new Error(`Account preferences refresh failed: ${response.status}`)
-    return settingsResponseSchema.parse(await response.json())
-  }
-
   async function refreshModelCatalog(projectId: string | null): Promise<SettingsResponse> {
     const params = projectId ? `?projectId=${encodeURIComponent(projectId)}` : ''
     const response = await transport.fetch(`/api/settings/model-catalog/refresh${params}`, { method: 'POST' })
@@ -614,7 +607,6 @@ export function createCottaApi(transport: CottaTransport) {
     searchProjectSessions,
     fetchSettings,
     saveSettings,
-    refreshAccountPreferences,
     updateMachine,
     fetchMachineUpdateLog,
     refreshModelCatalog,
@@ -673,7 +665,6 @@ export const {
   searchProjectSessions,
   fetchSettings,
   saveSettings,
-  refreshAccountPreferences,
   updateMachine,
   fetchMachineUpdateLog,
   refreshModelCatalog,

@@ -3,15 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { dirname } from 'node:path'
-import {
-  type AccountPreferences,
-  type AccountPreferencesResponse,
-  APP_LOGIN_CALLBACK_PATH,
-  accountPreferencesResponseSchema,
-  appLoginExchangeResponseSchema,
-  type CloudMachine,
-  cloudMachineSchema,
-} from '@cotta/shared/cloud-protocol'
+import { APP_LOGIN_CALLBACK_PATH, appLoginExchangeResponseSchema, type CloudMachine, cloudMachineSchema } from '@cotta/shared/cloud-protocol'
 import { z } from 'zod'
 import type { CloudAccountState } from '../shared/machines.js'
 import type { SecretBox } from './client-identity.js'
@@ -201,24 +193,5 @@ export class CloudAccount {
     } catch {
       return null
     }
-  }
-
-  /** The account's preferences; null when signed out or the cloud cannot be reached. */
-  async preferences(): Promise<AccountPreferencesResponse | null> {
-    try {
-      const response = await this.request('/v1/account/preferences')
-      if (!response?.ok) return null
-      const parsed = accountPreferencesResponseSchema.safeParse(await response.json())
-      return parsed.success ? parsed.data : null
-    } catch {
-      return null
-    }
-  }
-
-  async savePreferences(preferences: AccountPreferences): Promise<AccountPreferencesResponse> {
-    const response = await this.request('/v1/account/preferences', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ preferences }) })
-    if (!response) throw new Error('Sign in to your Cotta account to save these.')
-    if (!response.ok) throw new Error(`Saving to your Cotta account failed (${response.status}).`)
-    return accountPreferencesResponseSchema.parse(await response.json())
   }
 }

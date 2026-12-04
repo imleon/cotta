@@ -2,7 +2,6 @@ import { existsSync, readFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { extname, join, normalize, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { accountPreferencesSchema } from '@cotta/shared/cloud-protocol'
 import { app, BrowserWindow, ipcMain, net, protocol, safeStorage, shell } from 'electron'
 import type { MachineAction } from '../shared/machines.js'
 import { type ClientIdentity, developmentSecretBox, loadOrCreateClientIdentity, type SecretBox } from './client-identity.js'
@@ -190,8 +189,6 @@ app.whenReady().then(() => {
   })
   ipcMain.handle('cloud:cancel-sign-in', () => cloudAccount.cancelSignIn())
   ipcMain.handle('cloud:sign-out', () => cloudAccount.signOut())
-  ipcMain.handle('cloud:preferences', () => cloudAccount.preferences())
-  ipcMain.handle('cloud:save-preferences', (_event, preferences: unknown) => cloudAccount.savePreferences(accountPreferencesSchema.parse(preferences)))
   cloudAccount.subscribe((state) => {
     if (state.status === 'signed_out') machines.forgetAccount()
     for (const window of BrowserWindow.getAllWindows()) window.webContents.send('cloud:changed', state)

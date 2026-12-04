@@ -1,5 +1,5 @@
 import { hostname } from 'node:os'
-import { type DirectPairResponse, settingsResponseSchema } from '@cotta/shared'
+import type { DirectPairResponse } from '@cotta/shared'
 import { createAdaptorServer } from '@hono/node-server'
 import { Hono } from 'hono'
 import { requestId } from 'hono/request-id'
@@ -45,7 +45,6 @@ import type { TerminalRegistry } from './terminal-registry.js'
 import { attachTerminalWebSocket, registerTerminalRoutes } from './terminal-websocket.js'
 import type { TokenUsageStore } from './token-usage-store.js'
 import type { TranscriptIndexStore } from './transcript-index-store.js'
-import { readSettings } from './turn-options.js'
 import type { TurnOptionsStore } from './turn-options-store.js'
 
 // Existing importers (tests, scripts) keep resolving these from the server entry.
@@ -89,7 +88,6 @@ type CreateAppOptions = {
   /** Direct connections: pairing over the direct listener (see direct-listener). */
   direct?: { pairing: DirectPairing; certificateFingerprint: () => string; machine: () => DirectPairResponse['machine'] }
   /** Asks the cloud for the account's preferences now (they otherwise arrive with the next heartbeat). */
-  refreshAccountPreferences?: () => Promise<void>
 }
 
 type CreateAppInput =
@@ -146,14 +144,6 @@ export function createApp(input: CreateAppInput): Hono {
   input.clientAuthenticator?.registerRoutes(app)
   if (input.direct) registerDirectPairRoute(app, { ...input.direct, isDirect: isDirectRequest })
   registerMachineUpdateRoutes(app)
-  // After a client saves account preferences; answers with the settings now in effect.
-  if (input.refreshAccountPreferences) {
-    const refresh = input.refreshAccountPreferences
-    app.post('/api/machine/account-preferences/refresh', async (c) => {
-      await refresh()
-      return c.json(settingsResponseSchema.parse({ settings: readSettings(settingsStore) }))
-    })
-  }
   registerProjectFileRoutes(app, { claudeCodeApi, watcherRegistry: projectFilesWatcherRegistry })
   registerDirectoryRoutes(app)
   if (input.terminalRegistry) registerTerminalRoutes(app, { registry: input.terminalRegistry, trustedClient: auth.trustedClient })

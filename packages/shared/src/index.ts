@@ -1462,8 +1462,6 @@ export const appSettingsSchema = z
       .optional()
       .transform((value) => value ?? undefined),
     showDebugNav: z.boolean().default(false),
-    /** Set when the account's preferences (from the cloud) are in effect here, in place of the fields they set. */
-    accountPreferencesVersion: z.number().int().nonnegative().optional(),
   })
   .catchall(z.unknown())
 export type AppSettings = z.infer<typeof appSettingsSchema>

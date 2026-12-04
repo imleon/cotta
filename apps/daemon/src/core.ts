@@ -1,4 +1,3 @@
-import { readAccountPreferences, storeAccountPreferences } from './account-preferences.js'
 import { removeStaleShimLogs } from './claude-cli/shim-child.js'
 import { createClaudeCodeApi, projectIdFromPath, projectPathFromId } from './claude-code-api.js'
 import { createClaudeSessionRegistry } from './claude-session-registry.js'
@@ -208,10 +207,6 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     record: () => readMachineRecord(),
     version: cottaVersion(),
     addresses: () => directAddresses(),
-    // The account's preferences ride on every heartbeat; kept here so turns use them with no client around.
-    onAccountPreferences: (received) => {
-      if (storeAccountPreferences(settingsStore, received)) console.log(`Account preferences updated (version ${readAccountPreferences(settingsStore)?.version}).`)
-    },
   })
   const sessionContextUsageStore = new SessionContextUsageStore(cottaDb)
   const sessionPinStore = new SessionPinStore(cottaDb)
@@ -385,7 +380,6 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     /** Everything the HTTP routes need, all backed by this core's single set of resources. */
     appInput: {
       // A client saved new account preferences: fetch them now instead of at the next heartbeat.
-      refreshAccountPreferences: () => stopCloudHeartbeat.beatNow(),
       ...projectRoutesInput,
       projectFilesWatcherRegistry,
       claudeSessionRegistry,

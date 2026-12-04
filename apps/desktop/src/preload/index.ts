@@ -25,8 +25,6 @@ const bridge: CottaDesktopBridge = {
   cloudSignIn: () => ipcRenderer.invoke('cloud:sign-in'),
   cancelCloudSignIn: () => ipcRenderer.invoke('cloud:cancel-sign-in'),
   cloudSignOut: () => ipcRenderer.invoke('cloud:sign-out'),
-  cloudPreferences: () => ipcRenderer.invoke('cloud:preferences'),
-  saveCloudPreferences: (preferences) => ipcRenderer.invoke('cloud:save-preferences', preferences),
   openMachineSocket(machineId, path, handlers) {
     const { port1, port2 } = new MessageChannel()
     ipcRenderer.postMessage('machines:socket', { machineId, path }, [port2])

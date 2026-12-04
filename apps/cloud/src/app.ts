@@ -1,7 +1,5 @@
 import {
-  type AccountPreferencesResponse,
   type AppSession,
-  accountPreferencesSchema,
   appLoginExchangeRequestSchema,
   appLoginQuerySchema,
   CLOUD_SIGNATURE_MAX_SKEW_MS,
@@ -167,17 +165,6 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     if (c.req.method !== 'GET' && c.req.method !== 'HEAD' && !c.req.header('Content-Type')?.startsWith('application/json')) return c.json({ error: 'json_required' }, 415)
     c.set('account', account)
     await next()
-  }
-
-  /** The account's preferences; version 0 and none set before the first save. */
-  async function readPreferences(accountId: string): Promise<AccountPreferencesResponse> {
-    const row = await db
-      .prepare('SELECT preferences_json, version, updated_at_ms FROM account_preferences WHERE account_id = ?')
-      .bind(accountId)
-      .first<{ preferences_json: string; version: number; updated_at_ms: number }>()
-    if (!row) return { preferences: {}, version: 0, updatedAtMs: null }
-    const parsed = accountPreferencesSchema.safeParse(JSON.parse(row.preferences_json))
-    return { preferences: parsed.success ? parsed.data : {}, version: row.version, updatedAtMs: row.updated_at_ms }
   }
 
   app.onError((error, c) => {
@@ -453,25 +440,7 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       .prepare('UPDATE machines SET last_seen_at_ms = ?, version = ?, platform = ?, addresses_json = ? WHERE machine_id = ?')
       .bind(current, parsed.data.version, parsed.data.platform, parsed.data.addresses?.length ? JSON.stringify(parsed.data.addresses) : null, machineId)
       .run()
-    return c.json({ ok: true, serverTimeMs: current, accountPreferences: await readPreferences(machine.account_id) })
-  })
-
-  // ---- Account preferences (defaults for new sessions; machines get them with each heartbeat) ----
-
-  app.get('/v1/account/preferences', requireAccount, async (c) => c.json(await readPreferences(c.get('account').accountId)))
-
-  app.put('/v1/account/preferences', requireAccount, async (c) => {
-    const parsed = z.strictObject({ preferences: accountPreferencesSchema }).safeParse(await c.req.json().catch(() => null))
-    if (!parsed.success) return c.json({ error: 'invalid_preferences' }, 400)
-    const current = now()
-    await db
-      .prepare(
-        `INSERT INTO account_preferences (account_id, preferences_json, version, updated_at_ms) VALUES (?, ?, 1, ?)
-         ON CONFLICT (account_id) DO UPDATE SET preferences_json = excluded.preferences_json, version = account_preferences.version + 1, updated_at_ms = excluded.updated_at_ms`,
-      )
-      .bind(c.get('account').accountId, JSON.stringify(parsed.data.preferences), current)
-      .run()
-    return c.json(await readPreferences(c.get('account').accountId))
+    return c.json({ ok: true, serverTimeMs: current })
   })
 
   // ---- Machine directory (the account's view; the cloud can remove a machine, never grant access to one) ----

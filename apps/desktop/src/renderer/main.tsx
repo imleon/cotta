@@ -40,8 +40,6 @@ function desktopHost(machineVersion: string | undefined, checkMachineVersion: ()
       signIn: () => desktop.cloudSignIn(),
       cancelSignIn: () => desktop.cancelCloudSignIn(),
       signOut: () => desktop.cloudSignOut(),
-      preferences: () => desktop.cloudPreferences(),
-      savePreferences: (preferences) => desktop.saveCloudPreferences(preferences),
     },
     terminal: true,
   }

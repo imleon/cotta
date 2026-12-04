@@ -159,15 +159,15 @@ function ClaudeCliStatusLine() {
 export type SettingsPanelProps = {
   settings: AppSettings
   /**
-   * Edits the account's preferences instead of this machine's settings: `settings` holds them, `save` stores them.
-   * Only the preference sections show, and the default permission cannot be bypass (the cloud may not grant it).
+   * One machine's tab of a larger Settings page: only its defaults for new sessions show; Show Debug (the app's own)
+   * and the build (the tab shows it) are elsewhere.
    */
-  account?: { save(update: AppSettingsUpdate): Promise<void> }
-  /** In place of the page title, when the panel is one tab of a larger Settings page. */
+  machineTab?: boolean
+  /** In place of the page title, when the panel is one tab of a larger Settings page (null: none). */
   header?: ReactNode
 }
 
-export function SettingsPanel({ settings, account, header }: SettingsPanelProps) {
+export function SettingsPanel({ settings, machineTab, header }: SettingsPanelProps) {
   const api = useMachineApi()
   const queryClient = useQueryClient()
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(settings.defaultPermissionMode)
@@ -276,8 +276,7 @@ export function SettingsPanel({ settings, account, header }: SettingsPanelProps)
     setSaving(true)
     setStatus(null)
     try {
-      if (account) await account.save(update)
-      else queryClient.setQueryData(['settings'], await api.saveSettings(update))
+      queryClient.setQueryData(['settings'], await api.saveSettings(update))
       setStatus({ message: 'Saved', tone: 'success' })
     } catch (error) {
       setStatus({ message: error instanceof Error ? error.message : String(error), tone: 'error' })
@@ -317,7 +316,9 @@ export function SettingsPanel({ settings, account, header }: SettingsPanelProps)
 
   return (
     <section className="detail-panel settings-panel" aria-label="Settings">
-      {header ?? (
+      {header !== undefined ? (
+        header
+      ) : (
         <div className="settings-section">
           <h2>Settings</h2>
           <p className="muted">Tune how Cotta works so every session fits the way you work.</p>
@@ -473,7 +474,7 @@ export function SettingsPanel({ settings, account, header }: SettingsPanelProps)
               </button>
               {permissionMenuOpen ? (
                 <div className="permission-mode-menu settings-menu" role="menu" aria-label="Default permission mode">
-                  {PERMISSION_MODE_OPTIONS.filter((option) => !account || option.value !== 'bypassPermissions').map((option) => (
+                  {PERMISSION_MODE_OPTIONS.map((option) => (
                     <button
                       key={option.value}
                       type="button"
@@ -517,7 +518,7 @@ export function SettingsPanel({ settings, account, header }: SettingsPanelProps)
           </div>
         </form>
 
-        {account ? null : (
+        {machineTab ? null : (
           <form className="settings-row" onSubmit={(event) => event.preventDefault()}>
             <div className="settings-card-copy">
               <h3>Show Debug</h3>
@@ -538,7 +539,7 @@ export function SettingsPanel({ settings, account, header }: SettingsPanelProps)
         </div>
       ) : null}
 
-      {account ? null : <MachineBuildInfo timeZone={settings.timeZone} />}
+      {machineTab ? null : <MachineBuildInfo timeZone={settings.timeZone} />}
     </section>
   )
 }

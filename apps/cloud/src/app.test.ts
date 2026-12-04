@@ -202,7 +202,7 @@ describe('heartbeat and directory', () => {
   it('marks a machine online from a signed heartbeat and offline once it goes quiet', async () => {
     const { context, cookie, heartbeat } = await registeredMachine()
     const response = await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'darwin' }))
-    expect(await response.json()).toEqual({ ok: true, serverTimeMs: context.now(), accountPreferences: { preferences: {}, version: 0, updatedAtMs: null } })
+    expect(await response.json()).toEqual({ ok: true, serverTimeMs: context.now() })
 
     const list = async () =>
       ((await (await context.app.request('https://cloud.test/v1/machines', { headers: { Cookie: cookie } })).json()) as { machines: Array<{ online: boolean; version: string }> }).machines[0]
@@ -211,24 +211,9 @@ describe('heartbeat and directory', () => {
     expect(await list()).toMatchObject({ online: false })
   })
 
-  it("saves the account's preferences, refuses a bypass default, and hands them to the account's machines with each heartbeat", async () => {
-    const { context, cookie, heartbeat } = await registeredMachine()
-    const put = (preferences: unknown) =>
-      context.app.request('https://cloud.test/v1/account/preferences', { method: 'PUT', headers: { Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({ preferences }) })
-    expect(await (await context.app.request('https://cloud.test/v1/account/preferences', { headers: { Cookie: cookie } })).json()).toEqual({ preferences: {}, version: 0, updatedAtMs: null })
-
-    const saved = await put({ defaultModel: 'opus', defaultEffort: 'high', defaultPermissionMode: 'acceptEdits', timeZone: 'Asia/Shanghai' })
-    expect(await saved.json()).toEqual({
-      preferences: { defaultModel: 'opus', defaultEffort: 'high', defaultPermissionMode: 'acceptEdits', timeZone: 'Asia/Shanghai' },
-      version: 1,
-      updatedAtMs: context.now(),
-    })
-    expect((await put({ defaultPermissionMode: 'bypassPermissions' })).status).toBe(400)
-    expect((await put({ somethingElse: true })).status).toBe(400)
-    expect(((await (await put({ defaultModel: 'sonnet' })).json()) as { version: number }).version).toBe(2)
-
-    const beat = (await (await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'darwin' }))).json()) as { accountPreferences: unknown }
-    expect(beat.accountPreferences).toEqual({ preferences: { defaultModel: 'sonnet' }, version: 2, updatedAtMs: context.now() })
+  it('keeps no account preferences', async () => {
+    const { context, cookie } = await registeredMachine()
+    expect((await context.app.request('https://cloud.test/v1/account/preferences', { headers: { Cookie: cookie } })).status).toBe(404)
   })
 
   it('rejects heartbeats signed by another key, with a tampered body, or for an unknown machine', async () => {

@@ -10,7 +10,7 @@ import { claudeProcessEnv, resolveClaudeExecutable } from './executable.js'
  */
 export const MINIMUM_CLAUDE_CODE_VERSION = '2.0.0'
 /** Newest version this daemon release was tested with. */
-export const VERIFIED_CLAUDE_CODE_VERSION = '2.1.332'
+export const VERIFIED_CLAUDE_CODE_VERSION = '2.1.335'
 
 export const CLAUDE_CODE_INSTALL_DOCS_URL = 'https://docs.anthropic.com/en/docs/claude-code/setup'
 

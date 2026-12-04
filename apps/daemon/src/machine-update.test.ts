@@ -3,13 +3,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Hono } from 'hono'
 import { describe, expect, it } from 'vitest'
-import { detachedSpawn, registerMachineUpdateRoutes, runsAsService, updateLogPath, updateScript } from './machine-update.js'
+import { createMachineUpdater, detachedSpawn, registerMachineUpdateRoutes, runsAsService, updateLogPath, updateScript } from './machine-update.js'
 
 function app(options: { installRoot?: string; service?: boolean; now?: () => number } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'cotta-update-'))
   const started: Array<{ script: string; logFile: string }> = []
   const server = new Hono()
-  registerMachineUpdateRoutes(server, { home, installRoot: options.installRoot, service: options.service, now: options.now, spawn: (script, logFile) => started.push({ script, logFile }) })
+  registerMachineUpdateRoutes(
+    server,
+    createMachineUpdater({ home, installRoot: options.installRoot, service: options.service, now: options.now, spawn: (script, logFile) => started.push({ script, logFile }) }),
+  )
   const post = (body: unknown) => server.request('/api/machine/update', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   return { server, home, started, post }
 }

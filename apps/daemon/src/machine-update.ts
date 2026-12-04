@@ -12,7 +12,7 @@ import { cottaHome } from './cotta-home.js'
  */
 
 export const RELEASE_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/
-const updateRequestSchema = z.strictObject({ version: z.string().regex(RELEASE_VERSION_PATTERN) })
+export const updateRequestSchema = z.strictObject({ version: z.string().regex(RELEASE_VERSION_PATTERN) })
 
 export function updateLogPath(home = cottaHome()): string {
   return join(home, 'update.log')
@@ -72,27 +72,44 @@ export const detachedSpawn: UpdateSpawner = (script, logFile) => {
 /** How long a started update keeps others out: as long as the App waits for one (a failed one must not block forever). */
 const UPDATE_IN_PROGRESS_MS = 5 * 60 * 1000
 
-export function registerMachineUpdateRoutes(app: Hono, options: { installRoot?: string; home?: string; spawn?: UpdateSpawner; service?: boolean; now?: () => number } = {}): void {
+export type MachineUpdater = ReturnType<typeof createMachineUpdater>
+
+/** Starts installed-daemon updates, one at a time, and reads the last one's log. Shared by both API versions. */
+export function createMachineUpdater(options: { installRoot?: string; home?: string; spawn?: UpdateSpawner; service?: boolean; now?: () => number } = {}) {
   const home = options.home ?? cottaHome()
   const now = options.now ?? Date.now
   // An update ends with this daemon restarting, so one started here is in progress for as long as this process runs
   // (up to the limit): a second click or another App must not start a second installer over the first.
   let startedAtMs: number | null = null
+  const inProgress = () => startedAtMs !== null && now() - startedAtMs < UPDATE_IN_PROGRESS_MS
+  return {
+    inProgress,
+    /** Starts the update to `version`, or says why not (`not_an_installed_build`, `update_in_progress`). */
+    start(version: string): { ok: true } | { ok: false; error: 'not_an_installed_build' | 'update_in_progress' } {
+      const installRoot = options.installRoot ?? process.env.COTTA_INSTALL_ROOT
+      if (!installRoot) return { ok: false, error: 'not_an_installed_build' }
+      if (inProgress()) return { ok: false, error: 'update_in_progress' }
+      startedAtMs = now()
+      mkdirSync(home, { recursive: true, mode: 0o700 })
+      const script = updateScript(version, { service: options.service ?? runsAsService(), cotta: join(home, 'current', 'bin', 'cotta') })
+      ;(options.spawn ?? detachedSpawn)(script, updateLogPath(home))
+      return { ok: true }
+    },
+    /** The last 30 lines of the last update's log, if there was one. */
+    log(): string | null {
+      const file = updateLogPath(home)
+      return existsSync(file) ? readFileSync(file, 'utf8').split('\n').slice(-30).join('\n') : null
+    },
+  }
+}
+
+export function registerMachineUpdateRoutes(app: Hono, updater: MachineUpdater = createMachineUpdater()): void {
   app.post('/api/machine/update', async (c) => {
     const parsed = updateRequestSchema.safeParse(await c.req.json().catch(() => null))
     if (!parsed.success) return c.json({ error: 'invalid_version' }, 400)
-    const installRoot = options.installRoot ?? process.env.COTTA_INSTALL_ROOT
-    if (!installRoot) return c.json({ error: 'not_an_installed_build' }, 409)
-    if (startedAtMs !== null && now() - startedAtMs < UPDATE_IN_PROGRESS_MS) return c.json({ error: 'update_in_progress' }, 409)
-    startedAtMs = now()
-    mkdirSync(home, { recursive: true, mode: 0o700 })
-    const script = updateScript(parsed.data.version, { service: options.service ?? runsAsService(), cotta: join(home, 'current', 'bin', 'cotta') })
-    ;(options.spawn ?? detachedSpawn)(script, updateLogPath(home))
+    const started = updater.start(parsed.data.version)
+    if (!started.ok) return c.json({ error: started.error }, 409)
     return c.json({ status: 'started', version: parsed.data.version }, 202)
   })
-  app.get('/api/machine/update', (c) => {
-    const file = updateLogPath(home)
-    const log = existsSync(file) ? readFileSync(file, 'utf8').split('\n').slice(-30).join('\n') : null
-    return c.json({ log })
-  })
+  app.get('/api/machine/update', (c) => c.json({ log: updater.log() }))
 }

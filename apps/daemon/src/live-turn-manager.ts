@@ -189,6 +189,9 @@ export type LiveTurnSubscriber = (event: LiveTurnEvent) => void
 
 export class LiveTurnManager {
   private readonly subscribers = new Map<string, Set<LiveTurnSubscriber>>()
+  private readonly allSessionSubscribers = new Set<(sessionId: string, event: LiveTurnEvent) => void>()
+  /** Pending approval ids last announced per session, to notify when the set changes (not only its first). */
+  private readonly announcedApprovals = new Map<string, string>()
   private readonly runtimes = new Map<string, SessionRuntime>()
   private readonly runStateBySession = new Map<string, SessionRunState>()
   private readonly runtimeTurnProjectionBySession = new Map<string, Map<string, RuntimeTurnProjection>>()
@@ -512,6 +515,18 @@ export class LiveTurnManager {
     return readSettings(this.settingsStore).modelCatalog ?? { models: [] }
   }
 
+  /** Every session's live events (Machine API v2 keeps each running turn's live messages from its start). */
+  subscribeAll(subscriber: (sessionId: string, event: LiveTurnEvent) => void): () => void {
+    this.allSessionSubscribers.add(subscriber)
+    return () => this.allSessionSubscribers.delete(subscriber)
+  }
+
+  /** Every approval or question the session's runtime is waiting on, oldest first. */
+  pendingApprovals(sessionId: string): ToolApprovalRequest[] {
+    const runtime = this.runtimes.get(sessionId)
+    return runtime && !runtime.stale ? [...runtime.pendingToolApprovals.values()].map((pending) => pending.request) : []
+  }
+
   subscribe(sessionId: string, subscriber: LiveTurnSubscriber): () => void {
     const set = this.subscribers.get(sessionId) ?? new Set<LiveTurnSubscriber>()
     set.add(subscriber)
@@ -555,10 +570,23 @@ export class LiveTurnManager {
     // explicitly; they re-read the authoritative run state rather than trusting an event body.
     const previousPending = previous?.phase === 'requires_action' ? previous.pendingPermission?.requestId : undefined
     const nextPending = state.phase === 'requires_action' ? state.pendingPermission?.requestId : undefined
-    if (previousPending !== nextPending) this.notifySubscribers(runtime.sessionId, { type: 'cotta_run_state_changed', session_id: runtime.sessionId })
+    const approvals = this.pendingApprovals(runtime.sessionId)
+      .map((request) => request.requestId)
+      .join(',')
+    const approvalsChanged = approvals !== (this.announcedApprovals.get(runtime.sessionId) ?? '')
+    if (approvals) this.announcedApprovals.set(runtime.sessionId, approvals)
+    else this.announcedApprovals.delete(runtime.sessionId)
+    if (previousPending !== nextPending || approvalsChanged) this.notifySubscribers(runtime.sessionId, { type: 'cotta_run_state_changed', session_id: runtime.sessionId })
   }
 
   private notifySubscribers(sessionId: string, event: LiveTurnEvent): void {
+    for (const subscriber of this.allSessionSubscribers) {
+      try {
+        subscriber(sessionId, event)
+      } catch (error) {
+        console.error('live-runtime:all-session subscriber failed', error)
+      }
+    }
     for (const subscriber of this.subscribers.get(sessionId) ?? []) {
       try {
         subscriber(event)

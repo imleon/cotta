@@ -3,7 +3,11 @@ import { describe, expect, it } from 'vitest'
 import { createAuth } from './auth.js'
 
 /** An authenticator that knows exactly one token. */
-const authenticator = { authenticate: (token: string) => (token === 'a'.repeat(32) ? { clientId: 'c1', name: 'Test Mac' } : null) } as never
+const client = { clientId: 'c1', name: 'Test Mac' }
+const authenticator = {
+  authenticate: (token: string) => (token === 'a'.repeat(32) ? client : null),
+  check: (token: string) => (token === 'a'.repeat(32) ? { client } : { failure: 'session_expired' }),
+} as never
 
 function app() {
   const auth = createAuth({ clientAuthenticator: authenticator })

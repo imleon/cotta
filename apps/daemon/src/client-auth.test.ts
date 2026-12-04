@@ -181,9 +181,9 @@ describe('client authentication over HTTP', () => {
     expect((await context.app.request('/api/v2/auth/clients')).status).toBe(401)
 
     const listed = (await (await context.app.request('/api/v2/auth/clients', authorized)).json()) as {
-      clients: Array<{ clientId: string; name: string; current: boolean; revokedAtMs: number | null }>
+      items: Array<{ clientId: string; name: string; current: boolean; revokedAtMs: number | null }>
     }
-    expect(listed.clients.map((client) => [client.name, client.current, client.revokedAtMs])).toEqual([
+    expect(listed.items.map((client) => [client.name, client.current, client.revokedAtMs])).toEqual([
       ['Desktop', true, null],
       ['Laptop', false, null],
     ])
@@ -195,12 +195,18 @@ describe('client authentication over HTTP', () => {
     expect((await context.app.request(`/api/v2/auth/clients/${laptop.clientId}`, { ...authorized, method: 'DELETE' })).status).toBe(200)
     expect(changed).toBe(1)
     expect((await context.json('/api/clients/pairings', { publicKey: laptop.publicKey, name: 'Laptop' })).status).toBe(403)
-    const after = (await (await context.app.request('/api/v2/auth/clients', authorized)).json()) as { clients: Array<{ name: string; revokedAtMs: number | null }> }
-    expect(after.clients.find((client) => client.name === 'Laptop')?.revokedAtMs).not.toBeNull()
+    const after = (await (await context.app.request('/api/v2/auth/clients', authorized)).json()) as { items: Array<{ name: string; revokedAtMs: number | null }> }
+    expect(after.items.find((client) => client.name === 'Laptop')?.revokedAtMs).not.toBeNull()
 
     // A client may revoke itself; its session ends there.
     expect((await context.app.request(`/api/v2/auth/clients/${desktop.clientId}`, { ...authorized, method: 'DELETE' })).status).toBe(200)
-    expect((await context.app.request('/api/v2/auth/clients', authorized)).status).toBe(401)
+    // v2 says why: this client is no longer trusted (pair again), not merely signed out.
+    const refused = await context.app.request('/api/v2/auth/clients', authorized)
+    expect(refused.status).toBe(401)
+    expect(await refused.json()).toMatchObject({ error: { code: 'client_not_trusted' } })
+    const unknown = await context.app.request('/api/v2/auth/clients', { headers: { Authorization: `Bearer ${'x'.repeat(43)}` } })
+    expect(await unknown.json()).toMatchObject({ error: { code: 'session_expired' } })
+    expect(await (await context.app.request('/api/v2/auth/clients')).json()).toMatchObject({ error: { code: 'unauthorized' } })
   })
 
   it('revokes exactly the ids the account sends, only those still trusted', async () => {

@@ -177,7 +177,7 @@ describe('direct listener guard', () => {
 
   it('denies everything but the public paths when the app has no client authentication', async () => {
     const guarded = new Hono()
-    guarded.use('*', directGuard({ authenticate: () => null }))
+    guarded.use('*', directGuard({ check: () => ({ failure: 'session_expired' as const }) }))
     guarded.get('/api/projects', (c) => c.text('projects'))
     expect((await guarded.request('/api/projects', {}, direct)).status).toBe(401)
     expect((await guarded.request('/api/projects')).status).toBe(200)

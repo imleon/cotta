@@ -130,11 +130,14 @@ export const turnV2Schema = z.object({
 export type TurnV2 = z.infer<typeof turnV2Schema>
 
 export const sessionStateV2Schema = z.object({
-  phase: z.enum(['idle', 'running']),
+  /** Who runs the session now: this daemon (`cotta`), a Claude Code outside it (`external`), or nobody. */
   owner: z.enum(['cotta', 'external']).nullable(),
+  phase: z.enum(['idle', 'busy', 'waiting', 'background']),
   activeTurnId: z.string().nullable(),
   pendingApprovals: z.array(pendingApprovalSchema),
   contextUsage: z.object({ totalTokens: z.number(), maxTokens: z.number(), percentage: z.number() }).nullable(),
+  /** The session's own choices; null fields follow the machine's defaults. */
+  turnOptions: z.object({ permissionMode: z.string().nullable(), model: z.string().nullable(), effort: z.string().nullable() }),
 })
 export type SessionStateV2 = z.infer<typeof sessionStateV2Schema>
 

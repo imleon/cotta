@@ -8,7 +8,8 @@ import { join } from 'node:path'
 import { createAdaptorServer } from '@hono/node-server'
 import type { Context, Hono, Next } from 'hono'
 import { z } from 'zod'
-import { bearerToken, type ClientAuthenticator } from './client-auth.js'
+import { checkAuthorization, unauthorized } from './auth.js'
+import type { ClientAuthenticator } from './client-auth.js'
 import { identityDir } from './machine-identity.js'
 import { certificateFingerprint, createSelfSignedCertificate } from './self-signed-certificate.js'
 
@@ -154,18 +155,25 @@ export function isDirectRequest(c: Context): boolean {
 }
 
 /** Paths the direct listener serves before a client holds a token. */
-const DIRECT_PUBLIC_PATHS = new Set(['/api/health', '/api/direct/pair', '/api/clients/challenge', '/api/clients/session'])
+const DIRECT_PUBLIC_PATHS = new Set([
+  '/api/health',
+  '/api/direct/pair',
+  '/api/clients/challenge',
+  '/api/clients/session',
+  '/api/v2/machine/health',
+  '/api/v2/auth/direct/pair',
+  '/api/v2/auth/challenge',
+])
 
 /**
  * On the direct listener everything but pairing, the challenge and health needs a trusted client's token: no cookie
  * login, no anonymous share or detail pages, no web app. Requests on the local listener pass through untouched.
  */
-export function directGuard(clientAuthenticator: Pick<ClientAuthenticator, 'authenticate'>) {
+export function directGuard(clientAuthenticator: Pick<ClientAuthenticator, 'check'>) {
   return async (c: Context, next: Next) => {
-    if (!isDirectRequest(c) || DIRECT_PUBLIC_PATHS.has(c.req.path)) return next()
-    const token = bearerToken(c.req.header('Authorization'))
-    if (token && clientAuthenticator.authenticate(token)) return next()
-    return c.json({ error: 'unauthorized' }, 401)
+    if (!isDirectRequest(c) || DIRECT_PUBLIC_PATHS.has(c.req.path) || (c.req.path === '/api/v2/auth/session' && c.req.method === 'POST')) return next()
+    const result = checkAuthorization(clientAuthenticator, c.req.header('Authorization'))
+    return result.ok ? next() : unauthorized(c, result.failure)
   }
 }
 

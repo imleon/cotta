@@ -19,7 +19,7 @@ import { registerDirectoryRoutes } from './directory-routes.js'
 import { loadEnvironmentAtStart } from './environment.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
 import { LiveTurnManager } from './live-turn-manager.js'
-import { registerMachineUpdateRoutes, runsAsService } from './machine-update.js'
+import { createMachineUpdater, registerMachineUpdateRoutes, runsAsService } from './machine-update.js'
 import { defaultModelCatalogProvider, type ModelCatalogProvider } from './model-catalog.js'
 import { ProjectFilesWatcherRegistry } from './project-files-watcher-registry.js'
 import type { RequestLedger } from './request-ledger.js'
@@ -46,6 +46,9 @@ import { attachTerminalWebSocket, registerTerminalRoutes } from './terminal-webs
 import type { TokenUsageStore } from './token-usage-store.js'
 import type { TranscriptIndexStore } from './transcript-index-store.js'
 import type { TurnOptionsStore } from './turn-options-store.js'
+import { LiveOverlayStore } from './v2/live-overlay.js'
+import { registerV2Routes } from './v2/routes.js'
+import { SessionEventHubs } from './v2/session-events.js'
 
 // Existing importers (tests, scripts) keep resolving these from the server entry.
 export { closeServerResources, createSessionMutationTarget, subscribeCliSessionOwnership } from './core.js'
@@ -123,7 +126,7 @@ export function createApp(input: CreateAppInput): Hono {
   const auth = input.auth ?? (process.env.NODE_ENV === 'test' ? noopAuth() : createAuth())
   app.use('*', requestId())
   // First: the direct listener serves only trusted clients.
-  app.use('*', directGuard(input.clientAuthenticator ?? { authenticate: () => null }))
+  app.use('*', directGuard(input.clientAuthenticator ?? { check: () => ({ failure: 'session_expired' as const }) }))
   app.use('*', auth.middleware)
   app.onError((error, c) => {
     const requestId = c.get('requestId') as string
@@ -141,8 +144,10 @@ export function createApp(input: CreateAppInput): Hono {
   registerHealthRoute(app, input.claudeCli ?? claudeCliReadiness)
   auth.registerRoutes(app)
   input.clientAuthenticator?.registerRoutes(app)
+  input.clientAuthenticator?.registerV2Routes(app)
   if (input.direct) registerDirectPairRoute(app, { ...input.direct, isDirect: isDirectRequest })
-  registerMachineUpdateRoutes(app)
+  const updater = createMachineUpdater()
+  registerMachineUpdateRoutes(app, updater)
   registerProjectFileRoutes(app, { claudeCodeApi, watcherRegistry: projectFilesWatcherRegistry })
   registerDirectoryRoutes(app)
   if (input.terminalRegistry) registerTerminalRoutes(app, { registry: input.terminalRegistry, trustedClient: auth.trustedClient })
@@ -174,6 +179,17 @@ export function createApp(input: CreateAppInput): Hono {
     claudeCli: input.claudeCli,
   }
   registerProjectRoutes(app, projectRoutesInput)
+  // Machine API v2: the running turn's live messages are kept for every session from its start (LiveOverlayStore);
+  // each watched session's hub turns live events, transcript writes and run-state changes into v2 events.
+  const liveOverlay = new LiveOverlayStore()
+  const view = { ...projectRoutesInput, liveOverlay }
+  const hubs = new SessionEventHubs(view)
+  liveTurnManager.subscribeAll?.((sessionId, event) => {
+    liveOverlay.apply(sessionId, event, liveTurnManager.sessionRunState(sessionId)?.activeUserMessageUuid ?? null)
+    hubs.onLiveEvent(sessionId, event)
+  })
+  indexChangeNotifier?.subscribe((event) => hubs.onIndexChange(event))
+  registerV2Routes(app, { view, hubs, claudeCli: input.claudeCli ?? claudeCliReadiness, updater, notifier: indexChangeNotifier })
   return app
 }
 

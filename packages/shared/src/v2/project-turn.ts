@@ -1,6 +1,6 @@
-import { hasTerminalEvidence, type ToolApprovalRequest, type TimelineBlock, type TurnSummary, timelineToolIsHidden } from '../index.js'
+import { hasTerminalEvidence, type TimelineBlock, type ToolApprovalRequest, type TurnSummary, timelineToolIsHidden } from '../index.js'
 import { fileMutationResult, isRecord, projectTimelineTurn, resultFailureMessage, thinkingDurationMs, timelineBlockTimestampMs, toolResultIsError, toolResultValue } from '../timeline/core.js'
-import { type FileMutation, type ImageRef, type QuestionItem, TOOL_RESULT_TEXT_LIMIT, type TimelineBlockV2, type TodoItem, type ToolDisplay, type TurnV2 } from './timeline.js'
+import { type FileMutation, type ImageRef, type QuestionItem, type TimelineBlockV2, TOOL_RESULT_TEXT_LIMIT, type TodoItem, type ToolDisplay, type TurnV2 } from './timeline.js'
 
 export type ProjectTurnContext = {
   /** The turn the session is running now, if any. */

@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { DIRECT_PAIR_CODE_PATTERN, type DirectPairRequest, type DirectPairResponse, directPairProofText, directPairRequestSchema } from '@cotta/shared'
 import { PairingError, type TrustedClientStore } from './trusted-clients.js'
+import { v2Error } from './v2/api-error.js'
 
 /** A code works for 30 minutes: long enough to download, install and approve the cloud registration first. */
 export const DIRECT_PAIR_CODE_TTL_MS = 30 * 60 * 1000
@@ -103,16 +104,21 @@ export function registerDirectPairRoute(
   app: import('hono').Hono,
   input: { pairing: DirectPairing; certificateFingerprint: () => string; machine: () => DirectPairResponse['machine']; isDirect: (c: import('hono').Context) => boolean },
 ): void {
-  app.post('/api/direct/pair', async (c) => {
-    if (!input.isDirect(c)) return c.json({ error: 'not_found' }, 404)
-    const parsed = directPairRequestSchema.safeParse(await c.req.json().catch(() => null))
-    if (!parsed.success) return c.json({ error: 'invalid_pair_request' }, 400)
-    try {
-      return c.json(input.pairing.pair(parsed.data, { certificateFingerprint: input.certificateFingerprint(), machine: input.machine() }))
-    } catch (error) {
-      if (!(error instanceof DirectPairError)) throw error
-      const status = error.code === 'too_many_attempts' ? 429 : error.code === 'client_revoked' ? 403 : error.code === 'invalid_client' ? 400 : 401
-      return c.json({ error: error.code }, status)
-    }
-  })
+  // Same exchange in both API versions; only the error shape differs.
+  for (const [path, fail] of [
+    ['/api/direct/pair', (c: import('hono').Context, status: 400 | 401 | 403 | 404 | 429, code: string) => c.json({ error: code }, status)],
+    ['/api/v2/auth/direct/pair', (c: import('hono').Context, status: 400 | 401 | 403 | 404 | 429, code: string) => v2Error(c, status, code)],
+  ] as const) {
+    app.post(path, async (c) => {
+      if (!input.isDirect(c)) return fail(c, 404, 'not_found')
+      const parsed = directPairRequestSchema.safeParse(await c.req.json().catch(() => null))
+      if (!parsed.success) return fail(c, 400, 'invalid_pair_request')
+      try {
+        return c.json(input.pairing.pair(parsed.data, { certificateFingerprint: input.certificateFingerprint(), machine: input.machine() }))
+      } catch (error) {
+        if (!(error instanceof DirectPairError)) throw error
+        return fail(c, error.code === 'too_many_attempts' ? 429 : error.code === 'client_revoked' ? 403 : error.code === 'invalid_client' ? 400 : 401, error.code)
+      }
+    })
+  }
 }

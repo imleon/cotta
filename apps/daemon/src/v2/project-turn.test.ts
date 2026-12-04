@@ -1,5 +1,5 @@
 import type { ToolApprovalRequest, TurnSummary } from '@cotta/shared'
-import { projectTurnV2, TOOL_RESULT_TEXT_LIMIT, type TimelineBlockV2, turnV2Schema } from '@cotta/shared/v2'
+import { projectTurnV2, type TimelineBlockV2, TOOL_RESULT_TEXT_LIMIT, turnV2Schema } from '@cotta/shared/v2'
 import { describe, expect, it } from 'vitest'
 
 const user = (uuid: string, content: unknown, extra: Record<string, unknown> = {}) => ({ type: 'user', uuid, message: { role: 'user', content }, ...extra })

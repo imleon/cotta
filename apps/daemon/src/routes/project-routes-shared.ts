@@ -41,6 +41,8 @@ export type ProjectRoutesLiveTurnManager = Pick<LiveTurnManager, 'acknowledgeCom
   syncExistingRuntimeOptions?(input: Parameters<LiveTurnManager['syncExistingRuntimeOptions']>[0]): ReturnType<LiveTurnManager['syncExistingRuntimeOptions']>
   contextUsage?(sessionId: string, refresh?: boolean): ReturnType<LiveTurnManager['contextUsage']>
   closeForExternalOwner?(sessionId: string, errorMessage?: string, options?: Parameters<LiveTurnManager['closeForExternalOwner']>[2]): Promise<boolean>
+  subscribeAll?(subscriber: Parameters<LiveTurnManager['subscribeAll']>[0]): () => void
+  pendingApprovals?(sessionId: string): ReturnType<LiveTurnManager['pendingApprovals']>
 }
 
 export type SessionMetadata = CliSessionMetadata

@@ -6,6 +6,7 @@ import type { CanUseToolOptions, PermissionResult, PermissionUpdate, SDKMessage 
 // Must exceed COMPOSER_TURN_BODY_MAX_BYTES (20 MiB decoded images -> ~26.7 MiB base64 + JSON envelope).
 const MAX_FRAME_BYTES = COMPOSER_TURN_BODY_MAX_BYTES + 2 * 1024 * 1024
 const MAX_STDERR_CHARS = 8_192
+const MAX_STDOUT_SUMMARY_CHARS = 512
 const CONTROL_TIMEOUT_MS = 30_000
 
 type Pending = { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }
@@ -20,6 +21,21 @@ type TransportOptions = {
 
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null
+}
+
+/** Readable error text from a Claude Code `result` error frame, when present. */
+function resultErrorSummary(frame: Record<string, unknown>): string | null {
+  const isError = frame.is_error === true || (typeof frame.subtype === 'string' && frame.subtype.startsWith('error'))
+  if (!isError) return null
+  if (typeof frame.result === 'string' && frame.result.trim()) return frame.result.trim()
+  if (Array.isArray(frame.errors)) {
+    const joined = frame.errors
+      .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+      .map((entry) => entry.trim())
+      .join('; ')
+    if (joined) return joined
+  }
+  return null
 }
 
 /** One reader owns stdout for the lifetime of the child, including initialization. */
@@ -37,6 +53,8 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
   private readonly decoder = new TextDecoder('utf-8', { fatal: true })
   private frame = ''
   private stderr = ''
+  private lastResultError = ''
+  private lastStdoutText = ''
   private failure: Error | null = null
   private writeTail: Promise<void> = Promise.resolve()
   private closing: Promise<void> | null = null
@@ -60,7 +78,10 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
       resolveClosed()
     }
     child.once('close', (code, signal) => {
-      if (!this.closing && !this.failure && (code !== 0 || signal)) this.fail(new Error(`Claude Code CLI exited (${signal ?? code}).${this.stderr ? ` ${this.safe(this.stderr)}` : ''}`))
+      if (!this.closing && !this.failure && (code !== 0 || signal)) {
+        const detail = this.exitDetail()
+        this.fail(new Error(`Claude Code CLI exited (${signal ?? code}).${detail ? ` ${detail}` : ''}`))
+      }
       finishClosed()
     })
     // A detached group belongs exclusively to this runtime. Reap its tools even
@@ -77,13 +98,11 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
         if (this.failure) return
         try {
           const line = lineDecoder.decode(raw).replace(/\r$/, '')
-          this.checkFrameSize(line)
-          if (!line) throw new Error('Empty Claude Code CLI protocol frame.')
           this.highestSeq = Math.max(this.highestSeq, seq)
           this.outstanding.add(seq)
-          this.receive(JSON.parse(line), seq)
+          this.parseAndReceive(line, seq)
         } catch (error) {
-          this.fail(new Error(`Invalid Claude Code CLI stream: ${error instanceof SyntaxError ? 'malformed JSON' : this.safe(String(error))}`))
+          this.fail(this.streamError(error))
         }
       })
     }
@@ -95,14 +114,12 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
         while (newline !== -1) {
           const line = this.frame.slice(0, newline).replace(/\r$/, '')
           this.frame = this.frame.slice(newline + 1)
-          this.checkFrameSize(line)
-          if (!line) throw new Error('Empty Claude Code CLI protocol frame.')
-          this.receive(JSON.parse(line))
+          this.parseAndReceive(line)
           newline = this.frame.indexOf('\n')
         }
         this.checkFrameSize(this.frame)
       } catch (error) {
-        this.fail(new Error(`Invalid Claude Code CLI stream: ${error instanceof SyntaxError ? 'malformed JSON' : this.safe(String(error))}`))
+        this.fail(this.streamError(error))
       }
     })
     child.stdout.on('end', () => {
@@ -131,6 +148,33 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
   private safe(text: string): string {
     for (const value of this.options.redactValues ?? []) if (value.length > 3) text = text.split(value).join('[REDACTED]')
     return text.replace(/(?:Bearer\s+|sk-ant-)[^\s"\\]+/gi, '[REDACTED]').slice(-MAX_STDERR_CHARS)
+  }
+  /** Best available readable cause when the CLI exits unexpectedly: result.is_error -> stderr -> non-JSON stdout. */
+  private exitDetail(): string {
+    const raw = this.lastResultError || this.stderr.trim() || this.lastStdoutText
+    return raw ? this.safe(raw) : ''
+  }
+  private parseAndReceive(line: string, seq?: number): void {
+    this.checkFrameSize(line)
+    if (!line) throw new Error('Empty Claude Code CLI protocol frame.')
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(line)
+    } catch (error) {
+      if (error instanceof SyntaxError) {
+        const snippet = line.trim().slice(0, MAX_STDOUT_SUMMARY_CHARS)
+        if (snippet) this.lastStdoutText = snippet
+      }
+      throw error
+    }
+    this.receive(parsed, seq)
+  }
+  private streamError(error: unknown): Error {
+    if (error instanceof SyntaxError) {
+      const snippet = this.lastStdoutText ? ` (${this.safe(this.lastStdoutText)})` : ''
+      return new Error(`Invalid Claude Code CLI stream: malformed JSON${snippet}`)
+    }
+    return new Error(`Invalid Claude Code CLI stream: ${this.safe(String(error))}`)
   }
   private checkFrameSize(frame: string): void {
     if (Buffer.byteLength(frame) > (this.options.maxFrameBytes ?? MAX_FRAME_BYTES)) throw new Error('Claude Code CLI protocol frame exceeds the size limit.')
@@ -184,15 +228,18 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
     return writing
   }
 
-  request(request: Record<string, unknown>): Promise<Record<string, unknown>> {
+  request(request: Record<string, unknown>, options?: { timeoutMs?: number }): Promise<Record<string, unknown>> {
     if (this.failure || this.closing || this.exited) return Promise.reject(this.failure ?? new Error('Claude Code CLI transport is closed.'))
     const requestId = randomUUID()
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(requestId)
-        reject(new Error(`Claude Code CLI control request timed out: ${String(request.subtype)}`))
-        void this.write({ type: 'control_cancel_request', request_id: requestId }).catch(() => {})
-      }, this.options.controlTimeoutMs ?? CONTROL_TIMEOUT_MS)
+      const timer = setTimeout(
+        () => {
+          this.pending.delete(requestId)
+          reject(new Error(`Claude Code CLI control request timed out: ${String(request.subtype)}`))
+          void this.write({ type: 'control_cancel_request', request_id: requestId }).catch(() => {})
+        },
+        options?.timeoutMs ?? this.options.controlTimeoutMs ?? CONTROL_TIMEOUT_MS,
+      )
       this.pending.set(requestId, { resolve, reject, timer })
       void this.write({ type: 'control_request', request_id: requestId, request }).catch((error: Error) => {
         clearTimeout(timer)
@@ -250,6 +297,7 @@ export class CliTransport implements AsyncIterable<SDKMessage> {
       this.settle(seq)
       return
     }
+    if (frame.type === 'result') this.lastResultError = resultErrorSummary(frame) ?? ''
     const message = frame as SDKMessage
     const waiter = this.waiters.shift()
     if (waiter) {

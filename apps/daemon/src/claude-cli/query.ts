@@ -5,6 +5,12 @@ import { type ClaudeChild, resolveShimExecutable, ShimChild } from './shim-child
 import { CliTransport } from './transport.js'
 import type { Query, QueryOptions, SDKControlGetContextUsageResponse, SDKUserMessage } from './types.js'
 
+// Per-action control request timeouts: interactive/read controls fail fast while cold startup has room for MCP/plugins.
+const INITIALIZE_TIMEOUT_MS = 30_000
+const INTERRUPT_TIMEOUT_MS = 10_000
+const CONTROL_ACTION_TIMEOUT_MS = 15_000
+const CONTEXT_USAGE_TIMEOUT_MS = 10_000
+
 // Includes closing transports that are no longer in the session runtime map.
 const ownedProcesses = new Map<number, CliTransport>()
 export function isOwnedClaudeProcess(pid: number): boolean {
@@ -86,7 +92,7 @@ function queryOverChild(
   void transport.closed.then(release)
   const initialized = options.initialized
     ? Promise.resolve(options.initialized)
-    : transport.request({ subtype: 'initialize', hooks: {}, sdkMcpServers: [] }).then((result) => {
+    : transport.request({ subtype: 'initialize', hooks: {}, sdkMcpServers: [] }, { timeoutMs: INITIALIZE_TIMEOUT_MS }).then((result) => {
         if (!Array.isArray(result.models)) throw new Error('Claude Code CLI initialize did not return a model catalog.')
         return result as ModelCatalogResponse
       })
@@ -151,19 +157,19 @@ function queryOverChild(
     initializationResult: () => initialized,
     interrupt: async () => {
       await initialized
-      await transport.request({ subtype: 'interrupt' })
+      await transport.request({ subtype: 'interrupt' }, { timeoutMs: INTERRUPT_TIMEOUT_MS })
     },
     setPermissionMode: async (mode) => {
       await initialized
-      await transport.request({ subtype: 'set_permission_mode', mode })
+      await transport.request({ subtype: 'set_permission_mode', mode }, { timeoutMs: CONTROL_ACTION_TIMEOUT_MS })
     },
     applyFlagSettings: async (settings) => {
       await initialized
-      await transport.request({ subtype: 'apply_flag_settings', settings })
+      await transport.request({ subtype: 'apply_flag_settings', settings }, { timeoutMs: CONTROL_ACTION_TIMEOUT_MS })
     },
     getContextUsage: async (settings) => {
       await initialized
-      return (await transport.request({ subtype: 'get_context_usage', ...settings })) as SDKControlGetContextUsageResponse
+      return (await transport.request({ subtype: 'get_context_usage', ...settings }, { timeoutMs: CONTEXT_USAGE_TIMEOUT_MS })) as SDKControlGetContextUsageResponse
     },
     close: () => {
       closeRequested = true

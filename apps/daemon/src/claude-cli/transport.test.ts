@@ -308,4 +308,39 @@ describe('CliTransport', () => {
     await closing
     await expect(transport[Symbol.asyncIterator]().next()).resolves.toEqual({ done: true, value: undefined })
   })
+
+  it('honors per-request timeout overrides independently of the transport default', async () => {
+    const { transport, frames } = fakeChild({ controlTimeoutMs: 5_000 })
+    await expect(transport.request({ subtype: 'get_context_usage' }, { timeoutMs: 15 })).rejects.toThrow('timed out: get_context_usage')
+    await vi.waitFor(() => expect(frames).toHaveLength(2))
+    expect(frames[1]).toEqual({ type: 'control_cancel_request', request_id: frames[0]?.request_id })
+  })
+
+  it('attributes unexpected exits to result.is_error ahead of stderr, and clears it after a healthy result', async () => {
+    const { child, transport, receive } = fakeChild({ redactValues: ['secret-token'] })
+    child.stderr.push('secondary stderr noise\n')
+    receive({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'Auth failed for secret-token' })
+    child.emit('close', 1, null)
+    const output = transport[Symbol.asyncIterator]()
+    expect((await output.next()).value).toMatchObject({ type: 'result', is_error: true })
+    await expect(output.next()).rejects.toThrow('Claude Code CLI exited (1). Auth failed for [REDACTED]')
+
+    // A later successful result clears any previous result error so a subsequent crash falls back to stderr.
+    const second = fakeChild()
+    second.receive({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['transient error'] })
+    second.receive({ type: 'result', subtype: 'success', is_error: false })
+    second.child.stderr.push('fatal crash on stderr\n')
+    second.child.emit('close', 2, null)
+    const secondOut = second.transport[Symbol.asyncIterator]()
+    await secondOut.next()
+    await secondOut.next()
+    await expect(secondOut.next()).rejects.toThrow('Claude Code CLI exited (2). fatal crash on stderr')
+  })
+
+  it('includes a redacted stdout snippet when the CLI emits non-JSON output', async () => {
+    const { child, transport } = fakeChild({ redactValues: ['my-secret-key'] })
+    const next = expect(transport[Symbol.asyncIterator]().next()).rejects.toThrow('malformed JSON (Error: bad flag with [REDACTED])')
+    child.stdout.push('Error: bad flag with my-secret-key\n')
+    await next
+  })
 })

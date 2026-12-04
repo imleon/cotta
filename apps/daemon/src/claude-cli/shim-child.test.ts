@@ -1,13 +1,25 @@
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { attachQuery, isOwnedClaudeProcess } from './query.js'
-import { removeStaleShimLogs, resolveShimExecutable, ShimChild } from './shim-child.js'
+import { removeStaleShimLogs, resolveShimExecutable, SHIM_PROTOCOL, SHIM_PROTOCOL_MIN, ShimChild, shimBuild } from './shim-child.js'
 import { CliTransport } from './transport.js'
 
 const shim = resolveShimExecutable({})
+
+describe('shim protocol', () => {
+  it('speaks the protocol the shim in this checkout speaks, and the previous one at most', () => {
+    // A change to the wire protocol raises PROTOCOL in apps/shim/src/main.rs and SHIM_PROTOCOL here together.
+    const main = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../../shim/src/main.rs'), 'utf8')
+    expect(Number(/^const PROTOCOL: u32 = (\d+);$/m.exec(main)?.[1])).toBe(SHIM_PROTOCOL)
+    expect(SHIM_PROTOCOL - SHIM_PROTOCOL_MIN).toBeGreaterThanOrEqual(0)
+    expect(SHIM_PROTOCOL - SHIM_PROTOCOL_MIN).toBeLessThanOrEqual(1)
+  })
+})
 
 // A stand-in for Claude Code's stream-json mode: answers control requests, echoes user messages, exits on EOF.
 const FAKE_CLAUDE = `
@@ -116,6 +128,46 @@ describe.skipIf(!shim)('ShimChild', { timeout: 20_000 }, () => {
     const exited = new Promise((resolve) => second.once('exit', (code) => resolve(code)))
     second.stdin.end()
     expect(await exited).toBe(3)
+  })
+
+  it('knows the build of the shim it starts, and calls any other build outdated', async () => {
+    const build = shimBuild(shim)
+    expect(build).toMatch(/^\d+\.\d+\.\d+\+[0-9a-f]{12}$/)
+    const child = start()
+    child.stdout.resume()
+    child.stderr.resume()
+    // Not before the shim has said what it is.
+    expect(child.outdated('0.0.0+000000000000')).toBe(false)
+    await new Promise((resolve) => child.once('spawn', resolve))
+    expect(child.outdated(build)).toBe(false)
+    expect(child.outdated('0.0.0+000000000000')).toBe(true)
+    // The current build unknown: nothing is called outdated.
+    expect(child.outdated(null)).toBe(false)
+  })
+
+  it.each([
+    ["an older Cotta's runner", '{"runner":"cotta-runner","protocol":1,"pid":1}', 'not a cotta-shim this daemon knows'],
+    ['a newer protocol', `{"shim":"cotta-shim","protocol":${SHIM_PROTOCOL + 1},"pid":1}`, `speaks protocol ${SHIM_PROTOCOL + 1}`],
+    ['an older protocol than it keeps', `{"shim":"cotta-shim","protocol":${SHIM_PROTOCOL_MIN - 1},"pid":1}`, `speaks protocol ${SHIM_PROTOCOL_MIN - 1}`],
+  ])('leaves alone %s: it says so and sends it nothing', async (_name, hello, message) => {
+    const socketPath = join(directory, 'other.sock')
+    const received: Buffer[] = []
+    const server = createServer((connection) => {
+      connection.on('data', (chunk) => received.push(chunk))
+      connection.write(`H ${hello}\n`)
+    })
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve))
+    try {
+      const child = new ShimChild({ attach: socketPath })
+      const error = await new Promise<Error>((resolve) => child.once('error', resolve))
+      expect(error.message).toContain(message)
+      expect(error.message).toMatch(/leaving it alone/i)
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      // No resume, no input, no signal: it keeps whatever it holds.
+      expect(Buffer.concat(received).toString()).toBe('')
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 
   it('reports a shim that is gone when attaching', async () => {

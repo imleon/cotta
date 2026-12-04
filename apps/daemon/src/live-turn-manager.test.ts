@@ -2251,6 +2251,51 @@ describe('LiveTurnManager', () => {
     vi.useRealTimers()
   })
 
+  it('retires a runtime held by an outdated shim as soon as it is idle, never while it is busy', async () => {
+    vi.useFakeTimers()
+    const close = vi.fn()
+    const messages: SDKMessage[] = []
+    let resume: (() => void) | null = null
+    let emit!: (message: SDKMessage) => void
+    // As a shim taken over: known to be outdated once it has greeted, which is after the runtime exists.
+    let greeted = false
+    queryMock.mockImplementation(() => {
+      emit = (message) => {
+        messages.push(message)
+        resume?.()
+        resume = null
+      }
+      return queryFromGenerator(
+        (async function* () {
+          for (;;) {
+            if (messages.length === 0) await new Promise<void>((resolve) => (resume = resolve))
+            while (messages.length > 0) yield messages.shift()!
+          }
+        })(),
+        { close, shimOutdated: () => greeted },
+      )
+    })
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const manager = new LiveTurnManager()
+
+    await manager.ensureRuntime({ projectId: Buffer.from('/repo/a').toString('base64url'), sessionId: 'session-1' })
+    greeted = true
+    emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'task-1', task_type: 'local_bash', description: 'Bash' }] } as SDKMessage)
+    await vi.waitFor(() => expect(manager.liveBackgroundTasks('session-1')).toHaveLength(1))
+    // Busy: the outdated shim keeps working.
+    vi.advanceTimersByTime(10 * 60 * 1000)
+    expect(close).not.toHaveBeenCalled()
+
+    const idleAt = Date.now()
+    emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [] } as unknown as SDKMessage)
+    // Idle: retired at once, not after the idle timeout.
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1))
+    expect(Date.now() - idleAt).toBeLessThan(1000)
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('Retiring the outdated cotta-shim of session session-1'))
+    log.mockRestore()
+    vi.useRealTimers()
+  })
+
   it('clears the idle timer when a new turn starts', async () => {
     vi.useFakeTimers()
     const close = vi.fn()

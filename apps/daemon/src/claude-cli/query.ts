@@ -148,6 +148,7 @@ function queryOverChild(
     ...(child instanceof ShimChild
       ? {
           shimSocket: child.socketPath,
+          shimOutdated: () => child.outdated(),
           detach: () => {
             if (ownedPid !== undefined && ownedProcesses.get(ownedPid) === transport) ownedProcesses.delete(ownedPid)
             child.detach()

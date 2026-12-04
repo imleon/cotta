@@ -620,12 +620,23 @@ export class LiveTurnManager {
     runtime.idleTimer = null
   }
 
+  /**
+   * Closes an idle runtime after IDLE_RUNTIME_TTL_MS; the next turn resumes the session in a new Claude Code. One held
+   * by an outdated shim (left by a previous daemon) closes as soon as it is idle, so the next turn runs under the
+   * current shim: an old shim is retired without ending anything it was doing.
+   */
   private scheduleIdleClose(runtime: SessionRuntime): void {
     this.clearIdleTimer(runtime)
     if (runtime.closed || runtime.currentUserMessageUuid || runtime.liveBackgroundTasks.length > 0) return
-    runtime.idleTimer = setTimeout(() => {
-      if (this.runtimes.get(runtime.sessionId) === runtime && !runtime.currentUserMessageUuid && runtime.liveBackgroundTasks.length === 0 && !runtime.closed) this.closeRuntime(runtime)
-    }, IDLE_RUNTIME_TTL_MS)
+    const retire = runtime.query.shimOutdated?.() === true
+    runtime.idleTimer = setTimeout(
+      () => {
+        if (this.runtimes.get(runtime.sessionId) !== runtime || runtime.currentUserMessageUuid || runtime.liveBackgroundTasks.length > 0 || runtime.closed) return
+        if (retire) console.log(`Retiring the outdated cotta-shim of session ${runtime.sessionId} now that it is idle.`)
+        this.closeRuntime(runtime)
+      },
+      retire ? 0 : IDLE_RUNTIME_TTL_MS,
+    )
     runtime.idleTimer.unref?.()
   }
 

@@ -195,6 +195,27 @@ fn replays_recent_stderr_after_the_greeting() {
 }
 
 #[test]
+fn reports_its_build_and_protocol() {
+    let output = Command::new(env!("CARGO_BIN_EXE_cotta-shim")).arg("--version").output().unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    assert_eq!(words.len(), 4, "{text}");
+    assert_eq!((words[0], words[2], words[3]), ("cotta-shim", "protocol", "1"));
+    let (package, build) = words[1].split_once('+').expect("version+build");
+    assert_eq!(package, env!("CARGO_PKG_VERSION"));
+    assert_eq!(build.len(), 12);
+
+    // The greeting carries the same build.
+    let shim = Shim::start("exec sleep 30", &[]);
+    let stream = UnixStream::connect(&shim.socket).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut hello = String::new();
+    BufReader::new(stream).read_line(&mut hello).unwrap();
+    assert!(hello.contains(&format!("\"version\":\"{}\"", words[1])), "{hello}");
+}
+
+#[test]
 fn keeps_the_socket_private() {
     let shim = Shim::start("sleep 30", &[]);
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;

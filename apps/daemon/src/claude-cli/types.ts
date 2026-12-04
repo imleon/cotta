@@ -64,6 +64,8 @@ export interface Query extends AsyncIterable<SDKMessage> {
   readonly pid: number | undefined
   /** The shim's socket, when Claude Code runs under cotta-shim. */
   readonly shimSocket?: string
+  /** With a shim: whether it is older than the one the daemon would start now (retired once idle). */
+  shimOutdated?(): boolean
   /** With a shim: lets go of it, leaving Claude Code running for the next daemon to take over. */
   detach?(): void
   initializationResult(): Promise<ModelCatalogResponse>

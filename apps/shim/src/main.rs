@@ -19,12 +19,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use queue::Queue;
 
+/// The wire protocol (PROTOCOL.md). Raise it with any change a daemon must know about, together with the daemon's
+/// `SHIM_PROTOCOL` (apps/daemon/src/claude-cli/shim-child.ts); a test there checks the two agree.
 const PROTOCOL: u32 = 1;
+/// This build: the package version and a hash of the sources (build.rs). The daemon retires a shim whose build is
+/// not the one it would start now, once it is idle.
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("COTTA_SHIM_BUILD"));
 const STDERR_TAIL_BYTES: usize = 64 * 1024;
 const WRITE_CHUNK_BYTES: usize = 256 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const KILL_GRACE: Duration = Duration::from_secs(5);
-const USAGE: &str = "usage: cotta-shim claude --socket <path> [--cwd <dir>] [--spool-dir <dir>] [--queue-memory-bytes N] [--orphan-timeout-secs N] -- <command> [args...]";
+const USAGE: &str = "usage: cotta-shim --version | cotta-shim claude --socket <path> [--cwd <dir>] [--spool-dir <dir>] [--queue-memory-bytes N] [--orphan-timeout-secs N] -- <command> [args...]";
 
 struct Options {
     socket: PathBuf,
@@ -173,6 +178,10 @@ extern "C" fn request_stop(_signal: libc::c_int) {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--version") {
+        println!("cotta-shim {VERSION} protocol {PROTOCOL}");
+        return ExitCode::SUCCESS;
+    }
     let options = match parse_options(&args) {
         Ok(options) => options,
         Err(message) => {
@@ -230,7 +239,7 @@ fn run(options: Options) -> io::Result<()> {
         }
     };
     log.line(&format!(
-        "started child pid {} in {}",
+        "cotta-shim {VERSION} protocol {PROTOCOL} started child pid {} in {}",
         child.id(),
         options.cwd.as_deref().unwrap_or(Path::new(".")).display()
     ));
@@ -447,7 +456,7 @@ fn accept_clients(shim: &Arc<Shim>, listener: UnixListener) {
 fn hello(shim: &Shim, state: &State) -> String {
     format!(
         "H {{\"shim\":\"cotta-shim\",\"protocol\":{PROTOCOL},\"mode\":\"claude\",\"version\":\"{}\",\"pid\":{},\"child_exited\":{}}}\n",
-        env!("CARGO_PKG_VERSION"),
+        VERSION,
         shim.child_pid,
         state.child_exit.as_deref().unwrap_or("null")
     )

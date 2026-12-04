@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { connect, type Socket } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
@@ -19,7 +19,13 @@ export interface ClaudeChild extends EventEmitter {
   acknowledge?(seq: number): void
 }
 
-const SHIM_PROTOCOL = 1
+/**
+ * The shim protocols this daemon speaks (apps/shim/PROTOCOL.md): the current one, which the shims it starts speak,
+ * and the previous one, held by shims a previous daemon left running. Raise SHIM_PROTOCOL with the shim's PROTOCOL;
+ * a test checks they agree. A shim outside the range is left alone.
+ */
+export const SHIM_PROTOCOL = 1
+export const SHIM_PROTOCOL_MIN = 1
 const CONNECT_TIMEOUT_MS = 10_000
 const CONNECT_RETRY_MS = 25
 // macOS limits a unix socket path to 104 bytes (Linux 108).
@@ -27,7 +33,7 @@ const MAX_SOCKET_PATH = 100
 
 /**
  * The cotta-shim binary: COTTA_SHIM_PATH, the installed tarball's bin/cotta-shim, or a cargo build in this
- * checkout. Null when there is none, and the daemon starts Claude Code directly.
+ * checkout. Null when there is none (Claude Code cannot start then).
  */
 export function resolveShimExecutable(env: NodeJS.ProcessEnv = process.env): string | null {
   const candidates = [env.COTTA_SHIM_PATH, env.COTTA_INSTALL_ROOT ? join(env.COTTA_INSTALL_ROOT, 'bin/cotta-shim') : undefined]
@@ -35,6 +41,28 @@ export function resolveShimExecutable(env: NodeJS.ProcessEnv = process.env): str
   candidates.push(join(checkout, 'release/cotta-shim'), join(checkout, 'debug/cotta-shim'))
   for (const candidate of candidates) if (candidate && existsSync(candidate)) return candidate
   return null
+}
+
+const buildsByExecutable = new Map<string, string | null>()
+
+/**
+ * The build of the shim at `executable` (`<version>+<source hash>`, from `cotta-shim --version`), asked once per file
+ * (a rebuild in a checkout is asked again). Null when it does not say (an older shim, or none there).
+ */
+export function shimBuild(executable: string | null = resolveShimExecutable()): string | null {
+  if (!executable) return null
+  let key: string
+  try {
+    const stat = statSync(executable)
+    key = `${executable}\0${stat.mtimeMs}\0${stat.size}`
+  } catch {
+    return null
+  }
+  if (buildsByExecutable.has(key)) return buildsByExecutable.get(key) ?? null
+  const probe = spawnSync(executable, ['--version'], { encoding: 'utf8', timeout: 5_000 })
+  const build = probe.status === 0 ? (/^cotta-shim (\S+) protocol \d+$/m.exec(probe.stdout)?.[1] ?? null) : null
+  buildsByExecutable.set(key, build)
+  return build
 }
 
 /** Where shim sockets live: `shims/` next to the database, or a per-user temp directory when that path is too long. */
@@ -95,6 +123,8 @@ export class ShimChild extends EventEmitter implements ClaudeChild {
   readonly stdin: Writable
   readonly socketPath: string
   private childPid: number | undefined
+  /** What the shim said it is in its greeting; null until then. */
+  private hello: { protocol: number; version: string | null } | null = null
   /** The shim process this child started (not when taking one over): signalled directly before it has answered. */
   private shimPid: number | undefined
   private socket: Socket | null = null
@@ -245,11 +275,17 @@ export class ShimChild extends EventEmitter implements ClaudeChild {
     const body = line.subarray(2)
     if (this.detached) return
     if (kind === 'H') {
-      const hello = JSON.parse(body.toString('utf8')) as { shim?: string; protocol?: number; pid?: number }
-      if (hello.shim !== 'cotta-shim' || hello.protocol !== SHIM_PROTOCOL) {
-        this.fail(`Unsupported cotta-shim (protocol ${String(hello.protocol)}).`)
+      const hello = JSON.parse(body.toString('utf8')) as { shim?: string; protocol?: unknown; version?: unknown; pid?: number }
+      if (hello.shim !== 'cotta-shim') {
+        this.fail(`What listens at ${this.socketPath} is not a cotta-shim this daemon knows (perhaps one from an older Cotta); leaving it alone.`)
         return
       }
+      if (typeof hello.protocol !== 'number' || hello.protocol < SHIM_PROTOCOL_MIN || hello.protocol > SHIM_PROTOCOL) {
+        const range = SHIM_PROTOCOL_MIN === SHIM_PROTOCOL ? `${SHIM_PROTOCOL}` : `${SHIM_PROTOCOL_MIN}–${SHIM_PROTOCOL}`
+        this.fail(`cotta-shim at ${this.socketPath} speaks protocol ${String(hello.protocol)}; this daemon speaks ${range}. Leaving it alone.`)
+        return
+      }
+      this.hello = { protocol: hello.protocol, version: typeof hello.version === 'string' ? hello.version : null }
       this.childPid = typeof hello.pid === 'number' ? hello.pid : undefined
       rmSync(this.errorPath, { force: true })
       this.socket?.write(`R ${this.ackedSeq}\n`)
@@ -277,6 +313,17 @@ export class ShimChild extends EventEmitter implements ClaudeChild {
       this.removeLog()
       this.finish()
     }
+  }
+
+  /**
+   * Whether this shim is older than the one the daemon would start now: an earlier protocol, or another build. Such a
+   * shim is retired once idle, so the next turn runs under the current one. False until the shim has greeted, and
+   * when the current build is unknown.
+   */
+  outdated(currentBuild: string | null = shimBuild()): boolean {
+    if (!this.hello) return false
+    if (this.hello.protocol < SHIM_PROTOCOL) return true
+    return currentBuild !== null && this.hello.version !== currentBuild
   }
 
   /** Lets the shim drop every line up to `seq`; called by the transport once they are safely handled. */

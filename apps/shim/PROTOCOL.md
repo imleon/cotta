@@ -5,9 +5,11 @@ restarts. The daemon talks to it over a unix socket. The shim does not parse wha
 child's stdout lines, keeps them until they are acknowledged, and passes input through verbatim.
 
 ```
+cotta-shim --version
 cotta-shim claude --socket <path> [--cwd <dir>] [--spool-dir <dir>] [--queue-memory-bytes N] [--orphan-timeout-secs N] -- <command> [args...]
 ```
 
+- `--version` prints `cotta-shim <version> protocol <n>` and exits; `<version>` is the build (see Versions).
 - `claude` is the mode; `terminal` is reserved for a later version (a pty instead of pipes).
 - The shim calls `setsid()` (its own session, so stopping the daemon's service leaves it running), creates the
   socket's directory with mode 0700 if missing, and binds the socket with mode 0600. A stale socket file (nothing
@@ -29,7 +31,7 @@ Child output that is not valid UTF-8 is passed through unchanged.
 
 | Line | When |
 |---|---|
-| `H <json>` | First line on every connection: `{"shim":"cotta-shim","protocol":1,"mode":"claude","version":"<shim version>","pid":<child pid>,"child_exited":null}`, or with `child_exited` set to the exit (as in `X`) once the child has exited. |
+| `H <json>` | First line on every connection: `{"shim":"cotta-shim","protocol":1,"mode":"claude","version":"<build>","pid":<child pid>,"child_exited":null}`, or with `child_exited` set to the exit (as in `X`) once the child has exited. |
 | `S <raw line>` | A line of the child's stderr. Not numbered or acknowledged; the last 64 KiB are replayed right after `H` on every connection, then new ones follow live. |
 | `O <seq> <raw line>` | A line of the child's stdout, numbered from 1. |
 | `X <json>` | The child exited: `{"code":0}` or `{"signal":"SIGTERM"}` (a number for unnamed signals). Always after the child's last `O`; repeated after the replay on every later connection. |
@@ -48,11 +50,13 @@ Lines with any other prefix are ignored (and logged).
 
 ## Clients
 
-One client at a time: a new connection that sends `R` replaces the current client, which is closed. A client that
-cannot keep up with writes (10 s) is dropped; it reconnects and resumes from its last acknowledged line.
+One client at a time: a new connection that sends `R` replaces the current client, which is closed. A write the
+client does not take within 10 s drops it; how much output is waiting for it never does (it waits in the queue). A
+client that comes back resumes from its last acknowledged line.
 
-Ordering: replay and live forwarding happen under one lock, so a client sees every kept line above its resume point
-exactly once and in order, and `X` after the child's last `O`.
+Ordering: each client has one writer that sends from the queue by sequence number, so replay and live lines are one
+stream: a client sees every kept line above its resume point exactly once and in order, and `X` after the child's
+last `O`. `S` lines are not numbered and may interleave with `O` lines anywhere.
 
 ## Lifecycle
 
@@ -65,5 +69,24 @@ exactly once and in order, and `X` after the child's last `O`.
 
 ## Versions
 
-`protocol` in `H` is raised when a change to this protocol needs a matching daemon. A daemon supports at least the
-current and the previous protocol, and leaves alone shims whose protocol it does not know.
+Two numbers, in `H` and in `--version`:
+
+- `protocol`: this document's version. A daemon speaks the current protocol and the previous one (shims a previous
+  daemon left running), and leaves alone a shim whose protocol it does not speak, or that is not a `cotta-shim`:
+  it sends it nothing and does not take it over.
+- `version`: the build, `<package version>+<hash of the shim's sources>` (build.rs), so every change to the shim's
+  code gives a new one without a manual bump. A daemon retires a shim it took over whose protocol is older than
+  the current one, or whose build is not the one it would start now (`--version` of its own `bin/cotta-shim`): it
+  closes that Claude Code once it is idle (no turn, no permission request, no background task), and the session's
+  next turn resumes under the current shim. Nothing it was doing is cut short.
+
+### Changing the protocol
+
+Any change a daemon must know about (a line, a field, a meaning, an order) raises `protocol`:
+
+1. Raise `PROTOCOL` in `src/main.rs` and `SHIM_PROTOCOL` in `apps/daemon/src/claude-cli/shim-child.ts` together (a
+   daemon test checks they agree), and the version in this document's title.
+2. Set `SHIM_PROTOCOL_MIN` to the previous protocol, and keep the daemon speaking it: shims started by the last
+   release are still running when the new daemon starts. Drop it one release later; by then every such shim has
+   been retired.
+3. Describe the change here.

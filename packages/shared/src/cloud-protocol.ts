@@ -188,6 +188,10 @@ export const appSessionSchema = z.object({
 })
 export type AppSession = z.infer<typeof appSessionSchema>
 
+/** A browser signed in to the console; listed and signed out from Account & Security. */
+export const browserSessionSchema = z.object({ id: z.string(), name: z.string(), createdAtMs: z.number(), lastUsedAtMs: z.number().nullable(), current: z.boolean() })
+export type BrowserSession = z.infer<typeof browserSessionSchema>
+
 export const machineRenameRequestSchema = z.strictObject({ name: machineName })
 
 /** A loopback `http://127.0.0.1:<port>/callback` (or `[::1]`), the only place an app login may return to. */

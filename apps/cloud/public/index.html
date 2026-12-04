@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cotta</title>
+    <style>
+      :root { color-scheme: light dark; --fg: #1f1d1a; --muted: #6b665f; --bg: #f6f5f3; --card: #fff; --line: #e4e1dc; --accent: #b85c38; --danger: #b3261e; --ok: #2e7d32; }
+      @media (prefers-color-scheme: dark) { :root { --fg: #ece9e4; --muted: #a39d95; --bg: #191817; --card: #232120; --line: #3a3735; --danger: #f2b8b5; --ok: #81c995; } }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
+      header { border-bottom: 1px solid var(--line); background: var(--card); }
+      .bar { max-width: 760px; margin: 0 auto; padding: 0 16px; height: 52px; display: flex; align-items: center; gap: 20px; }
+      .brand { font-weight: 600; }
+      nav { display: flex; gap: 4px; flex: 1; }
+      nav a { color: var(--muted); text-decoration: none; padding: 6px 10px; border-radius: 8px; }
+      nav a[aria-current='page'] { color: var(--fg); background: var(--bg); }
+      main { max-width: 760px; margin: 32px auto; padding: 0 16px; }
+      section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+      section.danger { border-color: color-mix(in srgb, var(--danger) 40%, var(--line)); }
+      h1 { font-size: 20px; margin: 0 0 16px; }
+      h2 { font-size: 15px; margin: 0 0 4px; }
+      p { margin: 4px 0 12px; }
+      a { color: var(--accent); }
+      .muted { color: var(--muted); }
+      .small { font-size: 13px; }
+      code, .mono { font-family: ui-monospace, monospace; font-size: 13px; word-break: break-all; }
+      .code { font-size: 22px; letter-spacing: 2px; }
+      button { font: inherit; border: 0; border-radius: 8px; padding: 7px 14px; background: var(--accent); color: #fff; cursor: pointer; white-space: nowrap; }
+      button.secondary { background: transparent; color: var(--fg); border: 1px solid var(--line); }
+      button.danger { background: transparent; color: var(--danger); border: 1px solid currentColor; }
+      button.compact { padding: 3px 10px; font-size: 13px; }
+      button:disabled { opacity: 0.5; cursor: default; }
+      input { font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--fg); }
+      input.code-input { width: 12em; text-transform: uppercase; }
+      ul { list-style: none; padding: 0; margin: 0; }
+      li { padding: 12px 0; border-top: 1px solid var(--line); }
+      li:first-child { border-top: 0; }
+      .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+      .spread { justify-content: space-between; }
+      .head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
+      .machine { display: block; color: inherit; text-decoration: none; }
+      .machine:hover .name { text-decoration: underline; }
+      .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); margin-right: 6px; vertical-align: 1px; }
+      .dot.online { background: var(--ok); }
+      .update { color: var(--accent); }
+      .error { color: var(--danger); }
+      dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 8px 0 0; }
+      dt { color: var(--muted); }
+      dt, dd { font-size: 14px; }
+      dd { margin: 0; }
+      details summary { cursor: pointer; color: var(--muted); padding-top: 10px; }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <header id="header" hidden>
+      <div class="bar">
+        <span class="brand">Cotta</span>
+        <nav>
+          <a href="#/machines" data-section="machines">Machines</a>
+          <a href="#/account" data-section="account">Account &amp; Security</a>
+        </nav>
+        <span class="muted small" id="login"></span>
+      </div>
+    </header>
+    <main id="view"></main>
+    <script type="module">
+      // The Cotta console. Plain DOM and hash routes (#/machines, #/machines/<id>, #/account); every value from the
+      // server is set as text, never as HTML. The cloud only ever narrows access: it can show and revoke, not grant.
+      const view = document.getElementById('view')
+      const element = (tag, props = {}, ...children) => {
+        const node = Object.assign(document.createElement(tag), props)
+        node.append(...children.filter((child) => child !== null && child !== undefined && child !== false))
+        return node
+      }
+      const json = (method, path, body) => fetch(path, { method, headers: { 'Content-Type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) })
+      const getJson = async (path) => {
+        const response = await fetch(path)
+        if (response.status === 401) throw new SignedOut()
+        if (!response.ok) throw new Error(`${path} failed (${response.status})`)
+        return response.json()
+      }
+      class SignedOut extends Error {}
+      const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
+      const PLATFORMS = { darwin: 'macOS', linux: 'Linux' }
+      const time = (ms) => new Date(ms).toLocaleString()
+      function ago(ms) {
+        const minutes = Math.round((Date.now() - ms) / 60000)
+        if (minutes < 2) return 'just now'
+        if (minutes < 60) return `${minutes} min ago`
+        const hours = Math.round(minutes / 60)
+        if (hours < 48) return `${hours} h ago`
+        return `${Math.round(hours / 24)} days ago`
+      }
+      /** A button that stays disabled while its action runs. */
+      function action(label, run, className = 'secondary compact') {
+        const button = element('button', { type: 'button', className, textContent: label })
+        button.addEventListener('click', async () => {
+          button.disabled = true
+          try {
+            await run()
+          } finally {
+            button.disabled = false
+          }
+        })
+        return button
+      }
+      const section = (...children) => element('section', {}, ...children)
+      const heading = (title, ...right) => element('div', { className: 'head' }, element('h2', { textContent: title }), right.length ? element('span', { className: 'row' }, ...right) : null)
+      const emptyItem = (text) => element('li', { className: 'muted', textContent: text })
+
+      // ---- Signed out ----
+
+      function renderSignedOut() {
+        const message = element('p', { className: 'error' })
+        const params = new URLSearchParams(location.search)
+        if (params.has('login_error')) {
+          message.textContent = params.get('login_error') === 'denied' ? 'GitHub sign-in was cancelled.' : 'GitHub sign-in failed. Try again.'
+          params.delete('login_error')
+          history.replaceState(null, '', `${location.pathname}${params.size ? `?${params}` : ''}${location.hash}`)
+        }
+        const deviceCode = element('div', { hidden: true })
+        const button = action('Sign in with GitHub', () => signIn(deviceCode).catch(() => {}), '')
+        view.replaceChildren(
+          section(
+            element('h1', { textContent: 'Cotta' }),
+            element('p', { className: 'muted', textContent: 'Sign in with GitHub to see and manage your machines and the apps that use them.' }),
+            button,
+            message,
+            deviceCode,
+          ),
+        )
+      }
+
+      async function signIn(deviceCode) {
+        // Browser sign-in when the deployment has it: GitHub sends us back to this page, code and all.
+        const config = await (await fetch('/v1/auth/config')).json().catch(() => ({ webLogin: false }))
+        if (config.webLogin) {
+          location.assign(`/v1/auth/github/login?return=${encodeURIComponent(location.pathname + location.search)}`)
+          return
+        }
+        const flow = await (await json('POST', '/v1/auth/github/start', {})).json()
+        deviceCode.replaceChildren(
+          element('p', {}, 'Open ', element('a', { href: flow.verificationUri, target: '_blank', rel: 'noopener', textContent: 'github.com/login/device' }), ' and enter:'),
+          element('p', { className: 'code mono', textContent: flow.userCode }),
+          element('p', { className: 'muted', textContent: 'Waiting for GitHub…' }),
+        )
+        deviceCode.hidden = false
+        for (;;) {
+          await sleep(flow.pollIntervalMs)
+          const result = await (await json('POST', '/v1/auth/github/poll', { flowId: flow.flowId })).json()
+          if (result.status === 'approved') return start()
+          if (result.status !== 'pending') {
+            deviceCode.hidden = true
+            return
+          }
+        }
+      }
+
+      // ---- Machines ----
+
+      /** Registering a machine: the code `cotta register` printed, a look at its fingerprint, then approval. */
+      function registerPanel(initialCode, onDone) {
+        const input = element('input', { className: 'code-input', autocomplete: 'off', placeholder: 'XXXX-XXXX', maxLength: 9, value: initialCode ?? '' })
+        const message = element('p')
+        const confirm = element('div', { hidden: true })
+        const entry = element('div', { className: 'row' }, input, action('Continue', () => lookup(), ''))
+        const hint = element('p', { className: 'muted' }, 'Enter the code printed by ', element('code', { textContent: 'cotta register' }), ' on the machine.')
+        async function lookup() {
+          message.textContent = ''
+          message.className = ''
+          confirm.hidden = true
+          const code = input.value.trim()
+          const response = await fetch(`/v1/machines/registrations/lookup/${encodeURIComponent(code)}`)
+          if (!response.ok) {
+            message.textContent = 'No pending registration with this code. Codes expire after 15 minutes.'
+            message.className = 'error'
+            return
+          }
+          const registration = await response.json()
+          if (registration.status !== 'pending') {
+            message.textContent = 'This machine is already registered.'
+            return
+          }
+          confirm.replaceChildren(
+            element('p', {}, 'Machine ', element('strong', { textContent: registration.name }), ` (${PLATFORMS[registration.platform] ?? registration.platform})`),
+            element('p', { className: 'muted' }, 'Check that the machine shows this fingerprint (', element('code', { textContent: 'cotta identity' }), '):'),
+            element('p', { className: 'mono', textContent: registration.fingerprint }),
+            action('Register to my account', () => approve(code), ''),
+          )
+          confirm.hidden = false
+          // Arrived with the code in the link and found it: only the confirmation is left to do.
+          entry.hidden = hint.hidden = code === initialCode
+        }
+        async function approve(code) {
+          const response = await json('POST', '/v1/machines/registrations/approve', { userCode: code })
+          confirm.hidden = true
+          entry.hidden = hint.hidden = false
+          message.className = response.ok ? '' : 'error'
+          message.textContent = response.ok ? 'Registered. The machine finishes setup on its own.' : 'Registration failed. Start again with cotta register.'
+          if (response.ok) {
+            history.replaceState(null, '', `${location.pathname}${location.hash}`)
+            await onDone()
+          }
+        }
+        if (initialCode) void lookup()
+        return section(heading('Register a machine'), hint, entry, confirm, message)
+      }
+
+      function machineSummary(machine, latestVersion) {
+        const status = machine.online ? 'online' : machine.lastSeenAtMs ? `offline · seen ${ago(machine.lastSeenAtMs)}` : 'not seen yet'
+        return element(
+          'span',
+          { className: 'muted small' },
+          `${PLATFORMS[machine.platform] ?? machine.platform} · ${status} · ${machine.version ? `Cotta ${machine.version}` : 'version unknown'}`,
+          machine.updateAvailable ? element('span', { className: 'update', textContent: ` · ${latestVersion} available` }) : null,
+        )
+      }
+
+      async function renderMachines() {
+        const code = new URLSearchParams(location.search).get('code')
+        const register = element('div', { hidden: !code })
+        const list = element('ul')
+        const refresh = async () => {
+          const { machines, latestVersion } = await getJson('/v1/machines')
+          list.replaceChildren(...(machines.length ? [] : [emptyItem('No machines yet. Run cotta register on a machine to add it.')]))
+          for (const machine of machines)
+            list.append(
+              element(
+                'li',
+                {},
+                element(
+                  'a',
+                  { className: 'machine', href: `#/machines/${encodeURIComponent(machine.machineId)}` },
+                  element('div', {}, element('span', { className: `dot${machine.online ? ' online' : ''}` }), element('span', { className: 'name', textContent: machine.name })),
+                  machineSummary(machine, latestVersion),
+                ),
+              ),
+            )
+        }
+        const show = () => {
+          if (!register.childElementCount) register.append(registerPanel(code, refresh))
+          register.hidden = false
+        }
+        if (code) show()
+        view.replaceChildren(register, section(heading('Machines', action('Register a machine', async () => show(), 'compact')), list))
+        await refresh()
+      }
+
+      async function renderMachine(machineId) {
+        const { machines, latestVersion } = await getJson('/v1/machines')
+        const machine = machines.find((candidate) => candidate.machineId === machineId)
+        if (!machine) {
+          view.replaceChildren(section(element('p', { textContent: 'This machine is not in your account.' }), element('a', { href: '#/machines', textContent: 'All machines' })))
+          return
+        }
+        const back = element('p', {}, element('a', { href: '#/machines', textContent: '← Machines' }))
+        const overview = section(
+          heading(machine.name, action('Rename', () => rename(machine))),
+          machineSummary(machine, latestVersion),
+          machine.updateAvailable ? element('p', { className: 'muted small', textContent: 'Update it from Cotta Desktop (Settings, this machine). The cloud never updates a machine itself.' }) : null,
+          element(
+            'dl',
+            {},
+            element('dt', { textContent: 'Fingerprint' }),
+            element('dd', { className: 'mono', textContent: machine.fingerprint }),
+            element('dt', { textContent: 'Registered' }),
+            element('dd', { textContent: time(machine.registeredAtMs) }),
+            element('dt', { textContent: 'Last seen' }),
+            element('dd', { textContent: machine.lastSeenAtMs ? time(machine.lastSeenAtMs) : 'never' }),
+            element('dt', { textContent: 'Direct addresses' }),
+            element('dd', {}, ...(machine.addresses.length ? machine.addresses.map((address) => element('div', { className: 'mono', textContent: address.url })) : ['none'])),
+          ),
+        )
+        const clients = element('div')
+        const trust = section(
+          heading('Trusted apps'),
+          element('p', { className: 'muted small', textContent: 'The apps this machine trusts, as it last reported them. Only the machine decides who it trusts; from here you can have it stop trusting one.' }),
+          clients,
+        )
+        const danger = element(
+          'section',
+          { className: 'danger' },
+          heading('Remove from account', action('Remove', () => remove(machine), 'danger compact')),
+          element('p', { className: 'muted small', textContent: 'Removing changes only which account the machine belongs to. Apps it already trusts can still reach it: revoke them above first to take their access away. To add it again, run cotta register on it.' }),
+        )
+        view.replaceChildren(back, overview, trust, danger)
+        await renderClients(machine, clients)
+      }
+
+      async function renderClients(machine, container) {
+        const { reported, clients } = await getJson(`/v1/machines/${encodeURIComponent(machine.machineId)}/clients`)
+        if (!reported) {
+          container.replaceChildren(element('p', { className: 'muted', textContent: 'Shown once the machine runs Cotta 0.2.0-alpha.21 or later.' }))
+          return
+        }
+        const item = (client) => {
+          const state = client.revokedAtMs !== null ? `revoked ${time(client.revokedAtMs)}` : client.revocationPending ? 'revoking at its next check-in (about a minute while online)…' : `trusted since ${time(client.approvedAtMs)}`
+          const revoke =
+            client.revokedAtMs === null && !client.revocationPending
+              ? action('Revoke', async () => {
+                  if (!confirm(`Have ${machine.name} stop trusting ${client.name}? The same app key can never be trusted again; that app has to pair anew.`)) return
+                  await json('POST', `/v1/machines/${encodeURIComponent(machine.machineId)}/clients/${encodeURIComponent(client.clientId)}/revoke`)
+                  await renderClients(machine, container)
+                }, 'danger compact')
+              : null
+          return element(
+            'li',
+            {},
+            element('div', { className: 'row spread' }, element('strong', { textContent: client.name }), revoke),
+            element('div', { className: 'muted small', textContent: state }),
+            element('div', { className: 'mono muted', textContent: client.fingerprint }),
+          )
+        }
+        const active = clients.filter((client) => client.revokedAtMs === null)
+        const revoked = clients.filter((client) => client.revokedAtMs !== null)
+        container.replaceChildren(
+          element('ul', {}, ...(active.length ? active.map(item) : [emptyItem('No trusted apps.')])),
+          revoked.length ? element('details', {}, element('summary', { textContent: `Revoked (${revoked.length})` }), element('ul', {}, ...revoked.map(item))) : null,
+        )
+      }
+
+      async function rename(machine) {
+        const name = prompt('New name for this machine', machine.name)?.trim()
+        if (!name || name === machine.name) return
+        const response = await json('PATCH', `/v1/machines/${encodeURIComponent(machine.machineId)}`, { name })
+        if (!response.ok) alert('That name cannot be used (1–100 characters, no control characters).')
+        await route()
+      }
+
+      async function remove(machine) {
+        if (!confirm(`Remove ${machine.name} from your account? Apps it already trusts can still reach it.`)) return
+        await json('DELETE', `/v1/machines/${encodeURIComponent(machine.machineId)}`)
+        location.hash = '#/machines'
+      }
+
+      // ---- Account & Security ----
+
+      async function renderAccount(githubLogin) {
+        const apps = element('ul')
+        const browsers = element('ul')
+        view.replaceChildren(
+          section(
+            heading('Cotta account', action('Sign out', signOut)),
+            element('p', { className: 'muted' }, 'Signed in with GitHub as ', element('strong', { textContent: githubLogin }), '.'),
+          ),
+          section(
+            heading('Signed-in apps'),
+            element('p', {
+              className: 'muted small',
+              textContent:
+                'Cotta Desktop signs in here to find your machines and their addresses. Sign out ends that sign-in only; the machines still trust the app. Revoke everywhere also has every machine stop trusting it — for a lost or retired Mac.',
+            }),
+            apps,
+          ),
+          section(heading('Signed-in browsers'), element('p', { className: 'muted small', textContent: 'Browsers signed in to this console.' }), browsers),
+        )
+        await Promise.all([renderApps(apps), renderBrowsers(browsers)])
+      }
+
+      const usage = (session) => `Signed in ${time(session.createdAtMs)} · last used ${session.lastUsedAtMs ? ago(session.lastUsedAtMs) : 'never'}`
+
+      async function renderApps(list) {
+        const { apps } = await getJson('/v1/auth/apps')
+        list.replaceChildren(...(apps.length ? [] : [emptyItem('No apps signed in.')]))
+        for (const app of apps) {
+          const actions = element(
+            'span',
+            { className: 'row' },
+            action('Sign out', async () => {
+              await json('DELETE', `/v1/auth/apps/${encodeURIComponent(app.id)}`)
+              await renderApps(list)
+            }),
+            app.clientId
+              ? action(
+                  'Revoke everywhere',
+                  async () => {
+                    if (!confirm(`Sign ${app.name} out and have every machine stop trusting it? Machines offline now do so when they next check in. The same app key can never be trusted again.`)) return
+                    await json('POST', `/v1/auth/apps/${encodeURIComponent(app.id)}/revoke`)
+                    await renderApps(list)
+                  },
+                  'danger compact',
+                )
+              : null,
+          )
+          list.append(element('li', {}, element('div', { className: 'row spread' }, element('strong', { textContent: app.name }), actions), element('div', { className: 'muted small', textContent: usage(app) })))
+        }
+      }
+
+      async function renderBrowsers(list) {
+        const { browsers } = await getJson('/v1/auth/browsers')
+        list.replaceChildren()
+        for (const browser of browsers) {
+          const signOutBrowser = browser.current
+            ? element('span', { className: 'muted small', textContent: 'this browser' })
+            : action('Sign out', async () => {
+                await json('DELETE', `/v1/auth/browsers/${encodeURIComponent(browser.id)}`)
+                await renderBrowsers(list)
+              })
+          list.append(element('li', {}, element('div', { className: 'row spread' }, element('strong', { textContent: browser.name }), signOutBrowser), element('div', { className: 'muted small', textContent: usage(browser) })))
+        }
+      }
+
+      async function signOut() {
+        await json('POST', '/v1/auth/logout')
+        await start()
+      }
+
+      // ---- Routing ----
+
+      let account = null
+
+      async function route() {
+        const [, sectionName = 'machines', id] = (location.hash.replace(/^#\/?/, '') || 'machines').match(/^([^/]*)\/?(.*)$/) ?? []
+        for (const link of document.querySelectorAll('nav a')) link.toggleAttribute('aria-current', link.dataset.section === sectionName)
+        for (const link of document.querySelectorAll('nav a[aria-current]')) link.setAttribute('aria-current', 'page')
+        try {
+          if (sectionName === 'account') await renderAccount(account.githubLogin)
+          else if (id) await renderMachine(decodeURIComponent(id))
+          else await renderMachines()
+        } catch (error) {
+          if (error instanceof SignedOut) return start()
+          view.replaceChildren(section(element('p', { className: 'error', textContent: `Something went wrong: ${error.message}` }), action('Retry', route, '')))
+        }
+      }
+
+      async function start() {
+        const session = await fetch('/v1/auth/session')
+        account = session.ok ? (await session.json()).account : null
+        document.getElementById('header').hidden = !account
+        if (!account) return renderSignedOut()
+        document.getElementById('login').textContent = account.githubLogin
+        await route()
+      }
+
+      window.addEventListener('hashchange', () => void route())
+      void start()
+    </script>
+  </body>
+</html>

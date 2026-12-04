@@ -1,7 +1,7 @@
 import { createHash, generateKeyPairSync, type KeyObject, sign } from 'node:crypto'
 import { MACHINE_HEARTBEAT_SIGNATURE_HEADER, machineHeartbeatMessage, machineRegistrationMessage } from '@cotta/shared/cloud-protocol'
 import { describe, expect, it } from 'vitest'
-import { createCloudApp, safeReturnPath } from './app.js'
+import { browserName, createCloudApp, safeReturnPath } from './app.js'
 import type { GitHubClient, GitHubTokenPoll } from './github.js'
 import { testDatabase } from './test-database.js'
 
@@ -482,6 +482,37 @@ describe('app sign-in', () => {
     expect((await context.app.request('https://cloud.test/v1/machines', bearer(again))).status).toBe(401)
     expect((await context.app.request('https://cloud.test/v1/machines', bearer(keyless))).status).toBe(200)
     expect((await beat()).revokeClients).toEqual([clientId])
+  })
+})
+
+describe('signed-in browsers', () => {
+  it('lists the browsers signed in to the account, marks this one, and signs another out', async () => {
+    const context = setup()
+    const first = await signIn(context)
+    context.advance(1000)
+    const second = await signIn(context)
+    const list = async (cookie: string) =>
+      (await (await context.app.request('https://cloud.test/v1/auth/browsers', { headers: { Cookie: cookie } })).json()) as { browsers: Array<{ id: string; name: string; current: boolean }> }
+    const listed = await list(second)
+    expect(listed.browsers.map((browser) => [browser.name, browser.current])).toEqual([
+      ['Browser', false],
+      ['Browser', true],
+    ])
+    const signOut = (id: string, cookie: string) =>
+      context.app.request(`https://cloud.test/v1/auth/browsers/${id}`, { method: 'DELETE', headers: { Cookie: cookie, 'Content-Type': 'application/json' } })
+    expect((await signOut(listed.browsers[0]?.id ?? '', await setupOtherAccount(context))).status).toBe(404)
+    expect((await signOut(listed.browsers[0]?.id ?? '', second)).status).toBe(200)
+    expect((await context.app.request('https://cloud.test/v1/machines', { headers: { Cookie: first } })).status).toBe(401)
+    expect((await list(second)).browsers).toHaveLength(1)
+  })
+
+  it('names a browser from its User-Agent', () => {
+    expect(browserName('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36')).toBe('Chrome on macOS')
+    expect(browserName('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/605.1.15')).toBe('Safari on macOS')
+    expect(browserName('Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 Version/19.0 Mobile Safari/604.1')).toBe('Safari on iOS')
+    expect(browserName('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0 Safari/537.36 Edg/140.0')).toBe('Edge on Windows')
+    expect(browserName('Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0')).toBe('Firefox on Linux')
+    expect(browserName(undefined)).toBe('Browser')
   })
 })
 

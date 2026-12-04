@@ -2,6 +2,7 @@ import {
   type AppSession,
   appLoginExchangeRequestSchema,
   appLoginQuerySchema,
+  type BrowserSession,
   CLOUD_SIGNATURE_MAX_SKEW_MS,
   type CloudMachine,
   clientIdSchema,
@@ -46,7 +47,7 @@ const OAUTH_STATE_TTL_S = 10 * 60
 /** App sessions last this long since the app last used them. */
 const APP_SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000
 /** How often an app session's last use (and expiry) is written, at most. */
-const APP_SESSION_TOUCH_MS = 60 * 60 * 1000
+const SESSION_TOUCH_MS = 60 * 60 * 1000
 const APP_LOGIN_CODE_TTL_MS = 2 * 60 * 1000
 
 /** What the sign-in started with, kept in a cookie bound to this browser until GitHub sends it back. */
@@ -98,6 +99,14 @@ function callbackUrl(c: Context): string {
   return `${new URL(c.req.url).origin}/v1/auth/github/callback`
 }
 
+/** "Chrome on macOS", from a User-Agent: enough to tell one's own browsers apart in the list. */
+export function browserName(userAgent: string | undefined): string {
+  const ua = userAgent ?? ''
+  const browser = /Edg\//.test(ua) ? 'Edge' : /OPR\//.test(ua) ? 'Opera' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'Browser'
+  const os = /iPhone|iPad/.test(ua) ? 'iOS' : /Android/.test(ua) ? 'Android' : /Mac OS X|Macintosh/.test(ua) ? 'macOS' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : null
+  return os ? `${browser} on ${os}` : browser
+}
+
 type Account = { accountId: string; githubId: number; githubLogin: string; tokenHash: string }
 type Env = { Variables: { account: Account } }
 
@@ -132,12 +141,15 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       .bind(tokenHash, current, bearer ? 'app' : 'browser')
       .first<{ account_id: string; github_id: number; github_login: string; last_used_at_ms: number | null }>()
     if (!row) return null
-    // App sessions stay alive while used: the expiry slides, written at most hourly.
-    if (bearer && (row.last_used_at_ms === null || current - row.last_used_at_ms >= APP_SESSION_TOUCH_MS))
-      await db
-        .prepare('UPDATE account_sessions SET last_used_at_ms = ?, expires_at_ms = ? WHERE token_hash = ?')
-        .bind(current, current + APP_SESSION_TTL_MS, tokenHash)
-        .run()
+    // When it was last used, written at most hourly. App sessions also stay alive while used: their expiry slides.
+    if (row.last_used_at_ms === null || current - row.last_used_at_ms >= SESSION_TOUCH_MS) {
+      if (bearer)
+        await db
+          .prepare('UPDATE account_sessions SET last_used_at_ms = ?, expires_at_ms = ? WHERE token_hash = ?')
+          .bind(current, current + APP_SESSION_TTL_MS, tokenHash)
+          .run()
+      else await db.prepare('UPDATE account_sessions SET last_used_at_ms = ? WHERE token_hash = ?').bind(current, tokenHash).run()
+    }
     return { accountId: row.account_id, githubId: row.github_id, githubLogin: row.github_login, tokenHash }
   }
 
@@ -162,8 +174,11 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     const token = randomToken()
     await db.prepare('DELETE FROM account_sessions WHERE expires_at_ms <= ?').bind(current).run()
     await db
-      .prepare('INSERT INTO account_sessions (token_hash, account_id, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?)')
-      .bind(await sha256Hex(token), accountId, current, current + SESSION_TTL_MS)
+      .prepare(
+        `INSERT INTO account_sessions (token_hash, account_id, created_at_ms, expires_at_ms, kind, session_id, client_name, last_used_at_ms)
+         VALUES (?, ?, ?, ?, 'browser', ?, ?, ?)`,
+      )
+      .bind(await sha256Hex(token), accountId, current, current + SESSION_TTL_MS, `web_${randomToken(12)}`, browserName(c.req.header('User-Agent')), current)
       .run()
     setCookie(c, SESSION_COOKIE, token, { httpOnly: true, sameSite: 'Lax', path: '/', maxAge: SESSION_TTL_MS / 1000, secure: new URL(c.req.url).protocol === 'https:' })
     return accountId
@@ -381,6 +396,34 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       .bind(accountId, c.req.param('id'), ...(session.client_id ? [session.client_id] : []))
       .run()
     return c.json({ ok: true, clientRevoked: Boolean(session.client_id) })
+  })
+
+  // ---- Signed-in browsers (this console), listed and signed out like apps ----
+
+  app.get('/v1/auth/browsers', requireAccount, async (c) => {
+    const account = c.get('account')
+    const { results } = await db
+      .prepare(
+        `SELECT session_id, client_name, created_at_ms, last_used_at_ms, token_hash FROM account_sessions
+         WHERE account_id = ? AND kind = 'browser' AND expires_at_ms > ? ORDER BY created_at_ms`,
+      )
+      .bind(account.accountId, now())
+      .all<{ session_id: string | null; client_name: string | null; created_at_ms: number; last_used_at_ms: number | null; token_hash: string }>()
+    const browsers: BrowserSession[] = results
+      .filter((row) => row.session_id)
+      .map((row) => ({
+        id: row.session_id as string,
+        name: row.client_name ?? 'Browser',
+        createdAtMs: row.created_at_ms,
+        lastUsedAtMs: row.last_used_at_ms,
+        current: row.token_hash === account.tokenHash,
+      }))
+    return c.json({ browsers })
+  })
+
+  app.delete('/v1/auth/browsers/:id', requireAccount, async (c) => {
+    const removed = await db.prepare("DELETE FROM account_sessions WHERE session_id = ? AND account_id = ? AND kind = 'browser'").bind(c.req.param('id'), c.get('account').accountId).run()
+    return removed.meta.changes ? c.json({ ok: true }) : c.json({ error: 'browser_not_found' }, 404)
   })
 
   app.get('/v1/auth/session', async (c) => {

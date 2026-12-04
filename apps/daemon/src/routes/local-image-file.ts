@@ -69,6 +69,7 @@ async function openStableImageFile(path: string, canonicalPath: string, projectR
   }
 }
 
+/** Opens an image in a project: `projectRoot` and `path` are canonical (realpath), as the project file routes resolve them. */
 export async function openProjectImageFile(projectRoot: string, path: string, beforeOpen?: () => void | Promise<void>): Promise<InspectedLocalRasterImage | { error: ImageError }> {
   if (!isInside(projectRoot, path)) return { error: 'invalid_file_path' }
   await beforeOpen?.()

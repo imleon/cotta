@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type SessionContextUsage, sessionRawMessagesResponseSchema, sessionTimelineControlResponseSchema, sessionTimelineResponseSchema, turnSubagentsTreeResponseSchema } from '@cotta/shared'
@@ -44,7 +44,8 @@ const markdownImageMessage = (markdown: string, cwd?: string): TimestampedSessio
 const imageMessage = (src: string, cwd?: string): TimestampedSessionMessage => markdownImageMessage(`Rendered ![output](<${src}>)`, cwd)
 
 async function localImageFixture(size = pngHeader.length) {
-  const root = await mkdtemp(join(tmpdir(), 'cotta-local-image-'))
+  // Canonical: the routes answer with canonical paths (macOS's tmpdir is under /var, a link to /private/var).
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'cotta-local-image-')))
   imageRoots.push(root)
   const projectPath = join(root, 'project')
   const externalPath = join(root, 'external')

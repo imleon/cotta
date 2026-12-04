@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -27,7 +27,8 @@ describe('local image files', () => {
   })
 
   it('opens and reads a project image from its original path', async () => {
-    const root = await mkdtemp(join(tmpdir(), 'cotta-project-image-'))
+    // Canonical, as the project's root and files are (macOS's tmpdir is under /var, a link to /private/var).
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'cotta-project-image-')))
     roots.push(root)
     const path = join(root, 'image.jpg')
     const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])

@@ -15,6 +15,11 @@ struct Spooled {
     offset: u64,
 }
 
+pub struct ReplayBatch {
+    pub lines: Vec<(u64, Vec<u8>)>,
+    pub has_more: bool,
+}
+
 pub struct Queue {
     next_seq: u64,
     memory: VecDeque<(u64, Vec<u8>)>,
@@ -100,8 +105,16 @@ impl Queue {
     }
 
     /// Every kept line numbered above `after`, oldest first.
+    #[cfg(test)]
     pub fn lines_after(&mut self, after: u64) -> io::Result<Vec<(u64, Vec<u8>)>> {
-        let mut out = Vec::new();
+        Ok(self.lines_after_limited(after, usize::MAX)?.lines)
+    }
+
+    /// Up to roughly `max_bytes` of kept lines numbered above `after`, oldest first, plus whether more remain.
+    /// Always returns at least one line when any exist, so a single large line still makes progress.
+    pub fn lines_after_limited(&mut self, after: u64, max_bytes: usize) -> io::Result<ReplayBatch> {
+        let mut lines = Vec::new();
+        let mut bytes = 0usize;
         if let Some(first) = self.spooled.iter().position(|line| line.seq > after) {
             let file = self.spool.as_mut().expect("spooled lines have a spool file");
             file.seek(SeekFrom::Start(self.spooled[first].offset))?;
@@ -109,13 +122,25 @@ impl Queue {
             for line in self.spooled.iter().skip(first) {
                 let mut length = [0u8; 8];
                 reader.read_exact(&mut length)?;
-                let mut bytes = vec![0u8; u64::from_le_bytes(length) as usize];
-                reader.read_exact(&mut bytes)?;
-                out.push((line.seq, bytes));
+                let len = u64::from_le_bytes(length) as usize;
+                if !lines.is_empty() && bytes.saturating_add(len) > max_bytes {
+                    return Ok(ReplayBatch { lines, has_more: true });
+                }
+                let mut record = vec![0u8; len];
+                reader.read_exact(&mut record)?;
+                bytes = bytes.saturating_add(len);
+                lines.push((line.seq, record));
             }
         }
-        out.extend(self.memory.iter().filter(|(seq, _)| *seq > after).cloned());
-        Ok(out)
+        for (seq, line) in self.memory.iter().filter(|(seq, _)| *seq > after) {
+            if !lines.is_empty() && bytes.saturating_add(line.len()) > max_bytes {
+                return Ok(ReplayBatch { lines, has_more: true });
+            }
+            bytes = bytes.saturating_add(line.len());
+            lines.push((*seq, line.clone()));
+        }
+        let has_more = lines.last().is_some_and(|(last, _)| *last + 1 < self.next_seq);
+        Ok(ReplayBatch { lines, has_more })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -241,5 +266,33 @@ mod tests {
         queue.push(Vec::new()).unwrap();
         let all = queue.lines_after(0).unwrap();
         assert_eq!(all, vec![(1, odd), (2, Vec::new())]);
+    }
+
+    #[test]
+    fn reads_spooled_and_memory_lines_in_bounded_chunks() {
+        let mut queue = Queue::new(temp_spool("chunks"), 20);
+        for i in 1..=15 {
+            queue.push(format!("chunk-line-{i:02}").into_bytes()).unwrap();
+        }
+        // Oversized single line still makes progress when max_bytes is smaller than it.
+        let mut collected = Vec::new();
+        let mut cursor = 0;
+        let mut chunks = 0;
+        loop {
+            let batch = queue.lines_after_limited(cursor, 10).unwrap();
+            chunks += 1;
+            assert!(!batch.lines.is_empty());
+            cursor = batch.lines.last().unwrap().0;
+            collected.extend(batch.lines);
+            if !batch.has_more {
+                break;
+            }
+        }
+        assert_eq!(chunks, 15);
+        assert_eq!(collected.len(), 15);
+        for (idx, (seq, bytes)) in collected.iter().enumerate() {
+            assert_eq!(*seq, idx as u64 + 1);
+            assert_eq!(bytes, format!("chunk-line-{:02}", idx + 1).as_bytes());
+        }
     }
 }

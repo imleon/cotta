@@ -234,6 +234,68 @@ fn stops_an_orphaned_quiet_child() {
     shim.expect_exit();
 }
 
+#[test]
+fn a_stalled_client_is_dropped_without_blocking_the_child_or_a_new_client() {
+    // Emit ~1 MiB across 2000 lines (exceeds both the unix socket buffer and the outbound channel), then exit.
+    let shim = Shim::start(
+        "pad=$(printf '%0500d' 0); i=1; while [ $i -le 2000 ]; do printf 'line-%d-%s\\n' \"$i\" \"$pad\"; i=$((i+1)); done",
+        &["--queue-memory-bytes", "65536"],
+    );
+    // Connect and resume, then deliberately never read from this socket.
+    let _stalled = shim.connect(0);
+    // Wait until the shim drops the stalled client (well before the 10 s write timeout).
+    let log_path = shim.socket.with_extension("sock.log");
+    wait_for(
+        || {
+            std::fs::read_to_string(&log_path)
+                .map(|log| log.contains("disconnected (slow client)") || log.contains("disconnected (write failed)"))
+                .unwrap_or(false)
+        },
+        "the stalled client to be dropped",
+    );
+
+    // A healthy client reconnects immediately and receives every line in order.
+    let mut healthy = shim.connect(0);
+    for i in 1..=2000 {
+        let line = healthy.line();
+        assert!(
+            line.starts_with(&format!("O {i} line-{i}-")),
+            "unexpected line {i}: {}",
+            &line[..line.len().min(40)]
+        );
+    }
+    assert_eq!(healthy.line(), "X {\"code\":0}");
+    healthy.send("A 2000");
+    shim.expect_exit();
+}
+
+#[test]
+fn replays_multi_chunk_spool_in_order_and_switches_seamlessly_to_live_output() {
+    // Write ~600 KiB (> 256 KiB REPLAY_CHUNK_BYTES) to trigger multiple spool replay chunks, then echo live stdin.
+    let shim = Shim::start(
+        "pad=$(printf '%0600d' 0); i=1; while [ $i -le 1000 ]; do printf 'spooled-%d-%s\\n' \"$i\" \"$pad\"; i=$((i+1)); done; cat",
+        &["--queue-memory-bytes", "32768"],
+    );
+    wait_for(|| shim.dir.join("s.sock.spool").exists(), "the spool file");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let mut client = shim.connect(0);
+    for i in 1..=1000 {
+        let line = client.line();
+        assert!(
+            line.starts_with(&format!("O {i} spooled-{i}-")),
+            "unexpected spooled line {i}: {}",
+            &line[..line.len().min(40)]
+        );
+    }
+    client.send("I live-after-replay");
+    assert_eq!(client.line(), "O 1001 live-after-replay");
+    client.send("E");
+    assert_eq!(client.line(), "X {\"code\":0}");
+    client.send("A 1001");
+    shim.expect_exit();
+}
+
 unsafe extern "C" {
     #[link_name = "kill"]
     fn libc_kill(pid: i32, signal: i32) -> i32;

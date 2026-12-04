@@ -13,7 +13,6 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,8 +21,7 @@ use queue::Queue;
 
 const PROTOCOL: u32 = 1;
 const STDERR_TAIL_BYTES: usize = 64 * 1024;
-const REPLAY_CHUNK_BYTES: usize = 256 * 1024;
-const CLIENT_QUEUE_CAPACITY: usize = 512;
+const WRITE_CHUNK_BYTES: usize = 256 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const KILL_GRACE: Duration = Duration::from_secs(5);
 const USAGE: &str = "usage: cotta-shim claude --socket <path> [--cwd <dir>] [--spool-dir <dir>] [--queue-memory-bytes N] [--orphan-timeout-secs N] -- <command> [args...]";
@@ -127,38 +125,19 @@ fn utc_now() -> String {
     )
 }
 
-enum Outgoing {
-    Data(Vec<u8>),
-    Exit(Vec<u8>),
-}
-
-enum Client {
-    /// Catching up from the queue in bounded chunks outside the state lock; live lines stay in the queue until Live.
-    Replaying { id: u64, stream: UnixStream },
-    /// Caught up: a dedicated writer thread drains `tx` to the socket so `state` is never held across blocking I/O.
-    Live {
-        id: u64,
-        tx: SyncSender<Outgoing>,
-        stream: UnixStream,
-    },
+/// The connected client. Its writer thread sends from the queue by sequence number, outside the state lock, so a slow
+/// client never holds up the child's pipes and nothing but the write timeout drops it. Stderr is not kept in the queue:
+/// it waits here until the writer takes it (bounded like the stderr tail; the oldest goes first).
+struct Client {
+    id: u64,
+    stream: UnixStream,
+    stderr: VecDeque<Vec<u8>>,
+    stderr_bytes: usize,
 }
 
 impl Client {
-    fn id(&self) -> u64 {
-        match self {
-            Client::Replaying { id, .. } | Client::Live { id, .. } => *id,
-        }
-    }
-
     fn shutdown(self) {
-        let stream = match self {
-            Client::Replaying { stream, .. } => stream,
-            Client::Live { tx, stream, .. } => {
-                drop(tx);
-                stream
-            }
-        };
-        let _ = stream.shutdown(std::net::Shutdown::Both);
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -336,21 +315,8 @@ fn bind_private(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-/// Enqueues a frame for the live client without blocking; a client whose outbound buffer fills up is dropped.
-fn send(state: &mut State, shim: &Shim, frame: Outgoing) {
-    let Some(Client::Live { id, tx, .. }) = state.client.as_ref() else {
-        return;
-    };
-    let id = *id;
-    match tx.try_send(frame) {
-        Ok(()) => {}
-        Err(TrySendError::Full(_)) => drop_client(state, shim, id, "slow client"),
-        Err(TrySendError::Disconnected(_)) => drop_client(state, shim, id, "write failed"),
-    }
-}
-
 fn drop_client(state: &mut State, shim: &Shim, id: u64, reason: &str) {
-    if state.client.as_ref().is_some_and(|client| client.id() == id) {
+    if is_current(state, id) {
         if let Some(client) = state.client.take() {
             client.shutdown();
         }
@@ -358,6 +324,10 @@ fn drop_client(state: &mut State, shim: &Shim, id: u64, reason: &str) {
         shim.log.line(&format!("client {id} disconnected ({reason})"));
         shim.changed.notify_all();
     }
+}
+
+fn is_current(state: &State, id: u64) -> bool {
+    state.client.as_ref().is_some_and(|client| client.id == id)
 }
 
 fn output_frame(seq: u64, line: &[u8]) -> Vec<u8> {
@@ -396,7 +366,7 @@ fn pump_stdout(shim: &Shim, stdout: impl Read) {
         let mut state = shim.state.lock().unwrap();
         state.last_output = Instant::now();
         match state.queue.push(line.clone()) {
-            Ok((seq, spilled)) => {
+            Ok((_, spilled)) => {
                 if spilled {
                     shim.log.line(&format!(
                         "spilled to {} ({} lines spooled)",
@@ -404,7 +374,7 @@ fn pump_stdout(shim: &Shim, stdout: impl Read) {
                         state.queue.spooled_lines()
                     ));
                 }
-                send(&mut state, shim, Outgoing::Data(output_frame(seq, &line)));
+                shim.changed.notify_all();
             }
             Err(error) => shim.log.line(&format!("could not keep line: {error}")),
         }
@@ -421,7 +391,16 @@ fn pump_stderr(shim: &Shim, stderr: impl Read) {
             let Some(old) = state.stderr_tail.pop_front() else { break };
             state.stderr_tail_bytes -= old.len();
         }
-        send(&mut state, shim, Outgoing::Data(stderr_frame(&line)));
+        if let Some(client) = state.client.as_mut() {
+            let frame = stderr_frame(&line);
+            client.stderr_bytes += frame.len();
+            client.stderr.push_back(frame);
+            while client.stderr_bytes > STDERR_TAIL_BYTES {
+                let Some(old) = client.stderr.pop_front() else { break };
+                client.stderr_bytes -= old.len();
+            }
+            shim.changed.notify_all();
+        }
     }
 }
 
@@ -453,10 +432,7 @@ fn wait_child(shim: &Shim, mut child: Child, stdout_thread: thread::JoinHandle<(
     };
     let mut state = shim.state.lock().unwrap();
     shim.log.line(&format!("child exited {exit}"));
-    state.child_exit = Some(exit.clone());
-    if state.client.is_some() {
-        send(&mut state, shim, Outgoing::Exit(format!("X {exit}\n").into_bytes()));
-    }
+    state.child_exit = Some(exit);
     shim.changed.notify_all();
 }
 
@@ -507,78 +483,28 @@ fn serve_client(shim: &Arc<Shim>, stream: UnixStream) {
         }
     };
 
-    // Claim the active slot first, then replay in bounded chunks outside the lock so slow writes and large spools
-    // never stall the state machine or the child's pipes.
+    // Become the client; the writer thread then sends everything after `resume_after`, replay and live alike.
     {
         let Ok(control_stream) = writer.try_clone() else { return };
         let mut state = shim.state.lock().unwrap();
         if let Some(previous) = state.client.take() {
-            let previous_id = previous.id();
+            let previous_id = previous.id;
             previous.shutdown();
             shim.log.line(&format!("client {previous_id} replaced"));
         }
-        state.client = Some(Client::Replaying {
+        state.client = Some(Client {
             id,
             stream: control_stream,
+            stderr: VecDeque::new(),
+            stderr_bytes: 0,
         });
         state.alone_since = None;
-    }
-
-    let mut cursor = resume_after;
-    let writer_rx = loop {
-        let mut state = shim.state.lock().unwrap();
-        if !state.client.as_ref().is_some_and(|client| client.id() == id) {
-            return;
-        }
-        let mut chunk = Vec::new();
-        let more = match state.queue.lines_after_limited(cursor, REPLAY_CHUNK_BYTES) {
-            Ok(batch) => {
-                for (seq, line) in batch.lines {
-                    cursor = seq;
-                    chunk.extend_from_slice(&output_frame(seq, &line));
-                }
-                batch.has_more
-            }
-            Err(error) => {
-                shim.log.line(&format!("could not read the queue: {error}"));
-                false
-            }
-        };
-        if more {
-            drop(state);
-            if writer.write_all(&chunk).is_err() {
-                let mut state = shim.state.lock().unwrap();
-                drop_client(&mut state, shim, id, "could not take the replay");
-                return;
-            }
-            continue;
-        }
-        // Caught up to the tail under the lock: hand the final chunk (and any exit) to a dedicated writer thread,
-        // so live frames that arrive right after this unlock follow in exact order with no gaps or duplicates.
-        let Ok(control_stream) = writer.try_clone() else {
-            drop_client(&mut state, shim, id, "could not clone stream");
-            return;
-        };
-        let (tx, rx) = mpsc::sync_channel(CLIENT_QUEUE_CAPACITY);
-        if !chunk.is_empty() {
-            let _ = tx.try_send(Outgoing::Data(chunk));
-        }
-        if let Some(exit) = &state.child_exit {
-            let _ = tx.try_send(Outgoing::Exit(format!("X {exit}\n").into_bytes()));
-        }
-        state.client = Some(Client::Live {
-            id,
-            tx,
-            stream: control_stream,
-        });
-        shim.log.line(&format!("client {id} connected, resumed after {resume_after}"));
+        shim.log.line(&format!("client {id} connected, resumes after {resume_after}"));
         shim.changed.notify_all();
-        break rx;
-    };
-
+    }
     {
         let shim = shim.clone();
-        thread::spawn(move || write_client(&shim, id, writer, writer_rx));
+        thread::spawn(move || write_client(&shim, id, writer, resume_after));
     }
 
     while let Some(line) = read_line(&mut reader) {
@@ -590,23 +516,62 @@ fn serve_client(shim: &Arc<Shim>, stream: UnixStream) {
     drop_client(&mut state, shim, id, "closed");
 }
 
-fn write_client(shim: &Shim, id: u64, mut stream: UnixStream, rx: Receiver<Outgoing>) {
-    for frame in rx {
-        let (bytes, is_exit) = match frame {
-            Outgoing::Data(bytes) => (bytes, false),
-            Outgoing::Exit(bytes) => (bytes, true),
-        };
-        if stream.write_all(&bytes).is_err() {
+/// Sends the client its stderr and every queued line after `cursor`, in chunks written outside the state lock, then the
+/// exit once the child is gone and all its lines are sent. Returns when the client is replaced or closed, when a write
+/// fails (the write timeout included), or after the exit.
+fn write_client(shim: &Shim, id: u64, mut stream: UnixStream, mut cursor: u64) {
+    loop {
+        let mut out = Vec::new();
+        let mut exit_sent = false;
+        {
+            let mut state = shim.state.lock().unwrap();
+            loop {
+                let Some(client) = state.client.as_mut().filter(|client| client.id == id) else {
+                    return;
+                };
+                for frame in client.stderr.drain(..) {
+                    out.extend_from_slice(&frame);
+                }
+                client.stderr_bytes = 0;
+                if state.queue.last_seq() > cursor {
+                    match state.queue.lines_after_limited(cursor, WRITE_CHUNK_BYTES) {
+                        Ok(lines) => {
+                            for (seq, line) in lines {
+                                cursor = seq;
+                                out.extend_from_slice(&output_frame(seq, &line));
+                            }
+                        }
+                        Err(error) => {
+                            shim.log.line(&format!("could not read the queue: {error}"));
+                            drop_client(&mut state, shim, id, "queue unreadable");
+                            return;
+                        }
+                    }
+                }
+                if state.queue.last_seq() <= cursor
+                    && let Some(exit) = &state.child_exit
+                {
+                    out.extend_from_slice(format!("X {exit}\n").as_bytes());
+                    exit_sent = true;
+                }
+                if !out.is_empty() {
+                    break;
+                }
+                state = shim.changed.wait(state).unwrap();
+            }
+        }
+        if stream.write_all(&out).is_err() {
             let mut state = shim.state.lock().unwrap();
             drop_client(&mut state, shim, id, "write failed");
             return;
         }
-        if is_exit {
+        if exit_sent {
             let mut state = shim.state.lock().unwrap();
-            if state.client.as_ref().is_some_and(|client| client.id() == id) {
+            if is_current(&state, id) {
                 state.exit_delivered = true;
                 shim.changed.notify_all();
             }
+            return;
         }
     }
 }
@@ -617,7 +582,7 @@ fn parse_u64(bytes: &[u8]) -> Option<u64> {
 
 /// One client line; false when the client is no longer the current one.
 fn handle_command(shim: &Shim, id: u64, line: &[u8]) -> bool {
-    if !shim.state.lock().unwrap().client.as_ref().is_some_and(|client| client.id() == id) {
+    if !is_current(&shim.state.lock().unwrap(), id) {
         return false;
     }
     match line.first() {

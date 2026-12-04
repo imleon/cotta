@@ -131,7 +131,7 @@ fn numbers_lines_sends_the_exit_last_and_leaves_once_acknowledged() {
 
 #[test]
 fn a_reconnecting_client_gets_only_what_it_has_not_acknowledged() {
-    let shim = Shim::start("printf '1\\n2\\n3\\n'; sleep 30", &[]);
+    let shim = Shim::start("printf '1\\n2\\n3\\n'; exec sleep 30", &[]);
     let mut first = shim.connect(0);
     assert_eq!(first.lines(3), vec!["O 1 1", "O 2 2", "O 3 3"]);
     first.send("A 1");
@@ -150,7 +150,7 @@ fn a_reconnecting_client_gets_only_what_it_has_not_acknowledged() {
 
 #[test]
 fn a_new_client_replaces_the_old_one() {
-    let shim = Shim::start("printf 'x\\n'; sleep 30", &[]);
+    let shim = Shim::start("printf 'x\\n'; exec sleep 30", &[]);
     let mut first = shim.connect(0);
     assert_eq!(first.line(), "O 1 x");
     let mut second = shim.connect(0);
@@ -180,7 +180,7 @@ fn input_and_end_of_input_reach_the_child() {
 
 #[test]
 fn replays_recent_stderr_after_the_greeting() {
-    let shim = Shim::start("echo first >&2; echo second >&2; echo out; sleep 30", &[]);
+    let shim = Shim::start("echo first >&2; echo second >&2; echo out; exec sleep 30", &[]);
     wait_for(
         || std::fs::read_to_string(shim.socket.with_extension("sock.log")).is_ok(),
         "the log",
@@ -235,26 +235,26 @@ fn stops_an_orphaned_quiet_child() {
 }
 
 #[test]
-fn a_stalled_client_is_dropped_without_blocking_the_child_or_a_new_client() {
-    // Emit ~1 MiB across 2000 lines (exceeds both the unix socket buffer and the outbound channel), then exit.
+fn a_stalled_client_blocks_neither_the_child_nor_a_new_client() {
+    // ~1 MiB across 2000 lines: far more than the unix socket buffer holds, so the writer to the stalled client blocks.
     let shim = Shim::start(
         "pad=$(printf '%0500d' 0); i=1; while [ $i -le 2000 ]; do printf 'line-%d-%s\\n' \"$i\" \"$pad\"; i=$((i+1)); done",
         &["--queue-memory-bytes", "65536"],
     );
-    // Connect and resume, then deliberately never read from this socket.
+    // Connect and resume, then never read from this socket.
     let _stalled = shim.connect(0);
-    // Wait until the shim drops the stalled client (well before the 10 s write timeout).
+    // The child still writes everything and exits: nothing it writes waits on the client.
     let log_path = shim.socket.with_extension("sock.log");
     wait_for(
         || {
             std::fs::read_to_string(&log_path)
-                .map(|log| log.contains("disconnected (slow client)") || log.contains("disconnected (write failed)"))
+                .map(|log| log.contains("child exited"))
                 .unwrap_or(false)
         },
-        "the stalled client to be dropped",
+        "the child to exit while the client is stalled",
     );
 
-    // A healthy client reconnects immediately and receives every line in order.
+    // A new client replaces the stalled one at once and receives every line in order.
     let mut healthy = shim.connect(0);
     for i in 1..=2000 {
         let line = healthy.line();
@@ -270,8 +270,32 @@ fn a_stalled_client_is_dropped_without_blocking_the_child_or_a_new_client() {
 }
 
 #[test]
+fn a_client_that_pauses_during_a_burst_keeps_its_connection() {
+    // A daemon whose event loop stalls for a moment while Claude Code writes many lines must not lose the turn: only
+    // the write timeout drops a client, not how much is waiting for it.
+    let shim = Shim::start(
+        "i=1; while [ $i -le 5000 ]; do printf 'burst-%d\\n' \"$i\"; i=$((i+1)); done; cat",
+        &[],
+    );
+    let mut client = shim.connect(0);
+    let log_path = shim.socket.with_extension("sock.log");
+    std::thread::sleep(Duration::from_secs(2));
+    for i in 1..=5000 {
+        assert_eq!(client.line(), format!("O {i} burst-{i}"));
+    }
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(!log.contains("disconnected"), "the client was dropped: {log}");
+    client.send("I still-here");
+    assert_eq!(client.line(), "O 5001 still-here");
+    client.send("E");
+    assert_eq!(client.line(), "X {\"code\":0}");
+    client.send("A 5001");
+    shim.expect_exit();
+}
+
+#[test]
 fn replays_multi_chunk_spool_in_order_and_switches_seamlessly_to_live_output() {
-    // Write ~600 KiB (> 256 KiB REPLAY_CHUNK_BYTES) to trigger multiple spool replay chunks, then echo live stdin.
+    // Write ~600 KiB (> 256 KiB WRITE_CHUNK_BYTES) to trigger multiple spool replay chunks, then echo live stdin.
     let shim = Shim::start(
         "pad=$(printf '%0600d' 0); i=1; while [ $i -le 1000 ]; do printf 'spooled-%d-%s\\n' \"$i\" \"$pad\"; i=$((i+1)); done; cat",
         &["--queue-memory-bytes", "32768"],

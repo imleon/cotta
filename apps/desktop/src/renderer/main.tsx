@@ -282,6 +282,7 @@ function statusOf(machine: MachineSummary): MachineStatus {
       return 'online'
     case 'checking':
     case 'installing':
+    case 'updating':
     case 'starting':
     case 'pairing':
     case 'registering':

@@ -80,8 +80,9 @@ const localMachine = new MachineConnection({
   knownMachineFile: join(app.getPath('userData'), 'machines', 'local.json'),
   // A development checkout is not installable as a service; it runs in the background instead.
   startArgs: app.isPackaged || process.env.COTTA_DESKTOP_CLI ? ['service', 'install'] : ['start'],
-  // A development checkout runs its own daemon; only the app installs a release.
+  // A development checkout runs its own daemon; only the app installs a release, and keeps it at its own version.
   install: app.isPackaged ? () => createDaemonCli('/bin/sh').run(['-c', installCommand(daemonVersion(), { service: false })]) : undefined,
+  followVersion: app.isPackaged && !process.env.COTTA_DESKTOP_CLI ? daemonVersion() : undefined,
   openExternal,
   diagnose: async () => {
     const result = await createDaemonCli('/bin/sh').run(['-c', DIAGNOSE_COMMAND])

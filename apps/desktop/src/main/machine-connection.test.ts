@@ -22,7 +22,7 @@ async function tempDir(): Promise<string> {
 const machineKey = { publicKey: 'machine-public-key', fingerprint: 'SHA256:machine' }
 
 /** A daemon with its CLI: status, pairing approved by `clients approve`, and challenge/session checked with the client key. */
-function fakeDaemon(options: { machineId?: string | null; running?: boolean; publicKey?: string; listensAfterPolls?: number } = {}) {
+function fakeDaemon(options: { machineId?: string | null; running?: boolean; publicKey?: string; listensAfterPolls?: number; version?: string } = {}) {
   const daemon = {
     running: options.running ?? true,
     startingPolls: -1,
@@ -32,6 +32,11 @@ function fakeDaemon(options: { machineId?: string | null; running?: boolean; pub
     nonces: new Set<string>(),
     tokens: new Set<string>(),
     publicKey: options.publicKey ?? machineKey.publicKey,
+    version: options.version ?? '1.0.0',
+    pid: 100,
+    /** What `POST /api/machine/update` does: by default, installs the version and restarts after a few status polls. */
+    update: null as null | ((version: string) => Response),
+    updates: [] as string[],
   }
   const calls: string[][] = []
   const ok = (stdout = ''): CliResult => ({ code: 0, stdout, stderr: '' })
@@ -43,8 +48,9 @@ function fakeDaemon(options: { machineId?: string | null; running?: boolean; pub
         if (daemon.startingPolls >= 0 && daemon.startingPolls-- === 0) daemon.running = true
         return ok(
           JSON.stringify({
-            version: '1',
+            version: daemon.version,
             running: daemon.running,
+            pid: daemon.running ? daemon.pid : null,
             url: daemon.running ? 'http://127.0.0.1:3000' : null,
             machine: { publicKey: daemon.publicKey, fingerprint: machineKey.fingerprint, machineId: daemon.machineId, cloudUrl: null },
           }),
@@ -103,6 +109,17 @@ function fakeDaemon(options: { machineId?: string | null; running?: boolean; pub
     }
     const authorization = new Headers(init?.headers).get('Authorization')?.replace('Bearer ', '')
     if (!authorization || !daemon.tokens.has(authorization)) return json({ error: 'unauthorized' }, 401)
+    if (url.pathname === '/api/machine/update' && init?.method === 'POST') {
+      daemon.updates.push(body.version)
+      if (daemon.update) return daemon.update(body.version)
+      // The installer replaces the files first, then the daemon restarts (a new process, its sessions forgotten).
+      daemon.version = body.version
+      setTimeout(() => {
+        daemon.pid++
+        daemon.tokens.clear()
+      }, 5)
+      return json({ status: 'started', version: body.version }, 202)
+    }
     return json({ path: url.pathname, search: url.search, method: init?.method, cookie: new Headers(init?.headers).get('cookie') })
   })
   return { daemon, cli, calls, fetch: fetchImpl as unknown as typeof fetch }
@@ -352,5 +369,86 @@ describe('client identity', () => {
     await expect(loadOrCreateClientIdentity(join(root, 'k'), unavailable)).rejects.toThrow('Secure storage is unavailable')
     const refusing: SecretBox = { ...developmentSecretBox, encrypt: async () => Promise.reject(new Error('keychain')) }
     await expect(loadOrCreateClientIdentity(join(root, 'k'), refusing)).rejects.toThrow('Keychain')
+  })
+})
+
+describe('This Mac follows the app', () => {
+  it('updates a daemon older than the app, waits for it to restart, then connects to the new one', async () => {
+    const fake = fakeDaemon({ version: '0.2.0-alpha.19' })
+    const { machine } = await machineFor(fake, undefined, { followVersion: '0.2.0-alpha.20' })
+    const states: unknown[] = []
+    machine.subscribe((state) => states.push(state.phase === 'updating' ? state : state.phase))
+    await machine.refresh()
+    expect(fake.daemon.updates).toEqual(['0.2.0-alpha.20'])
+    expect(states).toEqual(['pairing', { phase: 'updating', from: '0.2.0-alpha.19', to: '0.2.0-alpha.20' }, 'ready'])
+    // Connected to the restarted daemon, with a session it issued.
+    expect(fake.daemon.pid).toBe(101)
+    expect(fake.daemon.tokens.has((await machine.sessionFor())?.token as string)).toBe(true)
+  })
+
+  it('leaves a daemon as new as the app, or newer, alone', async () => {
+    for (const version of ['0.2.0-alpha.20', '0.2.1']) {
+      const fake = fakeDaemon({ version })
+      const { machine } = await machineFor(fake, undefined, { followVersion: '0.2.0-alpha.20' })
+      await machine.refresh()
+      expect(machine.current().phase).toBe('ready')
+      expect(fake.daemon.updates).toEqual([])
+    }
+  })
+
+  it('never updates a machine that does not follow the app', async () => {
+    const fake = fakeDaemon({ version: '0.1.0' })
+    const { machine } = await machineFor(fake)
+    await machine.refresh()
+    expect(machine.current().phase).toBe('ready')
+    expect(fake.daemon.updates).toEqual([])
+  })
+
+  it('connects to the old daemon when it does not update (a source checkout, a failure), and does not ask again', async () => {
+    const fake = fakeDaemon({ version: '0.1.0' })
+    fake.daemon.update = () => Response.json({ error: 'not_an_installed_build' }, { status: 409 })
+    const { machine } = await machineFor(fake, undefined, { followVersion: '0.2.0' })
+    await machine.refresh()
+    expect(machine.current().phase).toBe('ready')
+    machine.connectionLost('lost')
+    await machine.act('retry')
+    expect(machine.current().phase).toBe('ready')
+    expect(fake.daemon.updates).toEqual(['0.2.0'])
+  })
+
+  it('gives up waiting for a daemon that never restarts on the new version, and connects to what runs', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const fake = fakeDaemon({ version: '0.1.0' })
+    fake.daemon.update = () => Response.json({ status: 'started' }, { status: 202 })
+    const { machine } = await machineFor(fake, undefined, { followVersion: '0.2.0', updateTimeoutMs: 20 })
+    await machine.refresh()
+    expect(machine.current().phase).toBe('ready')
+    expect(fake.daemon.updates).toEqual(['0.2.0'])
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('did not restart on 0.2.0'))
+    error.mockRestore()
+  })
+
+  it('waits for an update another app already started', async () => {
+    const fake = fakeDaemon({ version: '0.1.0' })
+    fake.daemon.update = (version) => {
+      fake.daemon.version = version
+      fake.daemon.pid++
+      return Response.json({ error: 'update_in_progress' }, { status: 409 })
+    }
+    const { machine } = await machineFor(fake, undefined, { followVersion: '0.2.0' })
+    await machine.refresh()
+    expect(machine.current().phase).toBe('ready')
+    expect(fake.daemon.pid).toBe(101)
+  })
+
+  it('gives the page no session while the daemon is being replaced', async () => {
+    const fake = fakeDaemon({ version: '0.1.0' })
+    fake.daemon.update = () => Response.json({ status: 'started' }, { status: 202 })
+    const { machine } = await machineFor(fake, undefined, { followVersion: '0.2.0', updateTimeoutMs: 200 })
+    const refreshing = machine.refresh()
+    await vi.waitFor(() => expect(machine.current().phase).toBe('updating'))
+    expect(await machine.sessionFor()).toBeNull()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    await refreshing
   })
 })

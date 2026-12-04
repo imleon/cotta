@@ -20,6 +20,8 @@ export type MachineState =
    */
   | { phase: 'not_installed'; canInstall: boolean; command?: string }
   | { phase: 'installing' }
+  /** The daemon runs an older release than this app's: it installs the app's and restarts on it (This Mac only). */
+  | { phase: 'updating'; from: string; to: string }
   /** Installed but not answering; starting runs it as a login service. */
   | { phase: 'not_running' }
   | { phase: 'starting' }

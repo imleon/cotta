@@ -167,6 +167,12 @@ function Step({ state, name, remote, act, openExternal }: { state: MachineState;
       )
     case 'installing':
       return <p className="muted">Installing the Cotta daemon on {name}…</p>
+    case 'updating':
+      return (
+        <p className="muted">
+          Updating the Cotta daemon on {name} from {state.from} to {state.to}, the version this app goes with. Running sessions carry on.
+        </p>
+      )
     case 'not_running':
       return (
         <>

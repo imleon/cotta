@@ -2,15 +2,18 @@ import { type ChildProcess, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { dirname } from 'node:path'
-import { clientAuthMessageText } from '@cotta/shared'
+import { clientAuthMessageText, compareVersions } from '@cotta/shared'
 import type { MachineAction, MachineState } from '../shared/machines.js'
 import type { ClientIdentity } from './client-identity.js'
 
 /** `cotta status --json` (apps/daemon/src/cli.ts). */
 export type DaemonStatus = {
+  /** The installed `cotta`'s version (not necessarily the running daemon's: an install replaces it first). */
   version: string
   running: boolean
   url: string | null
+  /** The running daemon's process; a restart changes it. */
+  pid?: number | null
   machine: { publicKey: string; fingerprint: string; machineId: string | null; cloudUrl: string | null }
 }
 
@@ -80,6 +83,8 @@ type Session = { token: string; expiresAtMs: number; daemonUrl: string }
 const SESSION_REFRESH_MARGIN_MS = 5 * 60 * 1000
 const START_TIMEOUT_MS = 2 * 60 * 1000
 const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10_000, 30_000]
+/** How long an automatic update may take to download, install and restart the daemon (as long as Settings waits). */
+const UPDATE_TIMEOUT_MS = 5 * 60 * 1000
 
 export type MachineConnectionOptions = {
   cli: DaemonCli
@@ -124,6 +129,13 @@ export type MachineConnectionOptions = {
   diagnose?: () => Promise<string>
   /** Called when the connection is found lost, before reconnecting (SSH: closes the stale tunnel). */
   onLost?: () => void
+  /**
+   * The release this machine's daemon is updated to when it runs an older one (This Mac, in the installed app: the
+   * daemon follows the app). Absent: the machine is never updated on its own (SSH and direct machines, development).
+   */
+  followVersion?: string
+  /** How long an automatic update may take before connecting to whatever runs. */
+  updateTimeoutMs?: number
 }
 
 /**
@@ -143,6 +155,8 @@ export class MachineConnection {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private probeTimer: ReturnType<typeof setInterval> | null = null
   private disposed = false
+  /** Versions an automatic update was tried for in this run, so a failed one is not retried in a loop. */
+  private readonly updatesTried = new Set<string>()
   private readonly fetch: typeof fetch
   private readonly now: () => number
 
@@ -218,7 +232,13 @@ export class MachineConnection {
         return
       }
       const daemonUrl = this.options.connect ? await this.options.connect(status) : status.url
-      await this.ensureSession(status, daemonUrl)
+      const session = await this.ensureSession(status, daemonUrl)
+      const target = this.options.followVersion
+      if (target && compareVersions(status.version, target) < 0 && !this.updatesTried.has(target)) {
+        this.updatesTried.add(target)
+        // Connected to the old daemon only to ask it to update; the page connects once the new one runs.
+        if (await this.update(status, session, target)) return this.advance()
+      }
       this.reconnectAttempt = null
       if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
@@ -304,6 +324,42 @@ export class MachineConnection {
       this.registration = null
       return this.refresh()
     }
+  }
+
+  /**
+   * Asks the daemon to install `target` and restart on it (the same `POST /api/machine/update` as Settings' Update:
+   * the daemon knows how it runs, and its installer outlives it), then waits until the new daemon answers. Running
+   * turns carry on through the restart (cotta-shim holds them). Returns whether an update was started; a failed one
+   * leaves the old daemon to connect to, with Settings offering the update and its log.
+   */
+  private async update(status: DaemonStatus, session: Session, target: string): Promise<boolean> {
+    this.set({ phase: 'updating', from: status.version, to: target })
+    const response = await this.fetch(`${session.daemonUrl}/api/machine/update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.token}` },
+      body: JSON.stringify({ version: target }),
+    }).catch((error: unknown) => ({ ok: false, status: 0, json: async () => ({ error: String(error) }) }))
+    if (response.status !== 202) {
+      const { error } = (await response.json().catch(() => ({}))) as { error?: string }
+      // Another app started the same update: wait for it like this one's own. A source checkout does not update.
+      if (error !== 'update_in_progress') {
+        if (error !== 'not_an_installed_build') console.error(`[${this.options.label}] the daemon did not start updating to ${target}: ${error ?? response.status}`)
+        return false
+      }
+    }
+    this.session = null
+    const timeoutMs = this.options.updateTimeoutMs ?? UPDATE_TIMEOUT_MS
+    const deadline = this.now() + timeoutMs
+    while (this.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, this.options.pollIntervalMs ?? 1000))
+      if (this.disposed) return true
+      // `cotta status` reports the installed version as soon as the files are replaced: the daemon has restarted on it
+      // only once another process answers.
+      const now = await this.status().catch(() => null)
+      if (now?.running && now.url && compareVersions(now.version, target) >= 0 && now.pid !== status.pid) return true
+    }
+    console.error(`[${this.options.label}] the daemon did not restart on ${target} within ${Math.round(timeoutMs / 1000)} seconds; see ~/.cotta/update.log`)
+    return true
   }
 
   /** Runs `cotta register` and opens its approval link in the browser; the step ends when the CLI does. */
@@ -417,6 +473,8 @@ export class MachineConnection {
    * refused (restarted, revoked), so a fresh one is made instead of returning it again.
    */
   async sessionFor(stale?: string): Promise<Session | null> {
+    // The daemon is being replaced: a request waits for no session, and the page retries once the machine is back.
+    if (this.state.phase === 'updating') return null
     if (this.session && this.session.token !== stale && this.session.expiresAtMs - this.now() > SESSION_REFRESH_MARGIN_MS) return this.session
     if (this.session?.token === stale) this.session = null
     await this.refresh()

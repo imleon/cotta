@@ -4,6 +4,14 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { watchSessionTasks } from './session-task-watcher.js'
 
+/**
+ * File watching (FSEvents on macOS) is slow while the whole suite runs at once: a change can take seconds to report,
+ * and a watcher started just before a write can miss it (it registers with fseventsd asynchronously, and many test
+ * processes register at once). So waits for a change are long, a test has room for several, and these tests are
+ * retried: a watcher that is wrong fails every attempt.
+ */
+const FS_EVENTS = { timeout: 5_000 }
+
 const roots: string[] = []
 const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR
 
@@ -13,7 +21,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
 })
 
-describe('watchSessionTasks', () => {
+describe('watchSessionTasks', { timeout: 15_000, retry: 2 }, () => {
   it('rewatches a task directory recreated within the debounce window', async () => {
     const root = await mkdtemp(join(tmpdir(), 'cotta-task-watcher-'))
     roots.push(root)
@@ -25,11 +33,11 @@ describe('watchSessionTasks', () => {
 
     await rm(taskDir, { recursive: true })
     await mkdir(taskDir)
-    await vi.waitFor(() => expect(onChange).toHaveBeenCalled())
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalled(), FS_EVENTS)
     onChange.mockClear()
 
     await writeFile(join(taskDir, '2.json'), '{}')
-    await vi.waitFor(() => expect(onChange).toHaveBeenCalled())
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalled(), FS_EVENTS)
     watcher?.close()
   })
 
@@ -43,23 +51,23 @@ describe('watchSessionTasks', () => {
     const watcher = await watchSessionTasks('session', onChange)
 
     await mkdir(taskDir)
-    await vi.waitFor(() => expect(onChange).toHaveBeenCalled())
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalled(), FS_EVENTS)
     onChange.mockClear()
 
     await writeFile(join(taskDir, '1.json'), '{}')
-    await vi.waitFor(() => expect(onChange).toHaveBeenCalled())
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalled(), FS_EVENTS)
     onChange.mockClear()
 
     await rm(taskDir, { recursive: true })
-    await vi.waitFor(() => expect(onChange).toHaveBeenCalled())
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalled(), FS_EVENTS)
     onChange.mockClear()
 
     await mkdir(taskDir)
-    await vi.waitFor(() => expect(onChange).toHaveBeenCalled())
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalled(), FS_EVENTS)
     onChange.mockClear()
 
     await writeFile(join(taskDir, '2.json'), '{}')
-    await vi.waitFor(() => expect(onChange).toHaveBeenCalled())
+    await vi.waitFor(() => expect(onChange).toHaveBeenCalled(), FS_EVENTS)
     watcher?.close()
   })
 })

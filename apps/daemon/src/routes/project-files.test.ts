@@ -9,6 +9,14 @@ import { createApp } from '../index.js'
 import { projectGitIndexPath } from '../project-files-git.js'
 import { ProjectFilesWatcherRegistry } from '../project-files-watcher-registry.js'
 
+/**
+ * File watching (FSEvents on macOS) is slow while the whole suite runs at once: a change can take seconds to report,
+ * and a watcher started just before a write can miss it (it registers with fseventsd asynchronously, and many test
+ * processes register at once). So waits for a change are long, a test has room for several, and these tests are
+ * retried: a watcher that is wrong fails every attempt.
+ */
+const FS_EVENTS = { timeout: 5_000 }
+
 const execFileAsync = promisify(execFile)
 const roots: string[] = []
 afterEach(async () => {
@@ -34,7 +42,7 @@ async function fixture() {
   }
 }
 
-describe('project files', () => {
+describe('project files', { timeout: 15_000, retry: 2 }, () => {
   it('lists direct children and reads text files', async () => {
     const { app } = await fixture()
     const listing = await app.request('/api/projects/project/files?path=')
@@ -108,7 +116,7 @@ describe('project files', () => {
     expect(events).toEqual([])
 
     await writeFile(join(root, 'src', 'new.ts'), 'export {}\n')
-    await vi.waitFor(() => expect(events).toEqual([{ version: 1 }]))
+    await vi.waitFor(() => expect(events).toEqual([{ version: 1 }]), FS_EVENTS)
     first.release()
     second.release()
     registry.close()
@@ -122,7 +130,7 @@ describe('project files', () => {
 
     await writeFile(join(root, 'src', 'main.ts'), 'export {}\n')
 
-    await vi.waitFor(() => expect(events).toEqual([{ version: 1, contentOnly: true }]))
+    await vi.waitFor(() => expect(events).toEqual([{ version: 1, contentOnly: true }]), FS_EVENTS)
     subscription.release()
     registry.close()
   })
@@ -138,7 +146,7 @@ describe('project files', () => {
 
     await execFileAsync('git', ['add', 'README.md'], { cwd: root })
 
-    await vi.waitFor(() => expect(events).toEqual([{ version: 1 }]))
+    await vi.waitFor(() => expect(events).toEqual([{ version: 1 }]), FS_EVENTS)
     subscription.release()
     registry.close()
   })
@@ -152,7 +160,7 @@ describe('project files', () => {
 
     await writeFile(join(root, '.git', 'index'), 'index')
 
-    await vi.waitFor(() => expect(events).toEqual([{ version: 1 }]))
+    await vi.waitFor(() => expect(events).toEqual([{ version: 1 }]), FS_EVENTS)
     subscription.release()
     registry.close()
   })

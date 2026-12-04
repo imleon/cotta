@@ -10,6 +10,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ClaudeSessionRegistry, type ClaudeSessionRegistryChange, type ClaudeSessionRegistryOptions, createClaudeSessionRegistry } from './claude-session-registry.js'
 import { LiveTurnManager, SessionExternallyOwnedError } from './live-turn-manager.js'
 
+/**
+ * File watching (FSEvents on macOS) is slow while the whole suite runs at once: a change can take seconds to report,
+ * and a watcher started just before a write can miss it (it registers with fseventsd asynchronously, and many test
+ * processes register at once). So waits for a change are long, a test has room for several, and these tests are
+ * retried: a watcher that is wrong fails every attempt.
+ */
+const FS_EVENTS = { timeout: 5_000 }
+
 vi.mock('node:fs', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:fs')>()) }))
 vi.mock('node:fs/promises', async (importOriginal) => ({ ...(await importOriginal<typeof import('node:fs/promises')>()) }))
 
@@ -60,7 +68,7 @@ async function staleFixture(options: ClaudeSessionRegistryOptions = {}, records:
   }
 }
 
-describe('ClaudeSessionRegistry stale cotta records', () => {
+describe('ClaudeSessionRegistry stale cotta records', { timeout: 15_000, retry: 2 }, () => {
   it('cleans startup records without changing other assets and stays clean after restart', async () => {
     const { sessionsDir, observer } = await staleFixture({}, { '12345.json': stalePayload, 'transcript.jsonl': 'unchanged', '12345.sock': 'socket' })
     expect(observer.cliSessionMetadata('stale')).toBeNull()
@@ -139,7 +147,7 @@ describe('ClaudeSessionRegistry stale cotta records', () => {
   it('also cleans on watch scans, without waiting for periodic revalidation', async () => {
     const { sessionsDir, observer } = await setup('cotta-session-registry-watch-stale-')
     await writeFile(join(sessionsDir, '999999999.json'), JSON.stringify({ ...stalePayload, pid: 999999999 }))
-    await expect.poll(async () => fs.readdir(sessionsDir)).toEqual([])
+    await expect.poll(async () => fs.readdir(sessionsDir), FS_EVENTS).toEqual([])
     expect(observer.cliSessionMetadata('stale')).toBeNull()
   })
 
@@ -436,7 +444,7 @@ describe('ClaudeSessionRegistry stale cotta records', () => {
   })
 })
 
-describe('ClaudeSessionRegistry', () => {
+describe('ClaudeSessionRegistry', { timeout: 15_000, retry: 2 }, () => {
   it('rejects startup when the sessions directory is unavailable', async () => {
     const root = await mkdtemp(join(tmpdir(), 'cotta-session-registry-missing-'))
     roots.push(root)
@@ -468,11 +476,11 @@ describe('ClaudeSessionRegistry', () => {
     observer.subscribe((change) => changes.push(change))
 
     await writeFile(sessionPath, JSON.stringify({ sessionId: 'session-1', entrypoint: 'cli', status: 'busy' }))
-    await expect.poll(() => changes.length).toBe(1)
+    await expect.poll(() => changes.length, FS_EVENTS).toBe(1)
     expect(changes[0]).toEqual({ changedSessions: [{ sessionId: 'session-1', cwd: null }], idleSessionIds: [], activeSessionIds: ['session-1'] })
 
     await writeFile(sessionPath, JSON.stringify({ sessionId: 'session-1', entrypoint: 'cli', status: 'idle' }))
-    await expect.poll(() => changes.length).toBe(2)
+    await expect.poll(() => changes.length, FS_EVENTS).toBe(2)
     expect(changes[1]).toEqual({ changedSessions: [{ sessionId: 'session-1', cwd: null }], idleSessionIds: ['session-1'], activeSessionIds: [] })
   })
 
@@ -482,7 +490,7 @@ describe('ClaudeSessionRegistry', () => {
     observer.subscribe((change) => changes.push(change))
 
     await writeFile(join(sessionsDir, '999999999.json'), JSON.stringify({ sessionId: 'session-1', entrypoint: 'sdk-ts', cwd: '/repo/a' }))
-    await expect.poll(() => changes.length).toBe(1)
+    await expect.poll(() => changes.length, FS_EVENTS).toBe(1)
     expect(changes[0]).toEqual({ changedSessions: [{ sessionId: 'session-1', cwd: '/repo/a' }], idleSessionIds: [], activeSessionIds: [] })
   })
 
@@ -490,14 +498,14 @@ describe('ClaudeSessionRegistry', () => {
     for (const kind of ['daemon', 'daemon-worker']) {
       const { sessionsDir, observer } = await setup(`cotta-session-registry-${kind}-`)
       await writeFile(join(sessionsDir, '999999999.json'), JSON.stringify({ sessionId: 'session-1', entrypoint: 'cli', kind, status: 'idle' }))
-      await expect.poll(() => observer.cliSessionMetadata('session-1')?.kind).toBe(kind)
+      await expect.poll(() => observer.cliSessionMetadata('session-1')?.kind, FS_EVENTS).toBe(kind)
     }
   })
 
   it('reports CLI background metadata even when idle', async () => {
     const { sessionsDir, observer } = await setup('cotta-session-registry-bg-')
     await writeFile(join(sessionsDir, '999999999.json'), JSON.stringify({ sessionId: 'session-1', entrypoint: 'cli', kind: 'bg', status: 'idle' }))
-    await expect.poll(() => observer.cliSessionMetadata('session-1')).toEqual({ status: 'idle', hasRunningShell: false, kind: 'bg', entrypoint: 'cli' })
+    await expect.poll(() => observer.cliSessionMetadata('session-1'), FS_EVENTS).toEqual({ status: 'idle', hasRunningShell: false, kind: 'bg', entrypoint: 'cli' })
   })
 
   it('treats CLI shell as idle metadata with a shell tag', async () => {
@@ -507,9 +515,9 @@ describe('ClaudeSessionRegistry', () => {
     observer.subscribe((change) => changes.push(change))
 
     await writeFile(sessionPath, JSON.stringify({ sessionId: 'session-1', entrypoint: 'cli', status: 'busy' }))
-    await expect.poll(() => changes.length).toBe(1)
+    await expect.poll(() => changes.length, FS_EVENTS).toBe(1)
     await writeFile(sessionPath, JSON.stringify({ sessionId: 'session-1', entrypoint: 'cli', status: 'shell' }))
-    await expect.poll(() => changes.length).toBe(2)
+    await expect.poll(() => changes.length, FS_EVENTS).toBe(2)
     expect(changes[1]).toEqual({ changedSessions: [{ sessionId: 'session-1', cwd: null }], idleSessionIds: ['session-1'], activeSessionIds: [] })
     expect(observer.cliSessionMetadata('session-1')).toEqual({ status: 'idle', hasRunningShell: true, kind: null, entrypoint: 'cli' })
   })
@@ -521,11 +529,11 @@ describe('ClaudeSessionRegistry', () => {
     observer.subscribe((change) => changes.push(change))
 
     await writeFile(sessionPath, JSON.stringify({ sessionId: 'session-1', entrypoint: 'cli', status: 'busy' }))
-    await expect.poll(() => changes.length).toBe(1)
+    await expect.poll(() => changes.length, FS_EVENTS).toBe(1)
     expect(observer.cliSessionMetadata('session-1')).toEqual({ status: 'busy', hasRunningShell: false, kind: null, entrypoint: 'cli' })
 
     await writeFile(sessionPath, JSON.stringify({ sessionId: 'session-1', entrypoint: 'cli', status: 'idle' }))
-    await expect.poll(() => changes.length).toBe(2)
+    await expect.poll(() => changes.length, FS_EVENTS).toBe(2)
     expect(changes[1]).toEqual({ changedSessions: [{ sessionId: 'session-1', cwd: null }], idleSessionIds: ['session-1'], activeSessionIds: [] })
   })
 
@@ -537,24 +545,24 @@ describe('ClaudeSessionRegistry', () => {
     observer.subscribe((change) => changes.push(change))
 
     await writeFile(join(sessionsDir, '101.json'), JSON.stringify({ sessionId: 'session-1', entrypoint, status: 'busy', updatedAt: 200 }))
-    await expect.poll(() => changes.length).toBe(1)
+    await expect.poll(() => changes.length, FS_EVENTS).toBe(1)
     expect(observer.cliSessionMetadata('session-1')).toBeNull()
     expect(changes[0]?.activeSessionIds).toEqual([])
 
     await writeFile(join(sessionsDir, '102.json'), JSON.stringify({ sessionId: 'session-1', entrypoint, status: 'waiting', updatedAt: 100 }))
-    await expect.poll(() => observer.cliSessionMetadata('session-1')).toEqual({ status: 'waiting', hasRunningShell: false, kind: null, entrypoint })
+    await expect.poll(() => observer.cliSessionMetadata('session-1'), FS_EVENTS).toEqual({ status: 'waiting', hasRunningShell: false, kind: null, entrypoint })
     expect(changes.at(-1)?.activeSessionIds).toEqual(['session-1'])
 
     await rm(join(sessionsDir, '102.json'))
-    await expect.poll(() => observer.cliSessionMetadata('session-1')).toBeNull()
+    await expect.poll(() => observer.cliSessionMetadata('session-1'), FS_EVENTS).toBeNull()
     expect(changes.at(-1)?.idleSessionIds).toEqual(['session-1'])
 
     await rm(join(sessionsDir, '101.json'))
-    await expect.poll(() => changes.length).toBe(4)
+    await expect.poll(() => changes.length, FS_EVENTS).toBe(4)
     expect(changes.at(-1)?.idleSessionIds).toEqual([])
     owned.delete(101)
     await writeFile(join(sessionsDir, '101.json'), JSON.stringify({ sessionId: 'session-2', entrypoint: 'sdk-cli', status: 'busy' }))
-    await expect.poll(() => observer.cliSessionMetadata('session-2')?.entrypoint).toBe('sdk-cli')
+    await expect.poll(() => observer.cliSessionMetadata('session-2')?.entrypoint, FS_EVENTS).toBe('sdk-cli')
     expect(changes.at(-1)?.activeSessionIds).toEqual(['session-2'])
   })
 
@@ -565,7 +573,7 @@ describe('ClaudeSessionRegistry', () => {
     observer.subscribe((change) => changes.push(change))
 
     await writeFile(join(sessionsDir, '101.json'), JSON.stringify({ sessionId: 'session-1', entrypoint: 'cotta', status: 'busy' }))
-    await expect.poll(() => changes.length).toBe(1)
+    await expect.poll(() => changes.length, FS_EVENTS).toBe(1)
     expect(observer.cliSessionMetadata('session-1')).toBeNull()
 
     // Process exits and drops from ownedProcesses before the session file is removed or rescanned.
@@ -573,7 +581,7 @@ describe('ClaudeSessionRegistry', () => {
     expect(observer.cliSessionMetadata('session-1')).toBeNull()
 
     await rm(join(sessionsDir, '101.json'))
-    await expect.poll(() => changes.length).toBe(2)
+    await expect.poll(() => changes.length, FS_EVENTS).toBe(2)
     expect(changes[1]?.idleSessionIds).toEqual([])
     expect(observer.cliSessionMetadata('session-1')).toBeNull()
   })
@@ -596,7 +604,7 @@ describe('ClaudeSessionRegistry', () => {
       const changes: ClaudeSessionRegistryChange[] = []
       observer.subscribe((change) => changes.push(change))
       await writeFile(join(sessionsDir, '101.json'), JSON.stringify({ sessionId: 'session-1', entrypoint, status: 'busy' }))
-      await expect.poll(() => changes.length).toBe(1)
+      await expect.poll(() => changes.length, FS_EVENTS).toBe(1)
 
       const excluded = entrypoint === 'cotta' && owned
       expect(observer.cliSessionMetadata('session-1')).toEqual(excluded ? null : { status: 'busy', hasRunningShell: false, kind: null, entrypoint: entrypoint ?? null })
@@ -610,12 +618,12 @@ describe('ClaudeSessionRegistry', () => {
     const changes: ClaudeSessionRegistryChange[] = []
     observer.subscribe((change) => changes.push(change))
     await writeFile(sessionPath, JSON.stringify({ sessionId: 'session-1', status: 'busy', cwd: '/repo' }))
-    await expect.poll(() => changes.length).toBe(1)
+    await expect.poll(() => changes.length, FS_EVENTS).toBe(1)
     expect(changes[0]).toEqual({ changedSessions: [{ sessionId: 'session-1', cwd: '/repo' }], activeSessionIds: ['session-1'], idleSessionIds: [] })
 
     if (transition === 'idle') await writeFile(sessionPath, JSON.stringify({ sessionId: 'session-1', status: 'idle', cwd: '/repo' }))
     else await rm(sessionPath)
-    await expect.poll(() => changes.length).toBe(2)
+    await expect.poll(() => changes.length, FS_EVENTS).toBe(2)
     expect(changes[1]).toEqual({ changedSessions: [{ sessionId: 'session-1', cwd: '/repo' }], activeSessionIds: [], idleSessionIds: ['session-1'] })
     expect(observer.cliSessionMetadata('session-1')).toEqual(transition === 'idle' ? { status: 'idle', hasRunningShell: false, kind: null, entrypoint: null } : null)
   })
@@ -625,7 +633,7 @@ describe('ClaudeSessionRegistry', () => {
     const changes: ClaudeSessionRegistryChange[] = []
     observer.subscribe((change) => changes.push(change))
     await writeFile(join(sessionsDir, '101.json'), JSON.stringify({ sessionId: 'session-1', entrypoint, status: 'busy' }))
-    await expect.poll(() => changes.length).toBe(1)
+    await expect.poll(() => changes.length, FS_EVENTS).toBe(1)
     const manager = new LiveTurnManager(undefined, undefined, undefined, undefined, (sessionId) => observer.cliSessionMetadata(sessionId))
     try {
       await expect(

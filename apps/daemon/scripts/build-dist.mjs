@@ -3,12 +3,12 @@
 //
 //   cotta-<version>-<platform>/
 //     bin/cotta        launcher: bundled Node on the bundled daemon
-//     bin/cotta-shim   the shim that holds Claude Code's pipes (apps/shim); required, Claude Code runs only under it
+//     bin/cotta-shim   the shim that holds Claude Code's pipes and the terminals (apps/shim); required
 //     node/bin/node    Node runtime (NODE_VERSION), checksum-verified from nodejs.org
 //     app/             the daemon package (dist/cli.js) with its production dependencies
 //
-// Native modules (node-pty) must match the bundled Node, so each platform is built on its own machine; release CI
-// runs this on one runner per platform. Usage: node apps/daemon/scripts/build-dist.mjs [--out dir] [--shim path]
+// The shim and the bundled Node are native, so each platform is built on its own machine; release CI runs this on
+// one runner per platform. The daemon itself has no native modules. Usage: node apps/daemon/scripts/build-dist.mjs [--out dir] [--shim path]
 
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -18,7 +18,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
-/** Node LTS the daemon ships with. node:sqlite needs ≥ 22.13; node-pty needs a prebuilt for its ABI. */
+/** Node LTS the daemon ships with. node:sqlite needs ≥ 22.13. */
 const NODE_VERSION = '24.22.3'
 /** Platforms the daemon ships for (E2: Apple Silicon only on macOS). */
 const SUPPORTED = new Set(['linux-x64', 'linux-arm64', 'darwin-arm64'])
@@ -91,15 +91,9 @@ try {
   mkdirSync(join(stage, 'node/bin'), { recursive: true })
   renameSync(join(work, nodeName, 'bin/node'), join(stage, 'node/bin/node'))
   renameSync(join(work, nodeName, 'LICENSE'), join(stage, 'node/LICENSE'))
-  const node = join(stage, 'node/bin/node')
 
-  // 3. Production dependencies. Install scripts are skipped, then node-pty's own install step runs under the
-  //    bundled Node, so its native binary (a prebuilt download, or a local build) matches that Node's ABI.
-  const bundledPath = `${join(stage, 'node/bin')}:${process.env.PATH}`
+  // 3. Production dependencies (all pure JavaScript; install scripts are skipped).
   run('npm', ['install', '--omit=dev', '--ignore-scripts', '--no-package-lock', '--no-audit', '--no-fund'], { cwd: join(stage, 'app') })
-  const pty = join(stage, 'app/node_modules/@homebridge/node-pty-prebuilt-multiarch')
-  const ptyInstall = JSON.parse(readFileSync(join(pty, 'package.json'), 'utf8')).scripts.install
-  run('sh', ['-c', ptyInstall], { cwd: pty, env: { ...process.env, PATH: `${join(pty, 'node_modules/.bin')}:${join(stage, 'app/node_modules/.bin')}:${bundledPath}` } })
 
   // 4. Launcher. Paths stay as invoked (through ~/.cotta/current), so a service definition survives upgrades.
   mkdirSync(join(stage, 'bin'))
@@ -124,15 +118,8 @@ exec "$root/node/bin/node" --disable-warning=ExperimentalWarning "$root/app/dist
   copyFileSync(shimPath, join(stage, 'bin/cotta-shim'))
   chmodSync(join(stage, 'bin/cotta-shim'), 0o755)
 
-  // 5. Smoke test: the launcher runs, and a PTY spawns under the bundled Node.
+  // 5. Smoke test: the launcher runs.
   run(join(stage, 'bin/cotta'), ['--version'])
-  run(
-    node,
-    ['-e', "const p=require('@homebridge/node-pty-prebuilt-multiarch').spawn('/bin/sh',['-c','echo pty-ok'],{});let o='';p.onData(d=>o+=d);p.onExit(()=>{if(!o.includes('pty-ok'))process.exit(1)})"],
-    {
-      cwd: join(stage, 'app'),
-    },
-  )
 
   // The shim starts on this platform: without arguments it prints its usage and exits 2.
   if (shimPath) {

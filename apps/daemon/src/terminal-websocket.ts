@@ -39,7 +39,7 @@ export function registerTerminalRoutes(app: Hono, input: { registry: TerminalReg
     try {
       return c.json({ terminal: input.registry.create(parsed.data) }, 201)
     } catch (error) {
-      if (error instanceof TerminalError) return c.json({ error: error.code, message: error.message }, error.code === 'too_many_terminals' ? 409 : 400)
+      if (error instanceof TerminalError) return c.json({ error: error.code, message: error.message }, error.code === 'too_many_terminals' ? 409 : error.code === 'terminal_unavailable' ? 503 : 400)
       throw error
     }
   })

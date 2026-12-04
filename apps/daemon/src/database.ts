@@ -11,7 +11,7 @@ import { databasePath } from './cotta-home.js'
  *   derived from them. Deleted and rebuilt from `~/.claude` whenever its schema changes; never migrated.
  * Queries use unqualified table names, which SQLite resolves across both.
  */
-const STATE_SCHEMA_VERSION = 51
+const STATE_SCHEMA_VERSION = 52
 const CACHE_SCHEMA_VERSION = 1
 /** After a checkpoint the WAL is cut back to this size instead of keeping its largest. */
 const JOURNAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024
@@ -268,6 +268,18 @@ function createLiveRuntimeTables(db: DatabaseSync): void {
       background_tasks_json TEXT NOT NULL CHECK (json_valid(background_tasks_json)),
       started_at_ms INTEGER NOT NULL CHECK (started_at_ms >= 0),
       updated_at_ms INTEGER NOT NULL CHECK (updated_at_ms >= 0)
+    );
+  `)
+}
+
+/** Terminals held by cotta-shim (terminal-store.ts), so a later daemon takes them over. */
+function createTerminalTables(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE terminals (
+      id TEXT PRIMARY KEY,
+      cwd TEXT NOT NULL,
+      socket_path TEXT NOT NULL,
+      created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0)
     );
   `)
 }
@@ -554,13 +566,15 @@ function initializeStateSchema(db: DatabaseSync, dbPath: string): void {
       createTrustedClientTables(db)
       createDirectPairTables(db)
       createLiveRuntimeTables(db)
+      createTerminalTables(db)
     } else {
       if (version <= 45) createRequestReceiptTables(db)
       if (version <= 46) createTrustedClientTables(db)
       if (version <= 47) createDirectPairTables(db)
       if (version <= 48) dropRemovedFeatures(db)
       if (version < 50) splitIntoStateDatabase(db)
-      createLiveRuntimeTables(db)
+      if (version <= 50) createLiveRuntimeTables(db)
+      createTerminalTables(db)
     }
     db.exec(`PRAGMA user_version = ${STATE_SCHEMA_VERSION};`)
     db.exec('COMMIT')

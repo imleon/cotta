@@ -10,8 +10,7 @@ permissions:
   contents: write
 
 jobs:
-  # Self-contained daemon builds (bundled Node + native node-pty), one per platform on its own runner,
-  # since the native binary must match the platform and the bundled Node.
+  # Self-contained daemon builds (bundled Node + the native cotta-shim), one per platform on its own runner.
   daemon:
     strategy:
       # One platform failing (a runner or registry hiccup) must not cancel the others; rerun just that one.

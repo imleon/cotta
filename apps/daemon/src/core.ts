@@ -25,6 +25,7 @@ import { SessionSubagentStore } from './session-subagent-store.js'
 import { SessionWatcherRegistry } from './session-watcher-registry.js'
 import { type SettingsStore, SqliteSettingsStore } from './settings-store.js'
 import { TerminalRegistry } from './terminal-registry.js'
+import { SqliteTerminalStore } from './terminal-store.js'
 import { TokenUsageStore } from './token-usage-store.js'
 import type { TranscriptIndexStore } from './transcript-index-store.js'
 import { TrustedClientStore } from './trusted-clients.js'
@@ -59,7 +60,7 @@ export async function closeServerResources(input: {
   cottaDb: { close(): void }
   projectFilesWatcherRegistry?: { close(): void }
   sessionWatcherRegistry?: { close(): void }
-  terminalRegistry?: { closeAll(): void }
+  terminalRegistry?: { detachAll(): void }
 }): Promise<void> {
   // First: no registry change may start a runtime (rebuildRuntimeAfterCliIdle) while the runtimes close.
   input.unsubscribeRegistry?.()
@@ -68,7 +69,8 @@ export async function closeServerResources(input: {
   input.indexChangeNotifier.close()
   input.projectFilesWatcherRegistry?.close()
   input.sessionWatcherRegistry?.close()
-  input.terminalRegistry?.closeAll()
+  // Terminals under cotta-shim keep running too; the next daemon takes them over.
+  input.terminalRegistry?.detachAll()
   try {
     try {
       await input.claudeSessionRegistry?.close()
@@ -299,7 +301,9 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
   })
   const projectFilesWatcherRegistry = new ProjectFilesWatcherRegistry()
   const sessionWatcherRegistry = new SessionWatcherRegistry()
-  const terminalRegistry = new TerminalRegistry()
+  const terminalRegistry = new TerminalRegistry({ store: new SqliteTerminalStore(cottaDb) })
+  const recoveredTerminals = terminalRegistry.recover()
+  if (recoveredTerminals > 0) console.log(`Taking over ${recoveredTerminals} terminal${recoveredTerminals === 1 ? '' : 's'} left running under cotta-shim.`)
   const sessionSearchStore = new SessionSearchStore(cottaDb, rawTranscriptCache.index)
   const claudeCodeApi = createClaudeCodeApi({
     transcriptIndex: rawTranscriptCache.index,

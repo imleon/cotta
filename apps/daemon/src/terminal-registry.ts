@@ -1,30 +1,16 @@
 import { randomUUID } from 'node:crypto'
-import { accessSync, constants, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, rmSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, resolve } from 'node:path'
-import * as pty from '@homebridge/node-pty-prebuilt-multiarch'
 import type { WebSocket } from 'ws'
+import { resolveShimExecutable } from './claude-cli/shim-child.js'
 import { loginSessionEnvironment, userShell } from './environment.js'
+import { shimTerminalBackend, type TerminalBackend, type TerminalConnection, type TerminalExit } from './terminal-shim.js'
+import { MemoryTerminalStore, type TerminalStore } from './terminal-store.js'
 
 const MAX_BUFFERED_BYTES = 1024 * 1024
-const MAX_REPLAY_BYTES = 256 * 1024
-/** A terminal no client is attached to is kept this long, then closed (stage 4 decision: as the old terminal). */
-const DETACHED_TTL_MS = 30 * 60 * 1000
-/** After SIGHUP, how long the shell's process group gets before SIGKILL (stage 4 decision E10). */
-const HANGUP_GRACE_MS = 2000
 const MAX_TERMINALS = 32
 const DEFAULT_DIMENSIONS = { cols: 80, rows: 24 }
-
-export type Pty = {
-  readonly pid: number
-  write(data: string): void
-  resize(cols: number, rows: number): void
-  kill(signal?: string): void
-  onData(listener: (data: string) => void): { dispose(): void }
-  onExit(listener: (event: { exitCode: number; signal?: number }) => void): { dispose(): void }
-}
-
-export type PtyFactory = (file: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv; cols: number; rows: number }) => Pty
 
 /** What a client sees of a terminal. */
 export type TerminalInfo = { id: string; cwd: string; createdAtMs: number; attached: boolean }
@@ -33,18 +19,15 @@ type TerminalRecord = {
   id: string
   cwd: string
   createdAtMs: number
-  pty: Pty
+  socketPath: string
+  /** The daemon's connection to the terminal's shim: kept while nobody is attached too, so an exit is noticed. */
+  connection: TerminalConnection
   socket: WebSocket | null
-  cols: number
-  rows: number
-  replay: Buffer
-  detachedTimer: ReturnType<typeof setTimeout> | null
-  exited: boolean
 }
 
 export class TerminalError extends Error {
   constructor(
-    readonly code: 'invalid_cwd' | 'too_many_terminals' | 'terminal_not_found',
+    readonly code: 'invalid_cwd' | 'too_many_terminals' | 'terminal_not_found' | 'terminal_unavailable',
     message: string,
   ) {
     super(message)
@@ -53,21 +36,42 @@ export class TerminalError extends Error {
 
 export type TerminalAttachment = { write(data: string): void; resize(cols: number, rows: number): void; detach(): void }
 
+export type TerminalRegistryOptions = {
+  backend?: TerminalBackend
+  store?: TerminalStore
+  homeDirectory?: () => string
+  shimExecutable?: () => string | null
+  /** The shell to start (default: the user's login shell). */
+  shell?: () => string
+  /** Where the shims' sockets go (default: shimSocketDirectory()). */
+  socketDirectory?: string
+}
+
 /**
- * The machine's terminals (stage 4, step 6): each is a login shell in the directory it was created with, run as the
- * daemon's OS user without a sandbox (stage 1′ decision), and identified by an id the client keeps in its tab. A
- * terminal outlives its connection: a client that reconnects gets the recent output replayed. One client is attached
- * at a time; a new attachment takes the terminal over. Closing a terminal hangs up its shell like closing a Terminal.app
- * window: processes the user detached (`nohup`, `disown`) keep running.
+ * The machine's terminals: each is the user's login shell in the directory it was created with, run as the daemon's
+ * OS user without a sandbox, and held by its own cotta-shim (terminal mode), so the shell and what runs in it outlive
+ * the daemon. A terminal runs until it is closed or its shell exits, attached or not; a later daemon takes it over
+ * (`recover`). A client that attaches gets the shim's recent output replayed; one client at a time, a new attachment
+ * takes the terminal over. Closing hangs the shell up like closing a Terminal.app window: processes the user
+ * detached (`nohup`, `disown`) keep running.
  */
 export class TerminalRegistry {
   private readonly terminals = new Map<string, TerminalRecord>()
+  private readonly backend: TerminalBackend
+  private readonly store: TerminalStore
+  private readonly homeDirectory: () => string
+  private readonly shimExecutable: () => string | null
+  private readonly shell: () => string
+  private readonly socketDirectory: string | undefined
 
-  constructor(
-    private readonly createPty: PtyFactory = (file, args, options) => pty.spawn(file, args, options),
-    private readonly homeDirectory: () => string = homedir,
-    private readonly signalGroup: (pid: number, signal: NodeJS.Signals) => void = (pid, signal) => process.kill(-pid, signal),
-  ) {}
+  constructor(options: TerminalRegistryOptions = {}) {
+    this.backend = options.backend ?? shimTerminalBackend
+    this.store = options.store ?? new MemoryTerminalStore()
+    this.homeDirectory = options.homeDirectory ?? homedir
+    this.shimExecutable = options.shimExecutable ?? (() => resolveShimExecutable())
+    this.shell = options.shell ?? userShell
+    this.socketDirectory = options.socketDirectory
+  }
 
   list(): TerminalInfo[] {
     return [...this.terminals.values()].map(info)
@@ -89,51 +93,70 @@ export class TerminalRegistry {
     } catch {
       throw new TerminalError('invalid_cwd', `${cwd} is not a directory this user can open.`)
     }
+    const shim = this.shimExecutable()
+    if (!shim) throw new TerminalError('terminal_unavailable', 'cotta-shim was not found (bin/cotta-shim next to the daemon, or COTTA_SHIM_PATH).')
     // The user's login shell (launchd and systemd may not pass SHELL), started like a terminal app or an SSH login does:
     // from a fresh login's environment, nothing of the daemon's (its service's variables, COTTA_*).
-    const shell = userShell()
-    const cols = input.cols ?? DEFAULT_DIMENSIONS.cols
-    const rows = input.rows ?? DEFAULT_DIMENSIONS.rows
-    const created = this.createPty(shell, ['-l'], { cwd, env: { ...loginSessionEnvironment(), TERM: 'xterm-256color', COLORTERM: 'truecolor' }, cols, rows })
-    const record: TerminalRecord = { id: randomUUID(), cwd, createdAtMs: Date.now(), pty: created, socket: null, cols, rows, replay: Buffer.alloc(0), detachedTimer: null, exited: false }
-    this.terminals.set(record.id, record)
-    this.startDetachedTimer(record)
-    created.onData((data) => this.sendOutput(record, data))
-    created.onExit(({ exitCode, signal }) => {
-      record.exited = true
-      if (this.terminals.get(record.id) !== record) return
-      record.socket?.send(JSON.stringify({ type: 'exit', exitCode, signal }))
-      record.socket?.close(1000, 'terminal exited')
-      this.remove(record)
+    const { socketPath, connection } = this.backend.start({
+      shim,
+      command: this.shell(),
+      args: ['-l'],
+      cwd,
+      env: { ...loginSessionEnvironment(), TERM: 'xterm-256color', COLORTERM: 'truecolor' },
+      cols: input.cols ?? DEFAULT_DIMENSIONS.cols,
+      rows: input.rows ?? DEFAULT_DIMENSIONS.rows,
+      ...(this.socketDirectory ? { socketDirectory: this.socketDirectory } : {}),
     })
+    const record: TerminalRecord = { id: randomUUID(), cwd, createdAtMs: Date.now(), socketPath, connection, socket: null }
+    this.track(record, connection)
+    this.terminals.set(record.id, record)
+    this.store.save({ id: record.id, cwd, socketPath, createdAtMs: record.createdAtMs })
     return info(record)
+  }
+
+  /**
+   * Takes over the terminals a previous daemon left (their shims keep them running); one whose shim is gone is
+   * forgotten. Returns how many it took over.
+   */
+  recover(): number {
+    let recovered = 0
+    for (const row of this.store.list()) {
+      if (this.terminals.has(row.id)) continue
+      if (!existsSync(row.socketPath)) {
+        this.store.delete(row.id)
+        continue
+      }
+      const record: TerminalRecord = { ...row, connection: this.backend.connect(row.socketPath), socket: null }
+      this.track(record, record.connection)
+      this.terminals.set(record.id, record)
+      recovered++
+    }
+    return recovered
   }
 
   /** Attaches `socket` to a terminal, replaying its recent output; a previous attachment is closed. */
   attach(id: string, socket: WebSocket): TerminalAttachment {
     const record = this.terminals.get(id)
     if (!record) throw new TerminalError('terminal_not_found', 'This terminal has ended.')
-    if (record.detachedTimer) clearTimeout(record.detachedTimer)
-    record.detachedTimer = null
     const previous = record.socket
     record.socket = socket
     previous?.close(4000, 'terminal opened elsewhere')
-    if (record.replay.byteLength > 0) socket.send(record.replay, { binary: true })
+    // A new connection gets the shim's recent output first; the shim lets the previous one go.
+    const connection = this.backend.connect(record.socketPath)
+    const replaced = record.connection
+    record.connection = connection
+    this.track(record, connection)
+    replaced.disconnect()
     const current = () => this.terminals.get(id) === record && record.socket === socket
     return {
       write: (data) => {
-        if (current()) record.pty.write(data)
+        if (current()) record.connection.write(data)
       },
       resize: (cols, rows) => {
-        if (!current() || (record.cols === cols && record.rows === rows)) return
-        record.cols = cols
-        record.rows = rows
-        record.pty.resize(cols, rows)
+        if (current()) record.connection.resize(cols, rows)
       },
       detach: () => {
-        if (!current()) return
-        record.socket = null
-        this.startDetachedTimer(record)
+        if (current()) record.socket = null
       },
     }
   }
@@ -144,52 +167,55 @@ export class TerminalRegistry {
     if (!record) return false
     record.socket?.close(1000, 'terminal closed')
     this.remove(record)
-    this.hangUp(record)
+    record.connection.hangUp()
     return true
   }
 
-  /** Every terminal, as the daemon stops. */
-  closeAll(): void {
+  /** Lets go of every terminal as the daemon stops: they keep running, and the next daemon takes them over. */
+  detachAll(): void {
     for (const record of [...this.terminals.values()]) {
       record.socket?.close(1001, 'server shutting down')
-      this.remove(record)
-      this.hangUp(record)
+      record.socket = null
+      record.connection.disconnect()
+      this.terminals.delete(record.id)
     }
   }
 
-  private hangUp(record: TerminalRecord): void {
-    if (record.exited) return
-    try {
-      record.pty.kill('SIGHUP')
-    } catch {}
-    const timer = setTimeout(() => {
-      if (record.exited) return
-      try {
-        // The shell leads its own session and process group (the pty made it so); what is left in that group goes.
-        this.signalGroup(record.pty.pid, 'SIGKILL')
-      } catch {}
-    }, HANGUP_GRACE_MS)
-    timer.unref()
+  /** Wires a connection's output and end to its terminal, for as long as it is the terminal's connection. */
+  private track(record: TerminalRecord, connection: TerminalConnection): void {
+    const live = () => this.terminals.get(record.id) === record && record.connection === connection
+    connection.onOutput((data) => {
+      if (live()) this.sendOutput(record, data)
+    })
+    connection.onExit((exit) => {
+      if (!live()) return
+      this.ended(record, exit)
+    })
+    connection.onLost((reason) => {
+      if (!live()) return
+      // The shim is gone without an exit (killed, or it never started): the terminal is over all the same.
+      console.error(`terminal ${record.id}: ${reason}`)
+      this.ended(record, {})
+    })
   }
 
-  private startDetachedTimer(record: TerminalRecord): void {
-    if (record.detachedTimer) clearTimeout(record.detachedTimer)
-    record.detachedTimer = setTimeout(() => this.close(record.id), DETACHED_TTL_MS)
-    record.detachedTimer.unref()
+  private ended(record: TerminalRecord, exit: TerminalExit): void {
+    const socket = record.socket
+    this.remove(record)
+    socket?.send(JSON.stringify({ type: 'exit', exitCode: exit.code ?? null, signal: exit.signal ?? null }))
+    socket?.close(1000, 'terminal exited')
+    // The shim writes its last lines as it exits; its log goes after (or at the next start, as a stale one).
+    setTimeout(() => rmSync(`${record.socketPath}.log`, { force: true }), 1_000).unref()
   }
 
   private remove(record: TerminalRecord): void {
     if (this.terminals.get(record.id) !== record) return
-    if (record.detachedTimer) clearTimeout(record.detachedTimer)
-    record.detachedTimer = null
     record.socket = null
     this.terminals.delete(record.id)
+    this.store.delete(record.id)
   }
 
-  private sendOutput(record: TerminalRecord, data: string): void {
-    if (this.terminals.get(record.id) !== record) return
-    const bytes = Buffer.from(data)
-    record.replay = Buffer.concat([record.replay, bytes]).subarray(Math.max(0, record.replay.byteLength + bytes.byteLength - MAX_REPLAY_BYTES))
+  private sendOutput(record: TerminalRecord, bytes: Buffer): void {
     const socket = record.socket
     if (!socket) return
     if (socket.bufferedAmount + bytes.byteLength > MAX_BUFFERED_BYTES) {

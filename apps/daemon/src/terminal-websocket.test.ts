@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { Hono } from 'hono'
 import { afterEach, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
-import { type Pty, TerminalRegistry } from './terminal-registry.js'
+import { TerminalRegistry } from './terminal-registry.js'
+import type { TerminalBackend, TerminalConnection } from './terminal-shim.js'
 import { attachTerminalWebSocket, CLOSE_CLIENT_REVOKED, registerTerminalRoutes } from './terminal-websocket.js'
 
 const servers: import('node:http').Server[] = []
@@ -19,26 +20,30 @@ const trustedClient = (authorization: string | undefined) => authorization === A
 function setup() {
   const written: string[] = []
   const resized: Array<[number, number]> = []
-  let output: (data: string) => void = () => {}
-  const pty: Pty = {
-    pid: 1,
-    write: (data) => written.push(data),
-    resize: (cols, rows) => resized.push([cols, rows]),
-    kill: () => {},
-    onData: (listener) => {
-      output = listener
-      return { dispose() {} }
-    },
-    onExit: () => ({ dispose() {} }),
+  // As cotta-shim does for the registry: only the newest connection hears the shell.
+  const connections: Array<{ output: Array<(data: Buffer) => void> }> = []
+  let count = 0
+  const connect = (): TerminalConnection => {
+    const connection = { output: [] as Array<(data: Buffer) => void> }
+    connections.push(connection)
+    return {
+      onOutput: (listener) => connection.output.push(listener),
+      onExit: () => {},
+      onLost: () => {},
+      write: (data) => written.push(data),
+      resize: (cols, rows) => resized.push([cols, rows]),
+      hangUp: () => {},
+      disconnect: () => {},
+    }
   }
-  const registry = new TerminalRegistry(
-    () => pty,
-    tmpdir,
-    () => {},
-  )
+  const backend: TerminalBackend = { start: () => ({ socketPath: `/fake/t-${count++}.sock`, connection: connect() }), connect }
+  const registry = new TerminalRegistry({ backend, homeDirectory: tmpdir, shimExecutable: () => '/bin/cotta-shim' })
   const app = new Hono()
   registerTerminalRoutes(app, { registry, trustedClient })
-  return { registry, app, written, resized, output: (data: string) => output(data) }
+  const output = (data: string) => {
+    for (const listener of connections.at(-1)?.output ?? []) listener(Buffer.from(data))
+  }
+  return { registry, app, written, resized, output }
 }
 
 async function listen(registry: TerminalRegistry, options: { watchClient?: () => () => boolean; recheckMs?: number } = {}) {

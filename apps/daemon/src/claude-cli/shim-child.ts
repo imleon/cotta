@@ -24,8 +24,8 @@ export interface ClaudeChild extends EventEmitter {
  * and the previous one, held by shims a previous daemon left running. Raise SHIM_PROTOCOL with the shim's PROTOCOL;
  * a test checks they agree. A shim outside the range is left alone.
  */
-export const SHIM_PROTOCOL = 2
-export const SHIM_PROTOCOL_MIN = 1
+export const SHIM_PROTOCOL: number = 2
+export const SHIM_PROTOCOL_MIN: number = 1
 const CONNECT_TIMEOUT_MS = 10_000
 const CONNECT_RETRY_MS = 25
 // macOS limits a unix socket path to 104 bytes (Linux 108).
@@ -105,7 +105,7 @@ let systemdScope: boolean | undefined
  * Under a systemd service, restarting the unit stops every process in its control group; the shim moves to a scope
  * of its own (as the updater does) so it outlives the daemon.
  */
-function inSystemdService(): boolean {
+export function inSystemdService(): boolean {
   if (process.platform !== 'linux' || !process.env.INVOCATION_ID) return false
   systemdScope ??= spawnSync('systemd-run', ['--user', '--scope', '--quiet', 'true'], { stdio: 'ignore', timeout: 5_000 }).status === 0
   return systemdScope

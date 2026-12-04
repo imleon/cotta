@@ -26,7 +26,6 @@
     "prepack": "npm --prefix ../.. run build --workspace @cotta/shared && node -e \"require('node:fs').copyFileSync('../../LICENSE','LICENSE')\" && tsup"
   },
   "dependencies": {
-    "@homebridge/node-pty-prebuilt-multiarch": "^0.14.1",
     "@hono/node-server": "^2.1.6",
     "chokidar": "^4.0.3",
     "hono": "^4.13.23",

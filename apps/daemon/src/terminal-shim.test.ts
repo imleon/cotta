@@ -76,6 +76,23 @@ describe.skipIf(!shim)('terminals held by cotta-shim', { timeout: 20_000 }, () =
     expect(store.list()).toEqual([])
   })
 
+  it('find a running terminal again when the database lost it', async () => {
+    const first = registry()
+    const { id, cwd } = first.create()
+    const client = socket()
+    first.attach(id, client).write('echo no""ted\n')
+    await vi.waitFor(() => expect(client.text()).toContain('noted'))
+    first.detachAll()
+    // A daemon with an empty database: the shim's socket and note are all there is.
+    const fresh = new TerminalRegistry({ store: new MemoryTerminalStore(), shimExecutable: () => shim, shell: () => '/bin/sh', socketDirectory: join(directory, 's'), homeDirectory: () => '/' })
+    registries.push(fresh)
+    expect(fresh.recover()).toBe(1)
+    expect(fresh.get(id)).toMatchObject({ id, cwd })
+    const again = socket()
+    fresh.attach(id, again)
+    await vi.waitFor(() => expect(again.text()).toContain('noted'))
+  })
+
   it('hang up a terminal that is closed: its shim goes', async () => {
     const terminals = registry()
     const { id } = terminals.create()

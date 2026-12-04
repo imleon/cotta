@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto'
-import { accessSync, constants, existsSync, rmSync, statSync } from 'node:fs'
+import { accessSync, constants, existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import type { WebSocket } from 'ws'
-import { resolveShimExecutable } from './claude-cli/shim-child.js'
+import { resolveShimExecutable, shimSocketDirectory } from './claude-cli/shim-child.js'
 import { loginSessionEnvironment, userShell } from './environment.js'
 import { shimTerminalBackend, type TerminalBackend, type TerminalConnection, type TerminalExit } from './terminal-shim.js'
 import { MemoryTerminalStore, type TerminalStore } from './terminal-store.js'
@@ -11,6 +11,11 @@ import { MemoryTerminalStore, type TerminalStore } from './terminal-store.js'
 const MAX_BUFFERED_BYTES = 1024 * 1024
 const MAX_TERMINALS = 32
 const DEFAULT_DIMENSIONS = { cols: 80, rows: 24 }
+/** A terminal shim's socket (`t-` and 8 random characters); a Claude Code shim's is 8 random characters alone. */
+const TERMINAL_SOCKET = /^t-[A-Za-z0-9_-]{8}\.sock$/
+
+/** What a terminal's shim directory keeps of it beside its socket, so it is found again without the database. */
+type TerminalNote = { id: string; cwd: string; createdAtMs: number }
 
 /** What a client sees of a terminal. */
 export type TerminalInfo = { id: string; cwd: string; createdAtMs: number; attached: boolean }
@@ -43,7 +48,7 @@ export type TerminalRegistryOptions = {
   shimExecutable?: () => string | null
   /** The shell to start (default: the user's login shell). */
   shell?: () => string
-  /** Where the shims' sockets go (default: shimSocketDirectory()). */
+  /** Where the shims' sockets go, and where `recover` looks for terminals the database lost (default: shimSocketDirectory()). */
   socketDirectory?: string
 }
 
@@ -111,27 +116,58 @@ export class TerminalRegistry {
     this.track(record, connection)
     this.terminals.set(record.id, record)
     this.store.save({ id: record.id, cwd, socketPath, createdAtMs: record.createdAtMs })
+    try {
+      writeFileSync(`${socketPath}.json`, `${JSON.stringify({ id: record.id, cwd, createdAtMs: record.createdAtMs } satisfies TerminalNote)}\n`, { mode: 0o600 })
+    } catch {}
     return info(record)
   }
 
   /**
-   * Takes over the terminals a previous daemon left (their shims keep them running); one whose shim is gone is
-   * forgotten. Returns how many it took over.
+   * Takes over the terminals a previous daemon left (their shims keep them running): those in the database, and any
+   * other terminal shim in the socket directory (the database was reset or restored), so none runs on unseen. One
+   * whose shim is gone is forgotten. Returns how many it took over.
    */
   recover(): number {
     let recovered = 0
+    const known = new Set<string>()
     for (const row of this.store.list()) {
+      known.add(row.socketPath)
       if (this.terminals.has(row.id)) continue
       if (!existsSync(row.socketPath)) {
         this.store.delete(row.id)
         continue
       }
-      const record: TerminalRecord = { ...row, connection: this.backend.connect(row.socketPath), socket: null }
-      this.track(record, record.connection)
-      this.terminals.set(record.id, record)
+      this.adopt(row)
+      recovered++
+    }
+    for (const socketPath of this.unknownSockets(known)) {
+      const note = readNote(`${socketPath}.json`)
+      const id = note?.id && !this.terminals.has(note.id) ? note.id : randomUUID()
+      // Without its note (lost with the files), the terminal still shows, under the home directory.
+      const row = { id, cwd: note?.cwd ?? this.homeDirectory(), createdAtMs: note?.createdAtMs ?? modifiedAtMs(socketPath), socketPath }
+      this.store.save(row)
+      this.adopt(row)
       recovered++
     }
     return recovered
+  }
+
+  private adopt(row: { id: string; cwd: string; createdAtMs: number; socketPath: string }): void {
+    const record: TerminalRecord = { ...row, connection: this.backend.connect(row.socketPath), socket: null }
+    this.track(record, record.connection)
+    this.terminals.set(record.id, record)
+  }
+
+  private unknownSockets(known: Set<string>): string[] {
+    const directory = this.socketDirectory ?? shimSocketDirectory()
+    try {
+      return readdirSync(directory)
+        .filter((name) => TERMINAL_SOCKET.test(name))
+        .map((name) => join(directory, name))
+        .filter((path) => !known.has(path))
+    } catch {
+      return []
+    }
   }
 
   /** Attaches `socket` to a terminal, replaying its recent output; a previous attachment is closed. */
@@ -191,10 +227,12 @@ export class TerminalRegistry {
       if (!live()) return
       this.ended(record, exit)
     })
-    connection.onLost((reason) => {
+    connection.onLost((reason, gone) => {
       if (!live()) return
       // The shim is gone without an exit (killed, or it never started): the terminal is over all the same.
       console.error(`terminal ${record.id}: ${reason}`)
+      // A socket nobody listens on is a killed shim's leftover; it would otherwise be taken over again at each start.
+      if (gone) rmSync(record.socketPath, { force: true })
       this.ended(record, {})
     })
   }
@@ -213,6 +251,8 @@ export class TerminalRegistry {
     record.socket = null
     this.terminals.delete(record.id)
     this.store.delete(record.id)
+    // Closed or ended: nothing is to find it again.
+    rmSync(`${record.socketPath}.json`, { force: true })
   }
 
   private sendOutput(record: TerminalRecord, bytes: Buffer): void {
@@ -229,4 +269,21 @@ export class TerminalRegistry {
 
 function info(record: TerminalRecord): TerminalInfo {
   return { id: record.id, cwd: record.cwd, createdAtMs: record.createdAtMs, attached: record.socket !== null }
+}
+
+function readNote(path: string): TerminalNote | null {
+  try {
+    const note = JSON.parse(readFileSync(path, 'utf8')) as Partial<TerminalNote>
+    return typeof note.id === 'string' && typeof note.cwd === 'string' && typeof note.createdAtMs === 'number' ? (note as TerminalNote) : null
+  } catch {
+    return null
+  }
+}
+
+function modifiedAtMs(path: string): number {
+  try {
+    return statSync(path).mtimeMs
+  } catch {
+    return Date.now()
+  }
 }

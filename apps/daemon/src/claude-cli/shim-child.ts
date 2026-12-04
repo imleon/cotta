@@ -84,7 +84,10 @@ function assertPrivateDirectory(directory: string): void {
     throw new Error(`Refusing to use ${directory} for cotta-shim: it must be a directory owned by this user with mode 0700.`)
 }
 
-/** Removes the logs of shims that are gone (their socket is): one killed, or one this daemon exited too soon to clean up after. */
+/**
+ * Removes the logs of shims that are gone (their socket is): one killed, or one this daemon exited too soon to clean up
+ * after; and a terminal's record of itself (`.json`) with them.
+ */
 export function removeStaleShimLogs(directory = shimSocketDirectory()): void {
   let names: string[]
   try {
@@ -93,7 +96,7 @@ export function removeStaleShimLogs(directory = shimSocketDirectory()): void {
     return
   }
   for (const name of names) {
-    const socket = name.replace(/\.(log|err)$/, '')
+    const socket = name.replace(/\.(log|err|json)$/, '')
     if (socket !== name && socket.endsWith('.sock') && !names.includes(socket)) rmSync(join(directory, name), { force: true })
   }
 }

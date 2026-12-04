@@ -17,8 +17,11 @@ export interface TerminalConnection {
   onOutput(listener: (data: Buffer) => void): void
   /** The shell exited. */
   onExit(listener: (exit: TerminalExit) => void): void
-  /** The connection ended without an exit: the shim is gone, refused it, or let it go for a newer one. */
-  onLost(listener: (reason: string) => void): void
+  /**
+   * The connection ended without an exit: the shim is gone, refused it, or let it go for a newer one. `gone`: nothing
+   * listens on its socket (the shim was killed), so the socket file is only a leftover.
+   */
+  onLost(listener: (reason: string, gone: boolean) => void): void
   write(data: string): void
   resize(cols: number, rows: number): void
   /** Ends the terminal: SIGHUP to its shell, SIGKILL to its group if it has not gone 2 s later (the shim does both). */
@@ -72,7 +75,7 @@ export const shimTerminalBackend: TerminalBackend = {
   connect: (socketPath) => new ShimTerminalConnection(socketPath),
 }
 
-type Listeners = { output: Array<(data: Buffer) => void>; exit: Array<(exit: TerminalExit) => void>; lost: Array<(reason: string) => void>; greeted: Array<() => void> }
+type Listeners = { output: Array<(data: Buffer) => void>; exit: Array<(exit: TerminalExit) => void>; lost: Array<(reason: string, gone: boolean) => void>; greeted: Array<() => void> }
 
 /** One connection to a terminal's shim (apps/shim/PROTOCOL.md, "Terminal mode"). */
 class ShimTerminalConnection implements TerminalConnection {
@@ -93,7 +96,7 @@ class ShimTerminalConnection implements TerminalConnection {
   onExit(listener: (exit: TerminalExit) => void): void {
     this.listeners.exit.push(listener)
   }
-  onLost(listener: (reason: string) => void): void {
+  onLost(listener: (reason: string, gone: boolean) => void): void {
     this.listeners.lost.push(listener)
   }
   once(_event: 'greeted', listener: () => void): void {
@@ -123,11 +126,11 @@ class ShimTerminalConnection implements TerminalConnection {
     this.socket?.destroy()
   }
 
-  fail(reason: string): void {
+  fail(reason: string, gone = false): void {
     if (this.ended) return
     this.ended = true
     this.socket?.destroy()
-    for (const listener of this.listeners.lost) listener(reason)
+    for (const listener of this.listeners.lost) listener(reason, gone)
   }
 
   private send(kind: string, payload: Buffer): void {
@@ -151,7 +154,7 @@ class ShimTerminalConnection implements TerminalConnection {
         setTimeout(() => this.connect(startedAt), CONNECT_RETRY_MS)
         return
       }
-      this.fail(`Unable to reach cotta-shim at ${this.socketPath}: ${error.message}`)
+      this.fail(`Unable to reach cotta-shim at ${this.socketPath}: ${error.message}`, error.code === 'ENOENT' || error.code === 'ECONNREFUSED')
     })
     socket.once('connect', () => {
       if (this.ended && this.outgoing.length === 0) {

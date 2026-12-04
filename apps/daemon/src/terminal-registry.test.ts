@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -22,7 +22,7 @@ type FakeTerminal = {
 
 type FakeConnection = TerminalConnection & {
   disconnected: boolean
-  listeners: { output: Array<(data: Buffer) => void>; exit: Array<(exit: TerminalExit) => void>; lost: Array<(reason: string) => void> }
+  listeners: { output: Array<(data: Buffer) => void>; exit: Array<(exit: TerminalExit) => void>; lost: Array<(reason: string, gone: boolean) => void> }
 }
 
 /**
@@ -45,7 +45,7 @@ function fakeBackend(directory: string) {
       onExit: (listener) => connection.listeners.exit.push(listener),
       onLost(listener) {
         connection.listeners.lost.push(listener)
-        if (!terminal) queueMicrotask(() => listener('gone'))
+        if (!terminal) queueMicrotask(() => listener('nothing listens', true))
       },
       write: (data) => (current(terminal as FakeTerminal) === connection ? terminal?.written.push(data) : undefined),
       resize: (cols, rows) => terminal?.resizes.push([cols, rows]),
@@ -61,7 +61,8 @@ function fakeBackend(directory: string) {
   }
   const backend: TerminalBackend = {
     start(launch) {
-      const socketPath = join(directory, `t-${count++}.sock`)
+      // Named as the real ones are (`t-` and 8 characters), so a directory scan finds them.
+      const socketPath = join(directory, `t-fake${String(count++).padStart(4, '0')}.sock`)
       writeFileSync(socketPath, '')
       const terminal: FakeTerminal = {
         launch,
@@ -81,7 +82,7 @@ function fakeBackend(directory: string) {
         },
         lose(reason) {
           const live = current(terminal)
-          if (live && !live.disconnected) for (const listener of live.listeners.lost) listener(reason)
+          if (live && !live.disconnected) for (const listener of live.listeners.lost) listener(reason, false)
         },
       }
       terminals.set(socketPath, terminal)
@@ -89,7 +90,18 @@ function fakeBackend(directory: string) {
     },
     connect,
   }
-  return { backend, terminals: () => [...terminals.values()] }
+  return {
+    backend,
+    terminals: () => [...terminals.values()],
+    /** A shim the daemon did not start (or forgot): its socket, and its note when given. */
+    plant(name: string, note?: object) {
+      const socketPath = join(directory, name)
+      writeFileSync(socketPath, '')
+      if (note) writeFileSync(`${socketPath}.json`, JSON.stringify(note))
+      terminals.set(socketPath, { launch: null, output: [], written: [], resizes: [], hungUp: false, connections: [], emit() {}, exit() {}, lose() {} })
+      return socketPath
+    },
+  }
 }
 
 function socket() {
@@ -114,10 +126,10 @@ function registry(options: { home?: string } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'cotta-term-'))
   directories.push(directory)
   const home = options.home ?? directory
-  const { backend, terminals: started } = fakeBackend(directory)
+  const { backend, terminals: started, plant } = fakeBackend(directory)
   const store = new MemoryTerminalStore()
-  const make = () => new TerminalRegistry({ backend, store, homeDirectory: () => home, shimExecutable: () => '/bin/cotta-shim' })
-  return { terminals: make(), make, started, store, home }
+  const make = () => new TerminalRegistry({ backend, store, homeDirectory: () => home, shimExecutable: () => '/bin/cotta-shim', socketDirectory: directory })
+  return { terminals: make(), make, started, store, home, directory, plant }
 }
 
 describe('terminals on a machine', () => {
@@ -267,5 +279,55 @@ describe('terminals on a machine', () => {
     if (row) rmSync(row.socketPath)
     expect(make().recover()).toBe(0)
     expect(store.list().map(({ id }) => id)).not.toContain(gone.id)
+  })
+
+  it('keep a note beside each socket, and drop it once the terminal is closed or ends', () => {
+    const { terminals, store } = registry()
+    const closed = terminals.create()
+    const ended = terminals.create()
+    const [closedPath, endedPath] = store.list().map((row) => row.socketPath) as [string, string]
+    expect(JSON.parse(readFileSync(`${closedPath}.json`, 'utf8'))).toEqual({ id: closed.id, cwd: closed.cwd, createdAtMs: closed.createdAtMs })
+    terminals.close(closed.id)
+    expect(existsSync(`${closedPath}.json`)).toBe(false)
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    terminals.attach(ended.id, socket())
+    expect(existsSync(`${endedPath}.json`)).toBe(true)
+  })
+
+  it('take over terminal shims the database lost, from their notes or else under home', () => {
+    const { make, plant, store, home } = registry()
+    plant('t-noted000.sock', { id: 'kept-id', cwd: '/work/project', createdAtMs: 1234 })
+    plant('t-bare0000.sock')
+    // A Claude Code shim's socket is not a terminal.
+    plant('abcdefgh.sock')
+    const next = make()
+    expect(next.recover()).toBe(2)
+    const listed = next.list()
+    expect(listed.find((terminal) => terminal.id === 'kept-id')).toMatchObject({ cwd: '/work/project', createdAtMs: 1234 })
+    expect(listed.find((terminal) => terminal.id !== 'kept-id')).toMatchObject({ cwd: home })
+    // Remembered again, so the next daemon finds them the usual way.
+    expect(store.list()).toHaveLength(2)
+    const again = make()
+    expect(again.recover()).toBe(2)
+    expect(
+      again
+        .list()
+        .map((terminal) => terminal.id)
+        .sort(),
+    ).toEqual(listed.map((terminal) => terminal.id).sort())
+  })
+
+  it('remove the socket of a shim that was killed, so it is not taken over again at every start', async () => {
+    const { make, directory } = registry()
+    const stale = join(directory, 't-killed00.sock')
+    writeFileSync(stale, '')
+    writeFileSync(`${stale}.json`, JSON.stringify({ id: 'killed', cwd: '/', createdAtMs: 1 }))
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const next = make()
+    expect(next.recover()).toBe(1)
+    await vi.waitFor(() => expect(next.get('killed')).toBeNull())
+    expect(existsSync(stale)).toBe(false)
+    expect(existsSync(`${stale}.json`)).toBe(false)
+    expect(error).toHaveBeenCalledWith(expect.stringContaining('nothing listens'))
   })
 })

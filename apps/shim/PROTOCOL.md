@@ -1,16 +1,17 @@
-# cotta-shim protocol (version 1)
+# cotta-shim protocol (version 2)
 
-`cotta-shim` holds one child's pipes (Claude Code, started by the Cotta daemon) so the child outlives daemon
-restarts. The daemon talks to it over a unix socket. The shim does not parse what flows through it: it numbers the
+`cotta-shim` holds one child for the Cotta daemon so the child outlives daemon restarts: Claude Code's pipes
+(Claude mode), or a shell in a terminal (terminal mode, below). The daemon talks to it over a unix socket. The shim does not parse what flows through it: it numbers the
 child's stdout lines, keeps them until they are acknowledged, and passes input through verbatim.
 
 ```
 cotta-shim --version
+cotta-shim terminal --socket <path> [--cwd <dir>] [--cols N] [--rows N] [--replay-bytes N] -- <command> [args...]
 cotta-shim claude --socket <path> [--cwd <dir>] [--spool-dir <dir>] [--queue-memory-bytes N] [--orphan-timeout-secs N] -- <command> [args...]
 ```
 
 - `--version` prints `cotta-shim <version> protocol <n>` and exits; `<version>` is the build (see Versions).
-- `claude` is the mode; `terminal` is reserved for a later version (a pty instead of pipes).
+- `claude` and `terminal` are the modes. Everything up to "Terminal mode" is Claude mode.
 - The shim calls `setsid()` (its own session, so stopping the daemon's service leaves it running), creates the
   socket's directory with mode 0700 if missing, and binds the socket with mode 0600. A stale socket file (nothing
   listening) is replaced; a live one is an error.
@@ -31,7 +32,7 @@ Child output that is not valid UTF-8 is passed through unchanged.
 
 | Line | When |
 |---|---|
-| `H <json>` | First line on every connection: `{"shim":"cotta-shim","protocol":1,"mode":"claude","version":"<build>","pid":<child pid>,"child_exited":null}`, or with `child_exited` set to the exit (as in `X`) once the child has exited. |
+| `H <json>` | First line on every connection: `{"shim":"cotta-shim","protocol":2,"mode":"claude","version":"<build>","pid":<child pid>,"child_exited":null}`, or with `child_exited` set to the exit (as in `X`) once the child has exited. |
 | `S <raw line>` | A line of the child's stderr. Not numbered or acknowledged; the last 64 KiB are replayed right after `H` on every connection, then new ones follow live. |
 | `O <seq> <raw line>` | A line of the child's stdout, numbered from 1. |
 | `X <json>` | The child exited: `{"code":0}` or `{"signal":"SIGTERM"}` (a number for unnamed signals). Always after the child's last `O`; repeated after the replay on every later connection. |
@@ -67,7 +68,41 @@ last `O`. `S` lines are not numbered and may interleave with `O` lines anywhere.
 - `SIGTERM` or `SIGINT` to the shim: `TERM` to the child (`KILL` after 5 s), then exit.
 - On exit the shim removes its socket and spool file.
 
+## Terminal mode
+
+`cotta-shim terminal` starts `<command>` (the user's login shell) in a new pty of `--cols` × `--rows` (default
+80 × 24), in its own session with the pty as its controlling terminal, in `--cwd`, with the environment it was
+given. Setup, the socket, its log and `setsid()` are as in Claude mode.
+
+The shim always reads the terminal, whether or not a client is connected, and keeps the most recent
+`--replay-bytes` of output (default 256 KiB). Nothing is numbered or acknowledged: a terminal needs the recent
+screen, not every byte.
+
+On every connection the shim sends `H` as a line, as in Claude mode, with `"mode":"terminal"`, the shell's `pid`,
+`child_exited`, and the current `cols` and `rows`. After it, both directions are binary frames: a kind byte, the
+payload's length as 4 bytes big-endian, then the payload.
+
+| Shim → client | |
+|---|---|
+| `O` | Terminal output. First everything the ring holds, then live output. A client that falls behind the ring skips to its oldest byte. |
+| `X` | The shell exited: the same JSON as `X` in Claude mode, after the last `O`. |
+
+| Client → shim | |
+|---|---|
+| `I` | Input, written to the terminal as is. |
+| `W` | Resize: columns, then rows, each 2 bytes big-endian (the shell's foreground group gets `SIGWINCH`). |
+| `C` | Close: `SIGHUP` to the shell, as closing a terminal window does (processes it detached keep running); its process group gets `SIGKILL` if the shell has not exited 2 s later. |
+
+Any other frame, or one over 1 MiB, drops the client. One client at a time, as in Claude mode (no `R`: the new
+client gets the ring). A write the client does not take within 10 s drops it.
+
+The shim exits once the shell has exited and its `X` has reached the client, or at once when no client is connected
+then. There is no orphan timeout: a terminal runs until it is closed or its shell exits. `SIGTERM` or `SIGINT` to
+the shim hangs the shell up as `C` does.
+
 ## Versions
+
+History: 1, Claude mode; 2, adds terminal mode (Claude mode unchanged).
 
 Two numbers, in `H` and in `--version`:
 

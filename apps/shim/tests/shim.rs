@@ -50,7 +50,7 @@ impl Shim {
         };
         let hello = client.line();
         assert!(
-            hello.starts_with("H {\"shim\":\"cotta-shim\",\"protocol\":1,\"mode\":\"claude\""),
+            hello.starts_with("H {\"shim\":\"cotta-shim\",\"protocol\":2,\"mode\":\"claude\""),
             "{hello}"
         );
         client.send(&format!("R {resume_after}"));
@@ -201,7 +201,7 @@ fn reports_its_build_and_protocol() {
     let text = String::from_utf8(output.stdout).unwrap();
     let words: Vec<&str> = text.split_whitespace().collect();
     assert_eq!(words.len(), 4, "{text}");
-    assert_eq!((words[0], words[2], words[3]), ("cotta-shim", "protocol", "1"));
+    assert_eq!((words[0], words[2], words[3]), ("cotta-shim", "protocol", "2"));
     let (package, build) = words[1].split_once('+').expect("version+build");
     assert_eq!(package, env!("CARGO_PKG_VERSION"));
     assert_eq!(build.len(), 12);

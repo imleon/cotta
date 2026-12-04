@@ -3,6 +3,7 @@
 //! shim over a private unix socket. The wire protocol is in PROTOCOL.md.
 
 mod queue;
+mod terminal;
 
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
@@ -21,7 +22,7 @@ use queue::Queue;
 
 /// The wire protocol (PROTOCOL.md). Raise it with any change a daemon must know about, together with the daemon's
 /// `SHIM_PROTOCOL` (apps/daemon/src/claude-cli/shim-child.ts); a test there checks the two agree.
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 /// This build: the package version and a hash of the sources (build.rs). The daemon retires a shim whose build is
 /// not the one it would start now, once it is idle.
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("COTTA_SHIM_BUILD"));
@@ -29,7 +30,7 @@ const STDERR_TAIL_BYTES: usize = 64 * 1024;
 const WRITE_CHUNK_BYTES: usize = 256 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const KILL_GRACE: Duration = Duration::from_secs(5);
-const USAGE: &str = "usage: cotta-shim --version | cotta-shim claude --socket <path> [--cwd <dir>] [--spool-dir <dir>] [--queue-memory-bytes N] [--orphan-timeout-secs N] -- <command> [args...]";
+const USAGE: &str = "usage: cotta-shim --version | cotta-shim terminal ... | cotta-shim claude --socket <path> [--cwd <dir>] [--spool-dir <dir>] [--queue-memory-bytes N] [--orphan-timeout-secs N] -- <command> [args...]";
 
 struct Options {
     socket: PathBuf,
@@ -44,7 +45,6 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut args = args.iter();
     match args.next().map(String::as_str) {
         Some("claude") => {}
-        Some("terminal") => return Err("terminal mode is not available yet".into()),
         _ => return Err(USAGE.into()),
     }
     let mut options = Options {
@@ -181,6 +181,9 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("--version") {
         println!("cotta-shim {VERSION} protocol {PROTOCOL}");
         return ExitCode::SUCCESS;
+    }
+    if args.first().map(String::as_str) == Some("terminal") {
+        return terminal::main(&args[1..]);
     }
     let options = match parse_options(&args) {
         Ok(options) => options,
@@ -417,8 +420,12 @@ fn exit_json(status: std::process::ExitStatus) -> String {
     if let Some(code) = status.code() {
         return format!("{{\"code\":{code}}}");
     }
-    let signal = status.signal().unwrap_or(0);
-    let name = match signal {
+    format!("{{\"signal\":\"{}\"}}", signal_name(status.signal().unwrap_or(0)))
+}
+
+/// `SIGTERM` for the common signals, the number for the rest.
+fn signal_name(signal: libc::c_int) -> String {
+    match signal {
         libc::SIGHUP => "SIGHUP".to_string(),
         libc::SIGINT => "SIGINT".to_string(),
         libc::SIGKILL => "SIGKILL".to_string(),
@@ -427,8 +434,7 @@ fn exit_json(status: std::process::ExitStatus) -> String {
         libc::SIGABRT => "SIGABRT".to_string(),
         libc::SIGSEGV => "SIGSEGV".to_string(),
         other => other.to_string(),
-    };
-    format!("{{\"signal\":\"{name}\"}}")
+    }
 }
 
 /// Records the exit once every output line is queued, so `X` always follows the child's last `O`.

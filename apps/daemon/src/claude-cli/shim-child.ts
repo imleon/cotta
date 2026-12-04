@@ -24,7 +24,7 @@ export interface ClaudeChild extends EventEmitter {
  * and the previous one, held by shims a previous daemon left running. Raise SHIM_PROTOCOL with the shim's PROTOCOL;
  * a test checks they agree. A shim outside the range is left alone.
  */
-export const SHIM_PROTOCOL = 1
+export const SHIM_PROTOCOL = 2
 export const SHIM_PROTOCOL_MIN = 1
 const CONNECT_TIMEOUT_MS = 10_000
 const CONNECT_RETRY_MS = 25
@@ -275,8 +275,8 @@ export class ShimChild extends EventEmitter implements ClaudeChild {
     const body = line.subarray(2)
     if (this.detached) return
     if (kind === 'H') {
-      const hello = JSON.parse(body.toString('utf8')) as { shim?: string; protocol?: unknown; version?: unknown; pid?: number }
-      if (hello.shim !== 'cotta-shim') {
+      const hello = JSON.parse(body.toString('utf8')) as { shim?: string; protocol?: unknown; mode?: unknown; version?: unknown; pid?: number }
+      if (hello.shim !== 'cotta-shim' || (hello.mode !== undefined && hello.mode !== 'claude')) {
         this.fail(`What listens at ${this.socketPath} is not a cotta-shim this daemon knows (perhaps one from an older Cotta); leaving it alone.`)
         return
       }

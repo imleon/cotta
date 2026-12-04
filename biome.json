@@ -6,7 +6,8 @@
     "useIgnoreFile": true
   },
   "files": {
-    "ignoreUnknown": true
+    "ignoreUnknown": true,
+    "includes": ["**", "!packages/shared/schema/machine-api-v2.json"]
   },
   "formatter": {
     "enabled": true,

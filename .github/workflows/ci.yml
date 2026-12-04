@@ -20,6 +20,7 @@ jobs:
       - run: npm run lint
       - run: npm run format:check
       - run: npm run typecheck
+      - run: npm run schema:check --workspace @cotta/shared
       # The daemon starts Claude Code only under cotta-shim; its tests use the real binary.
       - run: cargo build --release --locked --manifest-path apps/shim/Cargo.toml
       - run: npm run test

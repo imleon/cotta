@@ -24,6 +24,9 @@
       li:first-child { border-top: 0; }
       .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
       .error { color: #b3261e; }
+      .clients { margin: 8px 0 0 12px; font-size: 14px; }
+      .clients li { padding: 6px 0; }
+      button.small { padding: 3px 10px; font-size: 13px; }
       [hidden] { display: none !important; }
     </style>
   </head>
@@ -69,7 +72,7 @@
 
       <section id="apps" hidden>
         <h2>Signed-in apps</h2>
-        <p class="muted">Cotta Desktop signs in here to find your machines' latest addresses. Revoke one you no longer use.</p>
+        <p class="muted">Cotta Desktop signs in here to find your machines' latest addresses. Sign out one you no longer use; revoke it everywhere if the Mac is lost, so none of your machines trusts it any more.</p>
         <ul id="app-list"></ul>
       </section>
     </main>
@@ -77,6 +80,20 @@
       const $ = (id) => document.getElementById(id)
       const post = (path, body) => fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) })
       const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
+      const element = (tag, props = {}, ...children) => {
+        const node = Object.assign(document.createElement(tag), props)
+        node.append(...children)
+        return node
+      }
+      const smallButton = (label, onClick) => {
+        const button = element('button', { type: 'button', className: 'secondary small', textContent: label })
+        button.addEventListener('click', async () => {
+          button.disabled = true
+          await onClick()
+          button.disabled = false
+        })
+        return button
+      }
 
       async function signIn() {
         $('sign-in').disabled = true
@@ -149,8 +166,37 @@
           const detail = document.createElement('div')
           detail.className = 'muted mono'
           detail.textContent = machine.fingerprint
-          item.append(title, detail)
+          item.append(title, detail, element('ul', { className: 'clients', id: `clients-${machine.machineId}` }))
           list.append(item)
+          void listClients(machine)
+        }
+      }
+
+      // What the machine reported about the clients it trusts. Only the machine decides; the cloud can ask it to revoke.
+      async function listClients(machine) {
+        const list = document.getElementById(`clients-${machine.machineId}`)
+        const response = await fetch(`/v1/machines/${encodeURIComponent(machine.machineId)}/clients`)
+        if (!list || !response.ok) return
+        const { reported, clients } = await response.json()
+        list.replaceChildren()
+        if (!reported) {
+          list.append(element('li', { className: 'muted', textContent: 'Trusted apps show here once the machine runs a newer Cotta.' }))
+          return
+        }
+        if (!clients.length) list.append(element('li', { className: 'muted', textContent: 'No trusted apps.' }))
+        for (const client of clients) {
+          const state = client.revokedAtMs !== null ? 'revoked' : client.revocationPending ? 'revoking at its next check-in…' : 'trusted'
+          const row = element('div', { className: 'row' }, element('span', { textContent: `${client.name} · ${state}` }))
+          row.style.justifyContent = 'space-between'
+          if (client.revokedAtMs === null && !client.revocationPending)
+            row.append(
+              smallButton('Revoke', async () => {
+                if (!confirm(`Have ${machine.name} stop trusting ${client.name}? It cannot be trusted again with the same key; that app has to pair anew.`)) return
+                await post(`/v1/machines/${encodeURIComponent(machine.machineId)}/clients/${encodeURIComponent(client.clientId)}/revoke`)
+                await listClients(machine)
+              }),
+            )
+          list.append(element('li', {}, row, element('div', { className: 'muted mono', textContent: client.fingerprint })))
         }
       }
 
@@ -171,16 +217,23 @@
           row.style.justifyContent = 'space-between'
           const title = document.createElement('span')
           title.textContent = app.name
-          const revoke = document.createElement('button')
-          revoke.className = 'secondary'
-          revoke.type = 'button'
-          revoke.textContent = 'Revoke'
-          revoke.addEventListener('click', async () => {
-            revoke.disabled = true
-            await fetch(`/v1/auth/apps/${encodeURIComponent(app.id)}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' } })
-            await listApps()
-          })
-          row.append(title, revoke)
+          const actions = element(
+            'span',
+            { className: 'row' },
+            smallButton('Sign out', async () => {
+              await fetch(`/v1/auth/apps/${encodeURIComponent(app.id)}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' } })
+              await listApps()
+            }),
+          )
+          if (app.clientId)
+            actions.append(
+              smallButton('Revoke everywhere', async () => {
+                if (!confirm(`Sign ${app.name} out and have every machine stop trusting it? Machines offline now do so when they next check in. It cannot be trusted again with the same key.`)) return
+                await post(`/v1/auth/apps/${encodeURIComponent(app.id)}/revoke`)
+                await Promise.all([listApps(), listMachines()])
+              }),
+            )
+          row.append(title, actions)
           const detail = document.createElement('div')
           detail.className = 'muted'
           const used = app.lastUsedAtMs ? new Date(app.lastUsedAtMs).toLocaleString() : 'never'

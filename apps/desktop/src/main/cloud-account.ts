@@ -25,6 +25,8 @@ export type CloudAccountOptions = {
   openExternal: (url: string) => void
   /** Shown on the web, where the user can revoke this app. */
   clientName: string
+  /** The key machines trust this app by, so revoking the app on the web can revoke it on every machine too. */
+  clientId?: () => Promise<string>
   fetch?: typeof fetch
   loginTimeoutMs?: number
 }
@@ -125,10 +127,12 @@ export class CloudAccount {
         this.error = outcome.error === 'cancelled' ? null : outcome.error === 'denied' ? 'Sign-in was cancelled in the browser.' : `Sign-in did not finish (${outcome.error}).`
         return
       }
+      // Without it (the Keychain refused) the app still signs in; revoking it on the web then only signs it out.
+      const clientId = await this.options.clientId?.().catch(() => undefined)
       const response = await this.fetch(new URL('/v1/auth/app/exchange', this.options.cloudUrl), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: outcome.code, codeVerifier: verifier, name: this.options.clientName }),
+        body: JSON.stringify({ code: outcome.code, codeVerifier: verifier, name: this.options.clientName, ...(clientId ? { clientId } : {}) }),
         signal: AbortSignal.timeout(15_000),
       })
       const parsed = appLoginExchangeResponseSchema.safeParse(await response.json().catch(() => null))

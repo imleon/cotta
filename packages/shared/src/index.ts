@@ -1528,6 +1528,23 @@ export const directPairResponseSchema = z.object({
   proof: z.string(),
 })
 export type DirectPairResponse = z.infer<typeof directPairResponseSchema>
+
+/**
+ * Machine API v2, `GET /api/v2/auth/clients`: the clients this machine trusts or has revoked (its own authorization
+ * view). `current` marks the client asking.
+ */
+export const authClientSchema = z.object({
+  clientId: z.string(),
+  name: z.string(),
+  fingerprint: z.string(),
+  approvalMethod: z.enum(['local']),
+  approvedAtMs: z.number(),
+  revokedAtMs: z.number().nullable(),
+  current: z.boolean(),
+})
+export type AuthClient = z.infer<typeof authClientSchema>
+export const authClientsResponseSchema = z.object({ clients: z.array(authClientSchema) })
+export type AuthClientsResponse = z.infer<typeof authClientsResponseSchema>
 export type AuthSessionResponse = z.infer<typeof authSessionResponseSchema>
 
 export const storedTurnOptionsSchema = z.object({

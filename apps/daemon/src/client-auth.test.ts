@@ -130,7 +130,7 @@ describe('client authentication over HTTP', () => {
       clientAuthenticator: authenticator,
     })
     const json = (path: string, body: unknown) => app.request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-    return { app, clients, machine, json }
+    return { app, clients, machine, json, authenticator }
   }
 
   async function signIn(context: Awaited<ReturnType<typeof setup>>, key: ReturnType<typeof clientKey>, machineFingerprint = context.machine.fingerprint) {
@@ -164,6 +164,55 @@ describe('client authentication over HTTP', () => {
     expect(await (await context.app.request('/api/auth/session', authorized)).json()).toMatchObject({ authenticated: false })
     expect((await context.app.request('/api/projects', authorized)).status).toBe(401)
     expect((await context.json('/api/clients/challenge', { clientId: key.clientId })).status).toBe(403)
+  })
+
+  it("lists this machine's clients over v2 and revokes one for good, telling the heartbeat", async () => {
+    const context = await setup()
+    let changed = 0
+    const desktop = clientKey()
+    const laptop = clientKey()
+    context.clients.approvePairing(context.clients.requestPairing({ publicKey: desktop.publicKey, name: 'Desktop' }).code)
+    context.clients.approvePairing(context.clients.requestPairing({ publicKey: laptop.publicKey, name: 'Laptop' }).code)
+    context.authenticator.clientsChanged = () => {
+      changed += 1
+    }
+    const { token } = (await (await signIn(context, desktop)).json()) as { token: string }
+    const authorized = { headers: { Authorization: `Bearer ${token}` } }
+    expect((await context.app.request('/api/v2/auth/clients')).status).toBe(401)
+
+    const listed = (await (await context.app.request('/api/v2/auth/clients', authorized)).json()) as {
+      clients: Array<{ clientId: string; name: string; current: boolean; revokedAtMs: number | null }>
+    }
+    expect(listed.clients.map((client) => [client.name, client.current, client.revokedAtMs])).toEqual([
+      ['Desktop', true, null],
+      ['Laptop', false, null],
+    ])
+
+    expect((await context.app.request(`/api/v2/auth/clients/${laptop.clientId.slice(0, 12)}`, { ...authorized, method: 'DELETE' })).status).toBe(404)
+    expect((await context.app.request(`/api/v2/auth/clients/${laptop.clientId}`, { ...authorized, method: 'DELETE' })).status).toBe(200)
+    expect(changed).toBe(1)
+    // Again changes nothing; the key can never pair again.
+    expect((await context.app.request(`/api/v2/auth/clients/${laptop.clientId}`, { ...authorized, method: 'DELETE' })).status).toBe(200)
+    expect(changed).toBe(1)
+    expect((await context.json('/api/clients/pairings', { publicKey: laptop.publicKey, name: 'Laptop' })).status).toBe(403)
+    const after = (await (await context.app.request('/api/v2/auth/clients', authorized)).json()) as { clients: Array<{ name: string; revokedAtMs: number | null }> }
+    expect(after.clients.find((client) => client.name === 'Laptop')?.revokedAtMs).not.toBeNull()
+
+    // A client may revoke itself; its session ends there.
+    expect((await context.app.request(`/api/v2/auth/clients/${desktop.clientId}`, { ...authorized, method: 'DELETE' })).status).toBe(200)
+    expect((await context.app.request('/api/v2/auth/clients', authorized)).status).toBe(401)
+  })
+
+  it('revokes exactly the ids the account sends, only those still trusted', async () => {
+    const clients = await store()
+    const kept = clientKey()
+    const gone = clientKey()
+    clients.approvePairing(clients.requestPairing({ publicKey: kept.publicKey, name: 'Kept' }).code)
+    clients.approvePairing(clients.requestPairing({ publicKey: gone.publicKey, name: 'Gone' }).code)
+    expect(clients.revokeIds([gone.clientId.slice(0, 12), 'unknown']).map((client) => client.name)).toEqual([])
+    expect(clients.revokeIds([gone.clientId, gone.clientId]).map((client) => client.name)).toEqual(['Gone'])
+    expect(clients.revokeIds([gone.clientId])).toEqual([])
+    expect(clients.list().map((client) => client.name)).toEqual(['Kept'])
   })
 
   it('rejects signatures bound to another machine, replayed nonces and unknown tokens', async () => {

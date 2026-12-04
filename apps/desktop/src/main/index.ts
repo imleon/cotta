@@ -94,6 +94,7 @@ const cloudAccount = new CloudAccount({
   box: secretBox,
   openExternal,
   clientName: `Cotta Desktop on ${hostname()}`,
+  clientId: async () => (await clientIdentity()).clientId,
 })
 const machines = new MachineDirectory({
   dataDir: app.getPath('userData'),

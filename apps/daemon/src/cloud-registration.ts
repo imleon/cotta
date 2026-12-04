@@ -5,11 +5,14 @@ import { join } from 'node:path'
 import {
   MACHINE_HEARTBEAT_INTERVAL_MS,
   MACHINE_HEARTBEAT_SIGNATURE_HEADER,
+  MAX_REPORTED_CLIENTS,
   type MachineHeartbeatRequest,
   machineHeartbeatMessage,
+  machineHeartbeatResponseSchema,
   machineRegistrationMessage,
   machineRegistrationPollResponseSchema,
   machineRegistrationResponseSchema,
+  type ReportedClient,
 } from '@cotta/shared/cloud-protocol'
 import { z } from 'zod'
 import { identityDir, type MachineIdentity } from './machine-identity.js'
@@ -111,21 +114,37 @@ export async function registerMachine(input: { identity: MachineIdentity; cloudU
   return 1
 }
 
-/** One signed heartbeat. Returns the HTTP status (0 when the cloud could not be reached). */
 /** Where clients can reach this daemon directly, with the certificate they pin (see direct-listener). */
 export type DirectAddress = { url: string; certificateFingerprint: string }
 
+/** What the heartbeat says about this machine's trusted clients, and does with the revocations the cloud sends back. */
+export type HeartbeatClients = {
+  /** Every client this machine trusts or has revoked; the newest are reported when there are more than fit. */
+  list(): ReportedClient[]
+  /** Clients the account revoked (for this machine or all of them); only ever narrows who may use this machine. */
+  revoke(clientIds: readonly string[]): void
+}
+
+/** One signed heartbeat. Returns the HTTP status (0 when the cloud could not be reached). */
 export async function sendHeartbeat(input: {
   identity: MachineIdentity
   record: MachineRecord
   version: string
   addresses?: () => DirectAddress[]
+  clients?: HeartbeatClients
   fetch?: typeof fetch
   now?: () => number
 }): Promise<number> {
   const addresses = input.addresses?.() ?? []
+  const clients = input.clients?.list().slice(-MAX_REPORTED_CLIENTS)
   // Sent only when there are some, so a machine without direct connections sends what any cloud version accepts.
-  const body: MachineHeartbeatRequest = { timestampMs: (input.now ?? Date.now)(), version: input.version, platform: machinePlatform(), ...(addresses.length ? { addresses } : {}) }
+  const body: MachineHeartbeatRequest = {
+    timestampMs: (input.now ?? Date.now)(),
+    version: input.version,
+    platform: machinePlatform(),
+    ...(addresses.length ? { addresses } : {}),
+    ...(clients ? { clients } : {}),
+  }
   const text = JSON.stringify(body)
   const signature = input.identity.sign(Buffer.from(machineHeartbeatMessage(input.record.machineId, createHash('sha256').update(text).digest('hex')))).toString('base64url')
   try {
@@ -135,6 +154,10 @@ export async function sendHeartbeat(input: {
       body: text,
       signal: AbortSignal.timeout(10_000),
     })
+    if (response.ok && input.clients) {
+      const reply = machineHeartbeatResponseSchema.safeParse(await response.json().catch(() => null))
+      if (reply.success && reply.data.revokeClients?.length) input.clients.revoke(reply.data.revokeClients)
+    }
     return response.status
   } catch {
     return 0
@@ -152,6 +175,7 @@ export function startCloudHeartbeat(input: {
   record: () => MachineRecord | null
   version: string
   addresses?: () => DirectAddress[]
+  clients?: HeartbeatClients
   fetch?: typeof fetch
   intervalMs?: number
   log?: (message: string) => void
@@ -185,6 +209,7 @@ export function startCloudHeartbeat(input: {
     stopped = true
     clearInterval(timer)
   }
-  // Out of turn, when something the cloud shows changed (the direct address moved) and should not wait a minute.
+  // Out of turn, when something the cloud shows changed (the direct address moved, a client was trusted or revoked)
+  // and should not wait a minute.
   return Object.assign(stop, { beatNow: () => (stopped ? Promise.resolve() : beat()) })
 }

@@ -207,7 +207,21 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     record: () => readMachineRecord(),
     version: cottaVersion(),
     addresses: () => directAddresses(),
+    clients: {
+      list: () =>
+        trustedClients.list({ includeRevoked: true }).map((client) => ({
+          clientId: client.clientId,
+          name: client.name,
+          fingerprint: client.fingerprint,
+          approvedAtMs: client.approvedAtMs,
+          revokedAtMs: client.revokedAtMs,
+        })),
+      revoke: (clientIds) => {
+        for (const client of trustedClients.revokeIds(clientIds)) console.log(`Client revoked from your Cotta account: ${client.name} (${client.clientId.slice(0, 12)})`)
+      },
+    },
   })
+  clientAuthenticator.clientsChanged = () => void stopCloudHeartbeat.beatNow()
   const sessionContextUsageStore = new SessionContextUsageStore(cottaDb)
   const sessionPinStore = new SessionPinStore(cottaDb)
   const turnMetaStore = new TurnMetaTranscriptStore(cottaDb, { settingsStore })
@@ -379,7 +393,6 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     },
     /** Everything the HTTP routes need, all backed by this core's single set of resources. */
     appInput: {
-      // A client saved new account preferences: fetch them now instead of at the next heartbeat.
       ...projectRoutesInput,
       projectFilesWatcherRegistry,
       claudeSessionRegistry,

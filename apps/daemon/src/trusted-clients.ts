@@ -209,6 +209,20 @@ export class TrustedClientStore {
   }
 
   /**
+   * Revokes exactly these clients (full ids, no prefixes) where still trusted: for revocations from elsewhere (the
+   * account, through the cloud). Returns the clients it revoked; unknown ids are ignored.
+   */
+  revokeIds(clientIds: readonly string[]): TrustedClient[] {
+    const revoked: TrustedClient[] = []
+    for (const clientId of new Set(clientIds)) {
+      if (!this.activeClient(clientId)) continue
+      this.db.prepare('UPDATE trusted_clients SET revoked_at_ms = ? WHERE client_id = ? AND revoked_at_ms IS NULL').run(this.now(), clientId)
+      revoked.push(this.client(clientId) as TrustedClient)
+    }
+    return revoked
+  }
+
+  /**
    * Revokes a client permanently; its key can never be re-approved (a new key must pair again). Accepts the full client
    * id or an unambiguous prefix of at least 8 characters. Returns the revoked client, or null when nothing matched.
    */

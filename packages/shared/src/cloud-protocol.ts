@@ -64,18 +64,43 @@ export const machineAddressSchema = z.strictObject({
 })
 export type MachineAddress = z.infer<typeof machineAddressSchema>
 
+/** A client key's id, as daemons and apps compute it: base64url(SHA-256(raw Ed25519 public key)). */
+export const clientIdSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/)
+
+/**
+ * A client a machine trusts (or once trusted), as the machine reports it with its heartbeat: metadata only, never a
+ * token. The cloud shows it in the machine's authorization view; only the machine decides who it trusts.
+ */
+export const reportedClientSchema = z.strictObject({
+  clientId: clientIdSchema,
+  name: z.string().min(1).max(100),
+  fingerprint: z.string().min(1).max(100),
+  approvedAtMs: z.number().int().nonnegative(),
+  revokedAtMs: z.number().int().nonnegative().nullable(),
+})
+export type ReportedClient = z.infer<typeof reportedClientSchema>
+/** The most clients one heartbeat reports (the newest first). */
+export const MAX_REPORTED_CLIENTS = 100
+
 export const machineHeartbeatRequestSchema = z.strictObject({
   timestampMs: z.number().int().nonnegative(),
   version: z.string().min(1).max(64),
   platform,
   /** Absent when the machine has no direct listener. */
   addresses: z.array(machineAddressSchema).max(8).optional(),
+  /** The clients this machine trusts or has revoked; absent from daemons before Cloud P1. */
+  clients: z.array(reportedClientSchema).max(MAX_REPORTED_CLIENTS).optional(),
 })
 export type MachineHeartbeatRequest = z.infer<typeof machineHeartbeatRequestSchema>
 
 export const machineHeartbeatResponseSchema = z.object({
   ok: z.literal(true),
   serverTimeMs: z.number(),
+  /**
+   * Clients this machine should stop trusting: revoked from the account, for this machine or all of its machines. Only
+   * ever narrows access; sent while the machine still reports the client as trusted.
+   */
+  revokeClients: z.array(clientIdSchema).max(MAX_REPORTED_CLIENTS).optional(),
 })
 export type MachineHeartbeatResponse = z.infer<typeof machineHeartbeatResponseSchema>
 
@@ -93,6 +118,10 @@ export const cloudMachineSchema = z.object({
 })
 export type CloudMachine = z.infer<typeof cloudMachineSchema>
 
+/** A client in a machine's authorization view on the web: as the machine last reported it, and any revocation still on its way. */
+export const machineClientSchema = reportedClientSchema.extend({ revocationPending: z.boolean() })
+export type MachineClient = z.infer<typeof machineClientSchema>
+
 /**
  * Desktop app sign-in (stage 5): the app opens `/v1/auth/github/login?client=app&redirect=<loopback>&state=…&challenge=…`
  * in the system browser; after GitHub the cloud sends the browser back to the app's loopback callback with a one-time
@@ -107,6 +136,11 @@ export const appLoginExchangeRequestSchema = z.strictObject({
   codeVerifier: z.string().regex(/^[A-Za-z0-9_-]{43,128}$/),
   /** Shown on the web where the user can revoke this app's access. */
   name: machineName,
+  /**
+   * The app's client key id, the one machines trust it by: revoking the app everywhere also revokes this key on every
+   * machine of the account. Unproven (it only ever narrows access, within this account).
+   */
+  clientId: clientIdSchema.optional(),
 })
 export type AppLoginExchangeRequest = z.infer<typeof appLoginExchangeRequestSchema>
 
@@ -117,7 +151,15 @@ export const appLoginQuerySchema = z.object({ state: appLoginToken, challenge: z
 
 export const accountSessionResponseSchema = z.object({ account: z.object({ githubLogin: z.string() }) })
 
-export const appSessionSchema = z.object({ id: z.string(), name: z.string(), createdAtMs: z.number(), lastUsedAtMs: z.number().nullable(), current: z.boolean() })
+export const appSessionSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  /** Its client key id, when the app gave one at sign-in. */
+  clientId: z.string().nullable(),
+  createdAtMs: z.number(),
+  lastUsedAtMs: z.number().nullable(),
+  current: z.boolean(),
+})
 export type AppSession = z.infer<typeof appSessionSchema>
 
 /** A loopback `http://127.0.0.1:<port>/callback` (or `[::1]`), the only place an app login may return to. */

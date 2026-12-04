@@ -27,12 +27,14 @@ function fakeCloud(options: { deny?: boolean } = {}) {
     const response = await fetch(redirect)
     return { status: response.status, page: await response.text() }
   }
+  const exchanges: Array<Record<string, unknown>> = []
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input))
     const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
     const bearer = new Headers(init?.headers).get('Authorization')?.replace('Bearer ', '') ?? ''
     if (url.pathname === '/v1/auth/app/exchange') {
       const body = JSON.parse(String(init?.body))
+      exchanges.push(body)
       const challenge = codes.get(body.code)
       codes.delete(body.code)
       if (!challenge || createHash('sha256').update(body.codeVerifier).digest('base64url') !== challenge) return json(401, { error: 'invalid_code' })
@@ -47,18 +49,34 @@ function fakeCloud(options: { deny?: boolean } = {}) {
     }
     return json(404, {})
   }) as typeof fetch
-  return { browser, fetch: fetchImpl, revoke: () => (revoked = true), tokens }
+  return { browser, fetch: fetchImpl, revoke: () => (revoked = true), tokens, exchanges }
 }
 
-function account(cloud: ReturnType<typeof fakeCloud>, file = join(mkdtempSync(join(tmpdir(), 'cotta-cloud-')), 'cloud-session.json')) {
+function account(cloud: ReturnType<typeof fakeCloud>, file = join(mkdtempSync(join(tmpdir(), 'cotta-cloud-')), 'cloud-session.json'), clientId?: () => Promise<string>) {
   const visits: Array<Promise<{ status: number; page: string }>> = []
-  const created = new CloudAccount({ cloudUrl, file, box: developmentSecretBox, openExternal: (url) => visits.push(cloud.browser(url)), clientName: 'Cotta Desktop on test', fetch: cloud.fetch })
+  const created = new CloudAccount({
+    cloudUrl,
+    file,
+    box: developmentSecretBox,
+    openExternal: (url) => visits.push(cloud.browser(url)),
+    clientName: 'Cotta Desktop on test',
+    clientId,
+    fetch: cloud.fetch,
+  })
   const states: CloudAccountState[] = []
   created.subscribe((state) => states.push(state))
   return { created, visits, states, file }
 }
 
 describe('CloudAccount', () => {
+  it('names its client key at sign-in, so revoking the app on the web reaches the machines; signs in without it', async () => {
+    const cloud = fakeCloud()
+    await account(cloud, undefined, async () => 'c'.repeat(43)).created.signIn()
+    await account(cloud, undefined, async () => Promise.reject(new Error('Keychain refused'))).created.signIn()
+    expect(cloud.exchanges.map((body) => body.clientId)).toEqual(['c'.repeat(43), undefined])
+    expect(cloud.tokens.size).toBe(2)
+  })
+
   it('signs in through the browser and a loopback callback, keeps the token, and reads the machines with it', async () => {
     const cloud = fakeCloud()
     const { created, visits, states, file } = account(cloud)

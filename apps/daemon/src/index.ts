@@ -87,7 +87,6 @@ type CreateAppOptions = {
   clientAuthenticator?: ClientAuthenticator
   /** Direct connections: pairing over the direct listener (see direct-listener). */
   direct?: { pairing: DirectPairing; certificateFingerprint: () => string; machine: () => DirectPairResponse['machine'] }
-  /** Asks the cloud for the account's preferences now (they otherwise arrive with the next heartbeat). */
 }
 
 type CreateAppInput =

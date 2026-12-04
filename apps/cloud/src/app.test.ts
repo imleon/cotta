@@ -58,6 +58,18 @@ async function signIn(context: ReturnType<typeof setup>): Promise<string> {
   return cookie
 }
 
+/** A session cookie for a second account (GitHub user 7) on the same database. */
+async function setupOtherAccount(context: ReturnType<typeof setup>): Promise<string> {
+  const { github, polls } = fakeGitHub({ id: 7, login: 'other' })
+  const app = createCloudApp({ db: context.db, github, now: context.now })
+  const post = (path: string, body: unknown) => app.request(`https://cloud.test${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+  const { flowId } = (await (await post('/v1/auth/github/start', {})).json()) as { flowId: string }
+  polls.push({ status: 'approved', accessToken: 'gh-token' })
+  const cookie = (await post('/v1/auth/github/poll', { flowId })).headers.get('Set-Cookie')?.split(';')[0]
+  if (!cookie) throw new Error('no session cookie')
+  return cookie
+}
+
 async function register(context: ReturnType<typeof setup>, key = machineKey(), name = 'mac-mini') {
   const timestampMs = context.now()
   const response = await context.json('/v1/machines/registrations', {
@@ -216,6 +228,52 @@ describe('heartbeat and directory', () => {
     expect((await context.app.request('https://cloud.test/v1/account/preferences', { headers: { Cookie: cookie } })).status).toBe(404)
   })
 
+  it('keeps the clients a machine reports, and asks it to revoke one until it reports it revoked', async () => {
+    const { context, cookie, heartbeat, machineId } = await registeredMachine()
+    const a = { clientId: 'a'.repeat(43), name: 'Cotta Desktop on mac', fingerprint: 'SHA256:a', approvedAtMs: 1, revokedAtMs: null }
+    const b = { clientId: 'b'.repeat(43), name: 'Cotta Desktop on air', fingerprint: 'SHA256:b', approvedAtMs: 2, revokedAtMs: null }
+    const beat = async (clients?: unknown[]) =>
+      (await (await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'darwin', ...(clients ? { clients } : {}) }))).json()) as { revokeClients?: string[] }
+    const listed = async () =>
+      (await (await context.app.request(`https://cloud.test/v1/machines/${machineId}/clients`, { headers: { Cookie: cookie } })).json()) as {
+        reported: boolean
+        clients: Array<{ clientId: string; revokedAtMs: number | null; revocationPending: boolean }>
+      }
+    const post = (path: string) => context.app.request(`https://cloud.test${path}`, { method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' } })
+
+    // A daemon that reports no clients (older than Cloud P1) is shown as such.
+    expect(await beat()).not.toHaveProperty('revokeClients')
+    expect((await listed()).reported).toBe(false)
+
+    expect(await beat([a, b])).not.toHaveProperty('revokeClients')
+    expect((await listed()).clients.map((client) => [client.clientId, client.revocationPending])).toEqual([
+      [a.clientId, false],
+      [b.clientId, false],
+    ])
+
+    expect((await post(`/v1/machines/${machineId}/clients/${a.clientId}/revoke`)).status).toBe(200)
+    expect((await post(`/v1/machines/${machineId}/clients/not-an-id/revoke`)).status).toBe(400)
+    expect((await listed()).clients.find((client) => client.clientId === a.clientId)?.revocationPending).toBe(true)
+    // Asked again with every heartbeat while the machine still trusts it; an old daemon is never asked.
+    expect((await beat([a, b])).revokeClients).toEqual([a.clientId])
+    expect((await beat([a, b])).revokeClients).toEqual([a.clientId])
+    expect(await beat()).not.toHaveProperty('revokeClients')
+    expect(await beat([{ ...a, revokedAtMs: 5 }, b])).not.toHaveProperty('revokeClients')
+    expect((await listed()).clients.find((client) => client.clientId === a.clientId)).toMatchObject({ revokedAtMs: 5, revocationPending: false })
+
+    // Account-wide: this machine, and any other of the account.
+    expect((await post(`/v1/clients/${b.clientId}/revoke`)).status).toBe(200)
+    expect((await beat([{ ...a, revokedAtMs: 5 }, b])).revokeClients).toEqual([b.clientId])
+
+    // Another account sees none of it and can revoke nothing on this machine.
+    const other = setupOtherAccount(context)
+    expect((await context.app.request(`https://cloud.test/v1/machines/${machineId}/clients`, { headers: { Cookie: await other } })).status).toBe(404)
+    expect(
+      (await context.app.request(`https://cloud.test/v1/machines/${machineId}/clients/${a.clientId}/revoke`, { method: 'POST', headers: { Cookie: await other, 'Content-Type': 'application/json' } }))
+        .status,
+    ).toBe(404)
+  })
+
   it('rejects heartbeats signed by another key, with a tampered body, or for an unknown machine', async () => {
     const { context, heartbeat, machineId, key } = await registeredMachine()
     const body = JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'darwin' })
@@ -269,7 +327,8 @@ describe('app sign-in', () => {
     return { start, callback, location: new URL(callback.headers.get('Location') ?? '') }
   }
 
-  const exchange = (context: ReturnType<typeof setup>, code: string, codeVerifier = verifier) => context.json('/v1/auth/app/exchange', { code, codeVerifier, name: 'Cotta Desktop on mac' })
+  const exchange = (context: ReturnType<typeof setup>, code: string, codeVerifier = verifier, extra: Record<string, string> = {}) =>
+    context.json('/v1/auth/app/exchange', { code, codeVerifier, name: 'Cotta Desktop on mac', ...extra })
   const bearer = (token: string) => ({ headers: { Authorization: `Bearer ${token}` } })
 
   it('sends the browser back to the loopback callback with a one-time code the app trades, with its verifier, for a token', async () => {
@@ -345,6 +404,46 @@ describe('app sign-in', () => {
     const third = await login()
     expect((await context.app.request('https://cloud.test/v1/auth/logout', { method: 'POST', ...bearer(third) })).status).toBe(200)
     expect((await context.app.request('https://cloud.test/v1/machines', bearer(third))).status).toBe(401)
+  })
+  it("revokes an app everywhere: signs it out and has the account's machines stop trusting its key", async () => {
+    const context = setup()
+    const clientId = 'c'.repeat(43)
+    const login = async (extra: Record<string, string> = {}) =>
+      ((await (await exchange(context, (await appLogin(context)).location?.searchParams.get('code') ?? '', verifier, extra)).json()) as { token: string }).token
+    const token = await login({ clientId })
+    const again = await login({ clientId })
+    const keyless = await login()
+    expect((await exchange(context, (await appLogin(context)).location?.searchParams.get('code') ?? '', verifier, { clientId: 'short' })).status).toBe(400)
+
+    const cookie = await signIn(context)
+    const { response, key } = await register(context)
+    const { userCode } = (await response.json()) as { userCode: string }
+    const { machineId } = (await (await context.json('/v1/machines/registrations/approve', { userCode }, { Cookie: cookie })).json()) as { machineId: string }
+    const body = JSON.stringify({
+      timestampMs: context.now(),
+      version: '0.2.0',
+      platform: 'darwin',
+      clients: [{ clientId, name: 'Cotta Desktop on mac', fingerprint: 'SHA256:c', approvedAtMs: 1, revokedAtMs: null }],
+    })
+    const beat = async () =>
+      (await (
+        await context.app.request(`https://cloud.test/v1/machines/${machineId}/heartbeat`, {
+          method: 'POST',
+          headers: { [MACHINE_HEARTBEAT_SIGNATURE_HEADER]: signed(key.privateKey, machineHeartbeatMessage(machineId, createHash('sha256').update(body).digest('hex'))) },
+          body,
+        })
+      ).json()) as { revokeClients?: string[] }
+    expect(await beat()).not.toHaveProperty('revokeClients')
+
+    const apps = (await (await context.app.request('https://cloud.test/v1/auth/apps', { headers: { Cookie: cookie } })).json()) as { apps: Array<{ id: string; clientId: string | null }> }
+    expect(apps.apps.map((app) => app.clientId)).toEqual([clientId, clientId, null])
+    const revoke = await context.app.request(`https://cloud.test/v1/auth/apps/${apps.apps[0]?.id}/revoke`, { method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' } })
+    expect(await revoke.json()).toEqual({ ok: true, clientRevoked: true })
+    // Every sign-in of that key ends; another app's does not.
+    expect((await context.app.request('https://cloud.test/v1/machines', bearer(token))).status).toBe(401)
+    expect((await context.app.request('https://cloud.test/v1/machines', bearer(again))).status).toBe(401)
+    expect((await context.app.request('https://cloud.test/v1/machines', bearer(keyless))).status).toBe(200)
+    expect((await beat()).revokeClients).toEqual([clientId])
   })
 })
 

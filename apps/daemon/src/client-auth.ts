@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { clientAuthMessageText } from '@cotta/shared'
+import { type AuthClient, clientAuthMessageText } from '@cotta/shared'
 import type { Hono } from 'hono'
 import { z } from 'zod'
 import type { MachineIdentity } from './machine-identity.js'
@@ -33,6 +33,8 @@ export function isClientAuthPublicPath(path: string): boolean {
 export class ClientAuthenticator {
   private readonly challenges = new Map<string, { clientId: string; expiresAtMs: number }>()
   private readonly sessions = new Map<string, { clientId: string; expiresAtMs: number }>()
+  /** Called after a client is revoked here, so the cloud hears of it without waiting for the next heartbeat. */
+  clientsChanged: () => void = () => {}
 
   constructor(
     private readonly store: TrustedClientStore,
@@ -117,6 +119,33 @@ export class ClientAuthenticator {
       const challenge = this.challenge(parsed.data.clientId)
       if (!challenge) return c.json({ error: 'client_not_trusted' }, 403)
       return c.json({ ...challenge, machine })
+    })
+
+    // Machine API v2: this machine's authorization view, for a trusted client (Desktop) to show and revoke from.
+    app.get('/api/v2/auth/clients', (c) => {
+      const current = this.authenticate(bearerToken(c.req.header('Authorization')) ?? '')?.clientId
+      const clients: AuthClient[] = this.store.list({ includeRevoked: true }).map((client) => ({
+        clientId: client.clientId,
+        name: client.name,
+        fingerprint: client.fingerprint,
+        approvalMethod: client.approvalMethod,
+        approvedAtMs: client.approvedAtMs,
+        revokedAtMs: client.revokedAtMs,
+        current: client.clientId === current,
+      }))
+      return c.json({ clients })
+    })
+
+    // Permanent: the same key can never be trusted again (pairing refuses it); a new key must pair.
+    app.delete('/api/v2/auth/clients/:clientId', (c) => {
+      const clientId = c.req.param('clientId')
+      if (!this.store.client(clientId)) return c.json({ error: 'client_not_found' }, 404)
+      const [revoked] = this.store.revokeIds([clientId])
+      if (revoked) {
+        console.log(`Client revoked: ${revoked.name} (${revoked.clientId.slice(0, 12)})`)
+        this.clientsChanged()
+      }
+      return c.json({ ok: true })
     })
 
     app.post('/api/clients/session', async (c) => {

@@ -98,6 +98,27 @@ describe('cloud heartbeat', () => {
     expect(await sendHeartbeat({ identity, record, version: '0.2.0', fetch: (async () => Promise.reject(new Error('offline'))) as typeof fetch })).toBe(0)
   })
 
+  it('reports its clients and carries out the revocations the cloud sends back', async () => {
+    const { identity } = await identityFixture()
+    const record = { machineId: 'm_1', cloudUrl: 'http://cloud.test', registeredAtMs: 0 }
+    const client = { clientId: 'a'.repeat(43), name: 'Desktop', fingerprint: 'SHA256:a', approvedAtMs: 1, revokedAtMs: null }
+    const bodies: unknown[] = []
+    const reply = (body: unknown) =>
+      (async (_url: string, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body)))
+        return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }) as unknown as typeof fetch
+    const revoked: string[][] = []
+    const clients = { list: () => [client], revoke: (ids: readonly string[]) => void revoked.push([...ids]) }
+
+    await sendHeartbeat({ identity, record, version: '0.2.0', clients, fetch: reply({ ok: true, serverTimeMs: 1 }) })
+    await sendHeartbeat({ identity, record, version: '0.2.0', clients, fetch: reply({ ok: true, serverTimeMs: 1, revokeClients: [client.clientId] }) })
+    // A malformed reply is ignored, not half-applied.
+    await sendHeartbeat({ identity, record, version: '0.2.0', clients, fetch: reply({ ok: true, serverTimeMs: 1, revokeClients: ['short'] }) })
+    expect(bodies[0]).toMatchObject({ clients: [client] })
+    expect(revoked).toEqual([[client.clientId]])
+  })
+
   it('starts once registered and logs only transitions between reachable and unreachable', async () => {
     const { identity } = await identityFixture()
     let record: { machineId: string; cloudUrl: string; registeredAtMs: number } | null = null

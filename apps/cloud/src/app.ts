@@ -4,14 +4,17 @@ import {
   appLoginQuerySchema,
   CLOUD_SIGNATURE_MAX_SKEW_MS,
   type CloudMachine,
+  clientIdSchema,
   isLoopbackCallback,
   MACHINE_HEARTBEAT_SIGNATURE_HEADER,
   MACHINE_ONLINE_WINDOW_MS,
+  type MachineClient,
   machineAddressSchema,
   machineHeartbeatMessage,
   machineHeartbeatRequestSchema,
   machineRegistrationMessage,
   machineRegistrationRequestSchema,
+  type ReportedClient,
 } from '@cotta/shared/cloud-protocol'
 import { type Context, Hono, type Next } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
@@ -167,6 +170,42 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     await next()
   }
 
+  /** Asks one machine (or, with null, every machine of the account) to stop trusting a client; repeated asks are one. */
+  async function revokeClient(accountId: string, clientId: string, machineId: string | null): Promise<void> {
+    await db
+      .prepare(
+        `INSERT INTO client_revocations (account_id, client_id, machine_id, created_at_ms)
+         SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM client_revocations WHERE account_id = ? AND client_id = ? AND machine_id IS ?)`,
+      )
+      .bind(accountId, clientId, machineId, now(), accountId, clientId, machineId)
+      .run()
+  }
+
+  /** Revocations that apply to a machine: its own and the account-wide ones. */
+  async function revokedClientIds(accountId: string, machineId: string): Promise<Set<string>> {
+    const { results } = await db
+      .prepare('SELECT DISTINCT client_id FROM client_revocations WHERE account_id = ? AND (machine_id IS NULL OR machine_id = ?)')
+      .bind(accountId, machineId)
+      .all<{ client_id: string }>()
+    return new Set(results.map((row) => row.client_id))
+  }
+
+  /** Keeps what the machine reported, rewriting it only when it changed (D1 binds at most 100 values a statement). */
+  async function storeReportedClients(machineId: string, clients: readonly ReportedClient[], previousDigest: string | null): Promise<void> {
+    const digest = await sha256Hex(JSON.stringify(clients))
+    if (digest === previousDigest) return
+    await db.prepare('DELETE FROM machine_clients WHERE machine_id = ?').bind(machineId).run()
+    const ROWS_PER_STATEMENT = 16
+    for (let start = 0; start < clients.length; start += ROWS_PER_STATEMENT) {
+      const chunk = clients.slice(start, start + ROWS_PER_STATEMENT)
+      await db
+        .prepare(`INSERT OR REPLACE INTO machine_clients (machine_id, client_id, name, fingerprint, approved_at_ms, revoked_at_ms) VALUES ${chunk.map(() => '(?, ?, ?, ?, ?, ?)').join(', ')}`)
+        .bind(...chunk.flatMap((client) => [machineId, client.clientId, client.name, client.fingerprint, client.approvedAtMs, client.revokedAtMs]))
+        .run()
+    }
+    await db.prepare('UPDATE machines SET clients_digest = ? WHERE machine_id = ?').bind(digest, machineId).run()
+  }
+
   app.onError((error, c) => {
     console.error('cloud: request failed', error)
     return c.json({ error: 'internal_server_error' }, 500)
@@ -283,10 +322,10 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     await db.prepare('DELETE FROM account_sessions WHERE expires_at_ms <= ?').bind(current).run()
     await db
       .prepare(
-        `INSERT INTO account_sessions (token_hash, account_id, created_at_ms, expires_at_ms, kind, session_id, client_name, last_used_at_ms)
-         VALUES (?, ?, ?, ?, 'app', ?, ?, ?)`,
+        `INSERT INTO account_sessions (token_hash, account_id, created_at_ms, expires_at_ms, kind, session_id, client_name, last_used_at_ms, client_id)
+         VALUES (?, ?, ?, ?, 'app', ?, ?, ?, ?)`,
       )
-      .bind(await sha256Hex(token), row.account_id, current, current + APP_SESSION_TTL_MS, `app_${randomToken(12)}`, parsed.data.name, current)
+      .bind(await sha256Hex(token), row.account_id, current, current + APP_SESSION_TTL_MS, `app_${randomToken(12)}`, parsed.data.name, current, parsed.data.clientId ?? null)
       .run()
     return c.json({ token, expiresAtMs: current + APP_SESSION_TTL_MS, account: { githubLogin: row.github_login } })
   })
@@ -297,14 +336,15 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     const account = c.get('account')
     const { results } = await db
       .prepare(
-        `SELECT session_id, client_name, created_at_ms, last_used_at_ms, token_hash FROM account_sessions
+        `SELECT session_id, client_name, client_id, created_at_ms, last_used_at_ms, token_hash FROM account_sessions
          WHERE account_id = ? AND kind = 'app' AND expires_at_ms > ? ORDER BY created_at_ms`,
       )
       .bind(account.accountId, now())
-      .all<{ session_id: string; client_name: string | null; created_at_ms: number; last_used_at_ms: number | null; token_hash: string }>()
+      .all<{ session_id: string; client_name: string | null; client_id: string | null; created_at_ms: number; last_used_at_ms: number | null; token_hash: string }>()
     const apps: AppSession[] = results.map((row) => ({
       id: row.session_id,
       name: row.client_name ?? 'App',
+      clientId: row.client_id,
       createdAtMs: row.created_at_ms,
       lastUsedAtMs: row.last_used_at_ms,
       current: row.token_hash === account.tokenHash,
@@ -312,9 +352,27 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     return c.json({ apps })
   })
 
+  // Signs the app out of the account; machines keep trusting its key (a separate authorization, see /revoke).
   app.delete('/v1/auth/apps/:id', requireAccount, async (c) => {
     const removed = await db.prepare("DELETE FROM account_sessions WHERE session_id = ? AND account_id = ? AND kind = 'app'").bind(c.req.param('id'), c.get('account').accountId).run()
     return removed.meta.changes ? c.json({ ok: true }) : c.json({ error: 'app_not_found' }, 404)
+  })
+
+  // Revokes the app everywhere: signs it out, and has every machine of the account stop trusting its key.
+  app.post('/v1/auth/apps/:id/revoke', requireAccount, async (c) => {
+    const accountId = c.get('account').accountId
+    const session = await db
+      .prepare("SELECT client_id FROM account_sessions WHERE session_id = ? AND account_id = ? AND kind = 'app'")
+      .bind(c.req.param('id'), accountId)
+      .first<{ client_id: string | null }>()
+    if (!session) return c.json({ error: 'app_not_found' }, 404)
+    if (session.client_id) await revokeClient(accountId, session.client_id, null)
+    // Every session of the same key: an app signed in more than once is still one app.
+    await db
+      .prepare(`DELETE FROM account_sessions WHERE account_id = ? AND kind = 'app' AND (session_id = ?${session.client_id ? ' OR client_id = ?' : ''})`)
+      .bind(accountId, c.req.param('id'), ...(session.client_id ? [session.client_id] : []))
+      .run()
+    return c.json({ ok: true, clientRevoked: Boolean(session.client_id) })
   })
 
   app.get('/v1/auth/session', async (c) => {
@@ -424,7 +482,10 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     const machineId = c.req.param('machineId')
     const body = await c.req.text()
     const signature = c.req.header(MACHINE_HEARTBEAT_SIGNATURE_HEADER) ?? ''
-    const machine = await db.prepare('SELECT public_key, account_id FROM machines WHERE machine_id = ?').bind(machineId).first<{ public_key: string; account_id: string }>()
+    const machine = await db
+      .prepare('SELECT public_key, account_id, clients_digest FROM machines WHERE machine_id = ?')
+      .bind(machineId)
+      .first<{ public_key: string; account_id: string; clients_digest: string | null }>()
     if (!machine) return c.json({ error: 'machine_not_registered' }, 404)
     if (!(await verifyEd25519(machine.public_key, machineHeartbeatMessage(machineId, await sha256Hex(body)), signature))) return c.json({ error: 'invalid_signature' }, 401)
     let json: unknown = null
@@ -440,7 +501,13 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       .prepare('UPDATE machines SET last_seen_at_ms = ?, version = ?, platform = ?, addresses_json = ? WHERE machine_id = ?')
       .bind(current, parsed.data.version, parsed.data.platform, parsed.data.addresses?.length ? JSON.stringify(parsed.data.addresses) : null, machineId)
       .run()
-    return c.json({ ok: true, serverTimeMs: current })
+    // A daemon from before Cloud P1 reports no clients, and could not act on revocations: it gets none.
+    const clients = parsed.data.clients
+    if (!clients) return c.json({ ok: true, serverTimeMs: current })
+    await storeReportedClients(machineId, clients, machine.clients_digest)
+    const revoked = await revokedClientIds(machine.account_id, machineId)
+    const revokeClients = clients.filter((client) => client.revokedAtMs === null && revoked.has(client.clientId)).map((client) => client.clientId)
+    return c.json({ ok: true, serverTimeMs: current, ...(revokeClients.length ? { revokeClients } : {}) })
   })
 
   // ---- Machine directory (the account's view; the cloud can remove a machine, never grant access to one) ----
@@ -474,6 +541,49 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       })),
     )
     return c.json({ machines })
+  })
+
+  // A machine's authorization view: the clients it last reported, and which of them are being revoked.
+  app.get('/v1/machines/:machineId/clients', requireAccount, async (c) => {
+    const accountId = c.get('account').accountId
+    const machineId = c.req.param('machineId') as string
+    const machine = await db.prepare('SELECT clients_digest FROM machines WHERE machine_id = ? AND account_id = ?').bind(machineId, accountId).first<{ clients_digest: string | null }>()
+    if (!machine) return c.json({ error: 'machine_not_found' }, 404)
+    const { results } = await db
+      .prepare('SELECT client_id, name, fingerprint, approved_at_ms, revoked_at_ms FROM machine_clients WHERE machine_id = ? ORDER BY approved_at_ms')
+      .bind(machineId)
+      .all<{ client_id: string; name: string; fingerprint: string; approved_at_ms: number; revoked_at_ms: number | null }>()
+    const revoked = await revokedClientIds(accountId, machineId)
+    const clients: MachineClient[] = results.map((row) => ({
+      clientId: row.client_id,
+      name: row.name,
+      fingerprint: row.fingerprint,
+      approvedAtMs: row.approved_at_ms,
+      revokedAtMs: row.revoked_at_ms,
+      revocationPending: row.revoked_at_ms === null && revoked.has(row.client_id),
+    }))
+    // `reported` false: the machine runs a daemon that does not report its clients (or has not since registering).
+    return c.json({ reported: machine.clients_digest !== null, clients })
+  })
+
+  // Has one machine stop trusting a client, at its next heartbeat.
+  app.post('/v1/machines/:machineId/clients/:clientId/revoke', requireAccount, async (c) => {
+    const accountId = c.get('account').accountId
+    const clientId = clientIdSchema.safeParse(c.req.param('clientId'))
+    if (!clientId.success) return c.json({ error: 'invalid_client_id' }, 400)
+    const machineId = c.req.param('machineId') as string
+    const machine = await db.prepare('SELECT 1 AS found FROM machines WHERE machine_id = ? AND account_id = ?').bind(machineId, accountId).first()
+    if (!machine) return c.json({ error: 'machine_not_found' }, 404)
+    await revokeClient(accountId, clientId.data, machineId)
+    return c.json({ ok: true })
+  })
+
+  // Has every machine of the account stop trusting a client (one that may no longer be signed in).
+  app.post('/v1/clients/:clientId/revoke', requireAccount, async (c) => {
+    const clientId = clientIdSchema.safeParse(c.req.param('clientId'))
+    if (!clientId.success) return c.json({ error: 'invalid_client_id' }, 400)
+    await revokeClient(c.get('account').accountId, clientId.data, null)
+    return c.json({ ok: true })
   })
 
   app.delete('/v1/machines/:machineId', requireAccount, async (c) => {

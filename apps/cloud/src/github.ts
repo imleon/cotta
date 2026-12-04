@@ -1,3 +1,5 @@
+import { compareVersions } from '@cotta/shared/cloud-protocol'
+
 // Cotta's own GitHub OAuth App (identity only, no scopes) — the same app the daemon's device-flow login uses.
 // A deployment may name its own app (GITHUB_CLIENT_ID); browser sign-in also needs that app's secret.
 export const GITHUB_CLIENT_ID = 'Ov23liMLUPsdQ154njI3'
@@ -89,3 +91,38 @@ export function createGitHubClient(options: { clientId?: string; clientSecret?: 
     },
   }
 }
+
+const RELEASE_FOUND_TTL_MS = 10 * 60 * 1000
+const RELEASE_FAILED_TTL_MS = 5 * 60 * 1000
+
+/**
+ * The newest Cotta release on GitHub (pre-releases included, drafts not), without the `v`; null when GitHub cannot be
+ * reached. Same rule as Desktop's machine version. Kept per Worker isolate for ten minutes (five after a failure), so
+ * the directory costs GitHub at most a few calls an hour.
+ */
+export function latestReleaseLookup(repository: string, options: { fetch?: typeof fetch; now?: () => number } = {}): () => Promise<string | null> {
+  const fetchImpl = options.fetch ?? fetch
+  const now = options.now ?? Date.now
+  let cached: { version: string | null; until: number } | null = null
+  return async () => {
+    if (cached && now() < cached.until) return cached.version
+    let version: string | null = null
+    try {
+      const response = await fetchImpl(`https://api.github.com/repos/${repository}/releases?per_page=20`, {
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'cotta-cloud' },
+        signal: AbortSignal.timeout(5_000),
+      })
+      const releases = response.ok ? ((await response.json()) as unknown) : null
+      for (const release of Array.isArray(releases) ? (releases as { tag_name?: unknown; draft?: unknown }[]) : []) {
+        const match = typeof release?.tag_name === 'string' && release.draft !== true ? /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)$/.exec(release.tag_name) : null
+        if (match?.[1] && (!version || compareVersions(match[1], version) > 0)) version = match[1]
+      }
+    } catch {
+      version = null
+    }
+    cached = { version, until: now() + (version ? RELEASE_FOUND_TTL_MS : RELEASE_FAILED_TTL_MS) }
+    return version
+  }
+}
+
+export const latestCottaRelease = latestReleaseLookup('imleon/cotta')

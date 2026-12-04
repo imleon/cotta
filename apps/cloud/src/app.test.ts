@@ -29,11 +29,11 @@ function fakeGitHub(user = { id: 42, login: 'octo' }) {
   return { github, polls }
 }
 
-function setup(user?: { id: number; login: string }) {
+function setup(user?: { id: number; login: string }, latestVersion?: () => Promise<string | null>) {
   let now = 1_000_000
   const db = testDatabase()
   const { github, polls } = fakeGitHub(user)
-  const app = createCloudApp({ db, github, now: () => now })
+  const app = createCloudApp({ db, github, now: () => now, latestVersion })
   const json = (path: string, body: unknown, headers: Record<string, string> = {}) =>
     app.request(`https://cloud.test${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) })
   return {
@@ -141,7 +141,18 @@ describe('machine registration', () => {
     expect(await (await context.json(`/v1/machines/registrations/${registration.registrationId}/poll`, {})).json()).toEqual({ status: 'approved', machineId })
     const machines = (await (await context.app.request('https://cloud.test/v1/machines', { headers: { Cookie: cookie } })).json()) as { machines: unknown[] }
     expect(machines.machines).toEqual([
-      { machineId, name: 'mac-mini', platform: 'darwin', fingerprint: key.fingerprint, version: null, registeredAtMs: context.now(), lastSeenAtMs: null, online: false, addresses: [] },
+      {
+        machineId,
+        name: 'mac-mini',
+        platform: 'darwin',
+        fingerprint: key.fingerprint,
+        version: null,
+        registeredAtMs: context.now(),
+        lastSeenAtMs: null,
+        online: false,
+        addresses: [],
+        updateAvailable: false,
+      },
     ])
   })
 
@@ -193,8 +204,8 @@ describe('machine registration', () => {
 })
 
 describe('heartbeat and directory', () => {
-  async function registeredMachine() {
-    const context = setup()
+  async function registeredMachine(latestVersion?: () => Promise<string | null>) {
+    const context = setup(undefined, latestVersion)
     const cookie = await signIn(context)
     const { response, key } = await register(context)
     const { userCode } = (await response.json()) as { userCode: string }
@@ -302,6 +313,33 @@ describe('heartbeat and directory', () => {
 
     const plain = JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'linux', addresses: [{ ...address, url: 'http://100.84.24.84:3443' }] })
     expect((await heartbeat(plain)).status).toBe(400)
+  })
+
+  it('renames a machine for its owner only', async () => {
+    const { context, cookie, machineId } = await registeredMachine()
+    const rename = (name: unknown, headers: Record<string, string> = { Cookie: cookie }) =>
+      context.app.request(`https://cloud.test/v1/machines/${machineId}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ name }) })
+    expect(await (await rename('  studio  ')).json()).toEqual({ ok: true, name: 'studio' })
+    expect((await rename('')).status).toBe(400)
+    expect((await rename('x'.repeat(200))).status).toBe(400)
+    expect((await rename('other', { Cookie: await setupOtherAccount(context) })).status).toBe(404)
+    const listed = (await (await context.app.request('https://cloud.test/v1/machines', { headers: { Cookie: cookie } })).json()) as { machines: Array<{ name: string }> }
+    expect(listed.machines[0]?.name).toBe('studio')
+  })
+
+  it('marks machines whose daemon is older than the newest release, and none when that is unknown', async () => {
+    let latest: string | null = '0.2.0-alpha.21'
+    const { context, cookie, heartbeat } = await registeredMachine(async () => latest)
+    const list = async () =>
+      (await (await context.app.request('https://cloud.test/v1/machines', { headers: { Cookie: cookie } })).json()) as { latestVersion: string | null; machines: Array<{ updateAvailable: boolean }> }
+    // Never reported a version yet.
+    expect(await list()).toMatchObject({ latestVersion: '0.2.0-alpha.21', machines: [{ updateAvailable: false }] })
+    await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0-alpha.20', platform: 'darwin' }))
+    expect((await list()).machines[0]?.updateAvailable).toBe(true)
+    await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0-alpha.21', platform: 'darwin' }))
+    expect((await list()).machines[0]?.updateAvailable).toBe(false)
+    latest = null
+    expect(await list()).toMatchObject({ latestVersion: null, machines: [{ updateAvailable: false }] })
   })
 
   it('lets the owner remove a machine, after which its heartbeats are refused', async () => {

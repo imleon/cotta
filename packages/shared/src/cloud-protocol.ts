@@ -115,8 +115,34 @@ export const cloudMachineSchema = z.object({
   online: z.boolean(),
   /** From the machine's latest heartbeat; empty when it has no direct listener. */
   addresses: z.array(machineAddressSchema).default([]),
+  /** Its daemon is older than the newest Cotta release (a hint: updating is done from a client, never by the cloud). */
+  updateAvailable: z.boolean().default(false),
 })
 export type CloudMachine = z.infer<typeof cloudMachineSchema>
+
+/** Release versions in order (`0.2.0-alpha.6` < `0.2.0-alpha.7` < `0.2.0`); negative when `a` is older. */
+export function compareVersions(a: string, b: string): number {
+  const parse = (version: string) => {
+    const [core = '', pre] = version.split('-', 2)
+    return { core: core.split('.').map(Number), pre: pre?.split('.') ?? null }
+  }
+  const left = parse(a)
+  const right = parse(b)
+  for (let index = 0; index < 3; index += 1) {
+    const difference = (left.core[index] ?? 0) - (right.core[index] ?? 0)
+    if (difference) return difference
+  }
+  if (!left.pre || !right.pre) return left.pre ? -1 : right.pre ? 1 : 0
+  for (let index = 0; index < Math.max(left.pre.length, right.pre.length); index += 1) {
+    const x = left.pre[index]
+    const y = right.pre[index]
+    if (x === undefined || y === undefined) return x === undefined ? -1 : 1
+    const numeric = /^\d+$/.test(x) && /^\d+$/.test(y)
+    const difference = numeric ? Number(x) - Number(y) : x.localeCompare(y)
+    if (difference) return difference
+  }
+  return 0
+}
 
 /** A client in a machine's authorization view on the web: as the machine last reported it, and any revocation still on its way. */
 export const machineClientSchema = reportedClientSchema.extend({ revocationPending: z.boolean() })
@@ -161,6 +187,8 @@ export const appSessionSchema = z.object({
   current: z.boolean(),
 })
 export type AppSession = z.infer<typeof appSessionSchema>
+
+export const machineRenameRequestSchema = z.strictObject({ name: machineName })
 
 /** A loopback `http://127.0.0.1:<port>/callback` (or `[::1]`), the only place an app login may return to. */
 export function isLoopbackCallback(value: string): boolean {

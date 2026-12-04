@@ -1,5 +1,5 @@
 import { createCloudApp, type Database } from './app.js'
-import { createGitHubClient } from './github.js'
+import { createGitHubClient, latestCottaRelease } from './github.js'
 
 type WorkerEnv = {
   DB: D1Database
@@ -15,6 +15,6 @@ export default {
     // Static pages (the interim activation page) are served by the assets binding before the Worker runs; everything
     // that reaches here is API.
     const github = createGitHubClient({ clientId: env.GITHUB_CLIENT_ID, clientSecret: env.GITHUB_CLIENT_SECRET })
-    return createCloudApp({ db: env.DB as unknown as Database, github }).fetch(request, env, context)
+    return createCloudApp({ db: env.DB as unknown as Database, github, latestVersion: latestCottaRelease }).fetch(request, env, context)
   },
 } satisfies ExportedHandler<WorkerEnv>

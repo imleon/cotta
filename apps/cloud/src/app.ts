@@ -5,6 +5,7 @@ import {
   CLOUD_SIGNATURE_MAX_SKEW_MS,
   type CloudMachine,
   clientIdSchema,
+  compareVersions,
   isLoopbackCallback,
   MACHINE_HEARTBEAT_SIGNATURE_HEADER,
   MACHINE_ONLINE_WINDOW_MS,
@@ -14,6 +15,7 @@ import {
   machineHeartbeatRequestSchema,
   machineRegistrationMessage,
   machineRegistrationRequestSchema,
+  machineRenameRequestSchema,
   type ReportedClient,
 } from '@cotta/shared/cloud-protocol'
 import { type Context, Hono, type Next } from 'hono'
@@ -99,7 +101,13 @@ function callbackUrl(c: Context): string {
 type Account = { accountId: string; githubId: number; githubLogin: string; tokenHash: string }
 type Env = { Variables: { account: Account } }
 
-export type CloudAppOptions = { db: Database; github: GitHubClient; now?: () => number }
+export type CloudAppOptions = {
+  db: Database
+  github: GitHubClient
+  now?: () => number
+  /** The newest Cotta release (without the `v`), for the directory's update hint; null when unknown. */
+  latestVersion?: () => Promise<string | null>
+}
 
 const loginPollSchema = z.strictObject({ flowId: z.string().min(1).max(128) })
 const approveSchema = z.strictObject({ userCode: z.string().min(1).max(32) })
@@ -514,6 +522,8 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
 
   app.get('/v1/machines', requireAccount, async (c) => {
     const current = now()
+    // The hint is best effort: GitHub unreachable leaves every machine without one.
+    const latest = (await options.latestVersion?.().catch(() => null)) ?? null
     const { results } = await db
       .prepare('SELECT machine_id, name, platform, public_key, version, registered_at_ms, last_seen_at_ms, addresses_json FROM machines WHERE account_id = ? ORDER BY registered_at_ms')
       .bind(c.get('account').accountId)
@@ -538,9 +548,18 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
         lastSeenAtMs: row.last_seen_at_ms,
         online: row.last_seen_at_ms !== null && current - row.last_seen_at_ms < MACHINE_ONLINE_WINDOW_MS,
         addresses: row.addresses_json ? z.array(machineAddressSchema).catch([]).parse(JSON.parse(row.addresses_json)) : [],
+        updateAvailable: Boolean(latest && row.version && compareVersions(row.version, latest) < 0),
       })),
     )
-    return c.json({ machines })
+    return c.json({ machines, latestVersion: latest })
+  })
+
+  // The name the account shows (and Desktop, from the directory); the machine itself is not told.
+  app.patch('/v1/machines/:machineId', requireAccount, async (c) => {
+    const parsed = machineRenameRequestSchema.safeParse(await c.req.json().catch(() => null))
+    if (!parsed.success) return c.json({ error: 'invalid_name' }, 400)
+    const renamed = await db.prepare('UPDATE machines SET name = ? WHERE machine_id = ? AND account_id = ?').bind(parsed.data.name, c.req.param('machineId'), c.get('account').accountId).run()
+    return renamed.meta.changes ? c.json({ ok: true, name: parsed.data.name }) : c.json({ error: 'machine_not_found' }, 404)
   })
 
   // A machine's authorization view: the clients it last reported, and which of them are being revoked.

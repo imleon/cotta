@@ -85,8 +85,8 @@ function assertPrivateDirectory(directory: string): void {
 }
 
 /**
- * Removes the logs of shims that are gone (their socket is): one killed, or one this daemon exited too soon to clean up
- * after; and a terminal's record of itself (`.json`) with them.
+ * Removes what shims that are gone (their socket is) left beside it: the log of one killed, or of one this daemon
+ * exited too soon to clean up after; a killed one's spooled output; and a terminal's record of itself (`.json`).
  */
 export function removeStaleShimLogs(directory = shimSocketDirectory()): void {
   let names: string[]
@@ -96,7 +96,7 @@ export function removeStaleShimLogs(directory = shimSocketDirectory()): void {
     return
   }
   for (const name of names) {
-    const socket = name.replace(/\.(log|err|json)$/, '')
+    const socket = name.replace(/\.(log|err|json|spool)$/, '')
     if (socket !== name && socket.endsWith('.sock') && !names.includes(socket)) rmSync(join(directory, name), { force: true })
   }
 }
@@ -238,6 +238,12 @@ export class ShimChild extends EventEmitter implements ClaudeChild {
       if (retry && (error.code === 'ENOENT' || error.code === 'ECONNREFUSED') && Date.now() - startedAt < CONNECT_TIMEOUT_MS) {
         setTimeout(() => this.connect(startedAt, retry), CONNECT_RETRY_MS)
         return
+      }
+      // Nothing listens: the shim was killed (SIGKILL, out of memory) and left its socket and spool, which nobody else
+      // removes. Its log goes with the failure's cleanup.
+      if (error.code === 'ECONNREFUSED') {
+        rmSync(this.socketPath, { force: true })
+        rmSync(`${this.socketPath}.spool`, { force: true })
       }
       this.fail(`Unable to reach cotta-shim at ${this.socketPath}: ${error.message}`)
     })

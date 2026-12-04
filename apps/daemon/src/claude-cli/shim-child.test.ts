@@ -1,5 +1,5 @@
-import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -176,6 +176,24 @@ describe.skipIf(!shim)('ShimChild', { timeout: 20_000 }, () => {
     expect(error.message).toContain('Unable to reach cotta-shim')
   })
 
+  it('clears away what a killed shim left (its socket, spool and log) when attaching finds nothing listening', async () => {
+    const socketPath = join(directory, 'killed.sock')
+    // A listener killed outright leaves its socket file, as a shim killed with SIGKILL or for memory does.
+    const listener = spawn(process.execPath, ['-e', `require('node:net').createServer().listen(${JSON.stringify(socketPath)})`], { stdio: 'ignore' })
+    await vi.waitFor(() => expect(existsSync(socketPath)).toBe(true))
+    listener.kill('SIGKILL')
+    await new Promise((resolve) => listener.once('exit', resolve))
+    writeFileSync(`${socketPath}.spool`, 'unacknowledged output')
+    writeFileSync(`${socketPath}.log`, 'started')
+
+    const child = new ShimChild({ attach: socketPath })
+    const error = await new Promise<Error>((resolve) => child.once('error', resolve))
+    expect(error.message).toContain('Unable to reach cotta-shim')
+    expect(existsSync(socketPath)).toBe(false)
+    expect(existsSync(`${socketPath}.spool`)).toBe(false)
+    await vi.waitFor(() => expect(existsSync(`${socketPath}.log`)).toBe(false), { timeout: 3_000 })
+  }, 20_000)
+
   it('ends when signalled before the shim has answered (the signal goes to the shim itself)', async () => {
     const child = start()
     child.stdout.resume()
@@ -227,6 +245,7 @@ describe.skipIf(!shim)('ShimChild', { timeout: 20_000 }, () => {
     mkdirSync(shims)
     writeFileSync(join(shims, 'gone.sock.log'), '')
     writeFileSync(join(shims, 'gone.sock.err'), '')
+    writeFileSync(join(shims, 'gone.sock.spool'), '')
     writeFileSync(join(shims, 'live.sock'), '')
     writeFileSync(join(shims, 'live.sock.log'), '')
     removeStaleShimLogs(shims)

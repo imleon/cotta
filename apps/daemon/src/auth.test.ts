@@ -13,28 +13,22 @@ function app() {
   const auth = createAuth({ clientAuthenticator: authenticator })
   const hono = new Hono()
   hono.use('*', auth.middleware)
-  auth.registerRoutes(hono)
-  hono.get('/api/projects', (c) => c.json({ ok: true }))
-  hono.get('/api/health', (c) => c.json({ ok: true }))
+  hono.get('/api/v2/projects', (c) => c.json({ ok: true }))
+  hono.get('/api/v2/machine/health', (c) => c.json({ ok: true }))
   return { hono, auth }
 }
 
 describe('trusted-client auth', () => {
   it('lets a trusted client through and refuses everything else', async () => {
     const { hono } = app()
-    expect((await hono.request('/api/projects')).status).toBe(401)
-    expect((await hono.request('/api/projects', { headers: { Authorization: `Bearer ${'b'.repeat(32)}` } })).status).toBe(401)
-    expect((await hono.request('/api/projects', { headers: { Authorization: `Bearer ${'a'.repeat(32)}` } })).status).toBe(200)
+    expect((await hono.request('/api/v2/projects')).status).toBe(401)
+    expect((await hono.request('/api/v2/projects', { headers: { Authorization: `Bearer ${'b'.repeat(32)}` } })).status).toBe(401)
+    expect((await hono.request('/api/v2/projects', { headers: { Authorization: `Bearer ${'a'.repeat(32)}` } })).status).toBe(200)
   })
 
-  it('keeps health and the session check public', async () => {
+  it('keeps health public', async () => {
     const { hono } = app()
-    expect((await hono.request('/api/health')).status).toBe(200)
-    expect(await (await hono.request('/api/auth/session')).json()).toEqual({ authenticated: false })
-    expect(await (await hono.request('/api/auth/session', { headers: { Authorization: `Bearer ${'a'.repeat(32)}` } })).json()).toEqual({
-      authenticated: true,
-      client: { clientId: 'c1', name: 'Test Mac' },
-    })
+    expect((await hono.request('/api/v2/machine/health')).status).toBe(200)
   })
 
   it('answers whether a header carries a trusted client', () => {

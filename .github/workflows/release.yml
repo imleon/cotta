@@ -49,18 +49,18 @@ jobs:
             dist-release/*.tar.gz
             dist-release/*.tar.gz.sha256
 
-  # Cotta.dmg for Apple Silicon, signed with the maintainer's self-signed certificate (stage 4, E7). The same
+  # Cotta.app for Apple Silicon (apps/desktop-rs), signed with the maintainer's self-signed certificate. The same
   # certificate as local builds: the Keychain item holding the app's client key only opens for that signer.
   # Secrets: MAC_SIGNING_P12 (base64 of the exported certificate and private key), MAC_SIGNING_PASSWORD.
-  desktop:
+  # Its dmg is for a first install; its zip and sha256 are what the app downloads to update itself.
+  desktop-rs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
+          workspaces: apps/desktop-rs
       - name: Import the signing certificate into a temporary keychain
         env:
           P12: ${{ secrets.MAC_SIGNING_P12 }}
@@ -81,48 +81,6 @@ jobs:
           # A self-signed certificate is not a valid signing identity until trusted for code signing.
           security find-certificate -c "Cotta Local Signing" -p "$keychain" > "$RUNNER_TEMP/signing.pem"
           sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/signing.pem"
-          security find-identity -v -p codesigning "$keychain"
-      - run: npm run package --workspace @cotta/desktop
-      - name: Check the signature
-        run: |
-          codesign --verify --deep --strict apps/desktop/release/mac-arm64/Cotta.app
-          codesign -dvv apps/desktop/release/mac-arm64/Cotta.app 2>&1 | grep -E '^(Identifier|Authority)='
-      - uses: actions/upload-artifact@v7
-        with:
-          name: desktop-darwin-arm64
-          path: apps/desktop/release/*.dmg
-      - name: Remove the temporary keychain
-        if: always()
-        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
-
-  # The Rust app (apps/desktop-rs), signed like the Electron one, as a workflow artifact to try; it is not attached to
-  # releases until it replaces the Electron app. Its zip and sha256 are what the app downloads to update itself.
-  desktop-rs:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop-rs
-      - name: Import the signing certificate into a temporary keychain
-        env:
-          P12: ${{ secrets.MAC_SIGNING_P12 }}
-          P12_PASSWORD: ${{ secrets.MAC_SIGNING_PASSWORD }}
-        run: |
-          if [ -z "$P12" ]; then echo "::error::Set the MAC_SIGNING_P12 and MAC_SIGNING_PASSWORD secrets (see the desktop job)."; exit 1; fi
-          keychain="$RUNNER_TEMP/signing.keychain-db"
-          keychain_password=$(openssl rand -hex 24)
-          security create-keychain -p "$keychain_password" "$keychain"
-          security set-keychain-settings -lut 3600 "$keychain"
-          security unlock-keychain -p "$keychain_password" "$keychain"
-          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
-          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
-          rm -f "$RUNNER_TEMP/signing.p12"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-          security find-certificate -c "Cotta Local Signing" -p "$keychain" > "$RUNNER_TEMP/signing.pem"
-          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/signing.pem"
       - run: apps/desktop-rs/scripts/package.sh
         env:
           # A run by hand is for trying and for the test Mac (desktop-e2e.yml), which drives the app with Rune's tooling.
@@ -141,7 +99,7 @@ jobs:
         run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
 
   # The release comes out as soon as the daemon builds are in: machines can update without waiting for the app,
-  # whose macOS runner may queue for a long time. The dmg is added by desktop-upload when it is ready.
+  # whose macOS runner may queue for a long time. The app is added by desktop-upload when it is ready.
   release:
     if: startsWith(github.ref, 'refs/tags/')
     needs: [daemon]
@@ -171,15 +129,15 @@ jobs:
   # Adds the app to the release once both exist; rerunning a failed desktop build reruns this too.
   desktop-upload:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [desktop, release]
+    needs: [desktop-rs, release]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: desktop-darwin-arm64
+          name: desktop-rs-darwin-arm64
           path: dist-release
-      - name: Upload the dmg
+      - name: Upload the app
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release upload "$TAG" dist-release/*.dmg --clobber --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "$TAG" dist-release/*.dmg dist-release/*.app.zip dist-release/*.app.zip.sha256 --clobber --repo "$GITHUB_REPOSITORY"

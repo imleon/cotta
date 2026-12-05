@@ -21,7 +21,6 @@ import type { SessionContextUsageStore } from '../session-context-usage-store.js
 import type { SessionPinStore } from '../session-pin-store.js'
 import type { RawTimelineWindow } from '../session-raw-transcript-cache.js'
 import type { SessionSubagentStore } from '../session-subagent-store.js'
-import type { SessionWatcherRegistry } from '../session-watcher-registry.js'
 import type { SettingsStore } from '../settings-store.js'
 import type { IndexedSession, TranscriptIndexStore } from '../transcript-index-store.js'
 import type { TurnOptionsStore } from '../turn-options-store.js'
@@ -94,7 +93,6 @@ export type ProjectRoutesSessionSearchStore = {
   search(input: ProjectSessionSearchRequest): ProjectSessionSearchResponse
   updateTitle(sessionId: string, title: string): boolean
 }
-export type ProjectRoutesSessionSearchReady = () => Promise<unknown>
 
 export type ProjectRoutesInput = {
   claudeCodeApi: ClaudeCodeApi
@@ -106,12 +104,8 @@ export type ProjectRoutesInput = {
   sessionPinStore?: SessionPinStore
   indexChangeNotifier?: Pick<IndexChangeNotifier, 'versionSnapshot' | 'subscribe' | 'publishChange'> &
     Partial<Pick<IndexChangeNotifier, 'snapshot' | 'publishProjectListChange' | 'publishSessionVersion' | 'publishSubagentChange'>>
-  selectedSessionVersionReader?: (projectId: string, sessionId: string) => string | null
   timelineVersionReader: (projectId: string, sessionId: string) => string
-  refreshTaskSnapshot?: (sessionId: string, projectId?: string) => Promise<unknown>
-  refreshSubagentIndex?: (sessionId: string) => Promise<boolean>
   subagentStore?: SessionSubagentStore
-  sessionWatcherRegistry?: Pick<SessionWatcherRegistry, 'acquireTask' | 'acquireSubagent'>
   syncTranscriptIndex?: (input?: IndexChangeInput) => Promise<void>
   sessionMetadataReader?: (sessionId: string) => SessionMetadata | null
   timelineMetadataReader?: ProjectRoutesTimelineMetadataReader
@@ -119,7 +113,6 @@ export type ProjectRoutesInput = {
   rawTranscriptCache?: ProjectRoutesRawTranscriptCache
   transcriptIndex: Pick<TranscriptIndexStore, 'getSession'>
   sessionSearchStore?: ProjectRoutesSessionSearchStore
-  sessionSearchReady?: ProjectRoutesSessionSearchReady
   /** Write-request receipts and in-flight dedupe; absent only in narrow unit tests. */
   requestLedger?: RequestLedger
   /** Refuses a new turn while this machine's Claude Code CLI is missing or too old; absent in narrow unit tests. */
@@ -155,7 +148,7 @@ export function parseCursor(value: string | undefined): string | null {
   return value?.trim() ? value.trim() : null
 }
 
-export const SSE_HEARTBEAT_INTERVAL_MS = 15_000
+const SSE_HEARTBEAT_INTERVAL_MS = 15_000
 
 export function createSseHeartbeat(controller: ReadableStreamDefaultController<Uint8Array>, signal: AbortSignal, ...onCleanup: Array<() => void>) {
   const encoder = new TextEncoder()

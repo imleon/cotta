@@ -12,7 +12,7 @@
     "dev": "npm run dev --workspace cotta",
     "build": "npm run build --workspace @cotta/shared && npm run build --workspace cotta",
     "test": "npm run build --workspace @cotta/shared && npm run test --workspaces --if-present",
-    "typecheck": "npm run build --workspace @cotta/shared && npm run typecheck --workspace @cotta/shared && npm run typecheck --workspace cotta && npm run typecheck --workspace @cotta/ui && npm run typecheck --workspace @cotta/cloud && npm run typecheck --workspace @cotta/desktop",
+    "typecheck": "npm run build --workspace @cotta/shared && npm run typecheck --workspace @cotta/shared && npm run typecheck --workspace cotta && npm run typecheck --workspace @cotta/cloud",
     "lint": "biome lint --error-on-warnings .",
     "format": "biome format . --write",
     "format:check": "biome format .",
@@ -27,15 +27,6 @@
   },
   "overrides": {
     "@hono/node-server": "^2.1.6",
-    "ip-address": "^10.7.2",
-    "qs": "^6.17.1",
-    "follow-redirects": "^1.16.3",
-    "ws": "^8.23.1",
-    "app-builder-lib": {
-      "minimatch": "^11.0.9"
-    },
-    "@electron/universal": {
-      "minimatch": "^11.0.9"
-    }
+    "ws": "^8.23.1"
   }
 }

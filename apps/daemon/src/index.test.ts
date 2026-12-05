@@ -7,7 +7,8 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildInfoResponseSchema, claudeCliStatusSchema, healthResponseSchema, MACHINE_API_VERSION } from '@cotta/shared'
+import { claudeCliStatusSchema } from '@cotta/shared'
+import { healthV2Schema, machineInfoV2Schema } from '@cotta/shared/v2'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createAuth } from './auth.js'
 import { forceCloseOwnedClaudeProcesses } from './claude-cli/query.js'
@@ -373,11 +374,6 @@ describe('server resources', () => {
           await registryClosed
         },
       },
-      sessionWatcherRegistry: {
-        close: () => {
-          calls.push('session-watchers')
-        },
-      },
       cottaDb: {
         close: () => {
           calls.push('db')
@@ -386,7 +382,7 @@ describe('server resources', () => {
     })
 
     await Promise.resolve()
-    expect(calls).toContain('session-watchers')
+    expect(calls).toContain('notifier')
     expect(calls).not.toContain('coordinator')
     expect(calls).not.toContain('db')
 
@@ -436,67 +432,58 @@ describe('server routes', () => {
       timelineVersionReader: () => 'timeline-version',
     })
 
-    expect(await (await app.request('/api/projects')).json()).toEqual({
-      projects: [{ id: 'project-1', name: 'cotta', path: '/repo/cotta', lastActivityAt: 123 }],
-      hasMore: false,
-      nextCursor: null,
+    expect(await (await app.request('/api/v2/projects')).json()).toEqual({
+      items: [{ id: 'project-1', name: 'cotta', path: '/repo/cotta', lastActivityAt: 123 }],
     })
-    expect(await (await app.request('/api/projects/project-1/sessions')).json()).toMatchObject({
+    expect(await (await app.request('/api/v2/projects/project-1/sessions')).json()).toMatchObject({
       project: { id: 'project-1' },
-      sessions: [{ id: 'session-1', title: 'Session title' }],
-      defaultSessionId: 'session-1',
+      items: [{ id: 'session-1', title: 'Session title' }],
     })
   })
 
   it('returns the service health payload with a request ID', async () => {
-    const response = await createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing' }).request('/api/health', {
+    const response = await createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing' }).request('/api/v2/machine/health', {
       headers: { 'X-Request-Id': 'health-request-1' },
     })
     expect(response.status).toBe(200)
     expect(response.headers.get('X-Request-Id')).toBe('health-request-1')
-    expect(healthResponseSchema.parse(await response.json())).toEqual({
-      ok: true,
-      service: 'cotta-server',
-    })
+    expect(healthV2Schema.parse(await response.json())).toMatchObject({ ok: true, apiVersions: [2] })
   })
 
-  it('serves build info including the system Claude Code CLI version', async () => {
+  it('serves machine info including the system Claude Code CLI version', async () => {
     const claudeCli = new ClaudeCliReadiness(async () => ({ path: '/usr/local/bin/claude', output: '2.1.322 (Claude Code)' }))
-    const response = await createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing', claudeCli }).request('/api/build-info')
+    const response = await createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing', claudeCli }).request('/api/v2/machine/info')
     expect(response.status).toBe(200)
-    const payload = await response.json()
-    const info = buildInfoResponseSchema.parse(payload)
+    const info = machineInfoV2Schema.parse(await response.json())
     expect(info.version).toMatch(/\d/)
-    expect(info.apiVersion).toBe(MACHINE_API_VERSION)
-    expect(info.claudeCodeCliVersion).toBe('2.1.322')
-    expect(payload).not.toHaveProperty('agentSdkVersion')
+    expect(info.apiVersions).toEqual([2])
+    expect(info.claudeCli).toMatchObject({ state: 'ready', version: '2.1.322' })
   })
 
-  it('reports an unavailable CLI without inventing a runtime version', async () => {
+  it('reports an unavailable CLI without inventing a version', async () => {
     const claudeCli = new ClaudeCliReadiness(async () => null)
-    const response = await createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing', claudeCli }).request('/api/build-info')
+    const response = await createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing', claudeCli }).request('/api/v2/machine/info')
     expect(response.status).toBe(200)
-    const info = buildInfoResponseSchema.parse(await response.json())
-    expect(info.claudeCodeCliVersion).toBeNull()
+    expect(machineInfoV2Schema.parse(await response.json()).claudeCli).toMatchObject({ state: 'not_found' })
   })
 
   it('reports the machine CLI and rechecks it on request', async () => {
     const probe = vi.fn<() => Promise<{ path: string; output: string } | null>>().mockResolvedValue(null)
     const app = createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing', claudeCli: new ClaudeCliReadiness(probe) })
-    expect(claudeCliStatusSchema.parse(await (await app.request('/api/machine/claude-cli')).json()).state).toBe('not_found')
+    expect(machineInfoV2Schema.parse(await (await app.request('/api/v2/machine/info')).json()).claudeCli.state).toBe('not_found')
     probe.mockResolvedValue({ path: '/bin/claude', output: '2.1.0 (Claude Code)' })
-    const rechecked = await app.request('/api/machine/claude-cli/recheck', { method: 'POST' })
+    const rechecked = await app.request('/api/v2/machine/cli/recheck', { method: 'POST' })
     expect(claudeCliStatusSchema.parse(await rechecked.json())).toMatchObject({ state: 'ready', version: '2.1.0' })
   })
 
-  it('keeps build info behind auth while health stays public', async () => {
+  it('keeps machine info behind auth while health stays public', async () => {
     const app = createApp({
       transcriptIndex: emptyTranscriptIndex(),
       timelineVersionReader: () => 'timeline-missing',
       auth: createAuth(),
     })
-    expect((await app.request('/api/health')).status).toBe(200)
-    expect((await app.request('/api/build-info')).status).toBe(401)
+    expect((await app.request('/api/v2/machine/health')).status).toBe(200)
+    expect((await app.request('/api/v2/machine/info')).status).toBe(401)
   })
 
   it('generates a request ID and returns structured errors for uncaught failures', async () => {
@@ -526,18 +513,8 @@ describe('server routes', () => {
       transcriptIndex: emptyTranscriptIndex(),
       timelineVersionReader: () => 'timeline-missing',
       auth: createAuth(),
-    }).request('/api/projects')
+    }).request('/api/v2/projects')
     expect(response.status).toBe(401)
-    expect(await response.json()).toEqual({ error: 'unauthorized' })
-  })
-
-  it('returns unauthenticated auth session publicly', async () => {
-    const response = await createApp({
-      transcriptIndex: emptyTranscriptIndex(),
-      timelineVersionReader: () => 'timeline-missing',
-      auth: createAuth(),
-    }).request('/api/auth/session')
-    expect(response.status).toBe(200)
-    expect(await response.json()).toEqual({ authenticated: false })
+    expect(await response.json()).toMatchObject({ error: { code: 'unauthorized' } })
   })
 })

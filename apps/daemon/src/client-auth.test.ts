@@ -134,36 +134,36 @@ describe('client authentication over HTTP', () => {
   }
 
   async function signIn(context: Awaited<ReturnType<typeof setup>>, key: ReturnType<typeof clientKey>, machineFingerprint = context.machine.fingerprint) {
-    const challenge = (await (await context.json('/api/clients/challenge', { clientId: key.clientId })).json()) as { nonce: string }
+    const challenge = (await (await context.json('/api/v2/auth/challenge', { clientId: key.clientId })).json()) as { nonce: string }
     const signature = sign(null, clientAuthMessage(machineFingerprint, key.clientId, challenge.nonce), key.privateKey).toString('base64url')
-    return context.json('/api/clients/session', { clientId: key.clientId, nonce: challenge.nonce, signature })
+    return context.json('/api/v2/auth/session', { clientId: key.clientId, nonce: challenge.nonce, signature })
   }
 
   it('pairs, approves locally, signs a challenge and then reaches protected routes until revoked', async () => {
     const context = await setup()
     const key = clientKey()
-    expect((await context.app.request('/api/projects')).status).toBe(401)
+    expect((await context.app.request('/api/v2/projects')).status).toBe(401)
 
-    const pairing = await context.json('/api/clients/pairings', { publicKey: key.publicKey, name: 'Desktop' })
+    const pairing = await context.json('/api/v2/auth/pairings', { publicKey: key.publicKey, name: 'Desktop' })
     expect(pairing.status).toBe(201)
     const paired = (await pairing.json()) as { code: string; clientId: string; machine: { fingerprint: string } }
     expect(paired).toMatchObject({ clientId: key.clientId, machine: { fingerprint: context.machine.fingerprint } })
-    expect(await (await context.app.request(`/api/clients/pairings/${paired.code}`)).json()).toMatchObject({ status: 'pending' })
-    expect((await context.json('/api/clients/challenge', { clientId: key.clientId })).status).toBe(403)
+    expect(await (await context.app.request(`/api/v2/auth/pairings/${paired.code}`)).json()).toMatchObject({ status: 'pending' })
+    expect((await context.json('/api/v2/auth/challenge', { clientId: key.clientId })).status).toBe(403)
 
     context.clients.approvePairing(paired.code)
-    expect(await (await context.app.request(`/api/clients/pairings/${paired.code}`)).json()).toMatchObject({ status: 'approved' })
+    expect(await (await context.app.request(`/api/v2/auth/pairings/${paired.code}`)).json()).toMatchObject({ status: 'approved' })
     const session = await signIn(context, key)
     expect(session.status).toBe(200)
     const { token } = (await session.json()) as { token: string }
     const authorized = { headers: { Authorization: `Bearer ${token}` } }
-    expect((await context.app.request('/api/projects', authorized)).status).toBe(200)
-    expect(await (await context.app.request('/api/auth/session', authorized)).json()).toEqual({ authenticated: true, client: { clientId: key.clientId, name: 'Desktop' } })
+    expect((await context.app.request('/api/v2/projects', authorized)).status).toBe(200)
+    expect(await (await context.app.request('/api/v2/auth/session', authorized)).json()).toMatchObject({ client: { clientId: key.clientId, name: 'Desktop' } })
 
     context.clients.revoke(key.clientId)
-    expect(await (await context.app.request('/api/auth/session', authorized)).json()).toMatchObject({ authenticated: false })
-    expect((await context.app.request('/api/projects', authorized)).status).toBe(401)
-    expect((await context.json('/api/clients/challenge', { clientId: key.clientId })).status).toBe(403)
+    expect((await context.app.request('/api/v2/auth/session', authorized)).status).toBe(401)
+    expect((await context.app.request('/api/v2/projects', authorized)).status).toBe(401)
+    expect((await context.json('/api/v2/auth/challenge', { clientId: key.clientId })).status).toBe(403)
   })
 
   it("lists this machine's clients over v2 and revokes one for good, telling the heartbeat", async () => {
@@ -194,7 +194,7 @@ describe('client authentication over HTTP', () => {
     // Again changes nothing; the key can never pair again.
     expect((await context.app.request(`/api/v2/auth/clients/${laptop.clientId}`, { ...authorized, method: 'DELETE' })).status).toBe(200)
     expect(changed).toBe(1)
-    expect((await context.json('/api/clients/pairings', { publicKey: laptop.publicKey, name: 'Laptop' })).status).toBe(403)
+    expect((await context.json('/api/v2/auth/pairings', { publicKey: laptop.publicKey, name: 'Laptop' })).status).toBe(403)
     const after = (await (await context.app.request('/api/v2/auth/clients', authorized)).json()) as { items: Array<{ name: string; revokedAtMs: number | null }> }
     expect(after.items.find((client) => client.name === 'Laptop')?.revokedAtMs).not.toBeNull()
 
@@ -227,10 +227,10 @@ describe('client authentication over HTTP', () => {
     context.clients.approvePairing(context.clients.requestPairing({ publicKey: key.publicKey, name: 'Desktop' }).code)
 
     expect((await signIn(context, key, 'SHA256:another-machine')).status).toBe(401)
-    const challenge = (await (await context.json('/api/clients/challenge', { clientId: key.clientId })).json()) as { nonce: string }
+    const challenge = (await (await context.json('/api/v2/auth/challenge', { clientId: key.clientId })).json()) as { nonce: string }
     const signature = sign(null, clientAuthMessage(context.machine.fingerprint, key.clientId, challenge.nonce), key.privateKey).toString('base64url')
-    expect((await context.json('/api/clients/session', { clientId: key.clientId, nonce: challenge.nonce, signature })).status).toBe(200)
-    expect((await context.json('/api/clients/session', { clientId: key.clientId, nonce: challenge.nonce, signature })).status).toBe(401)
-    expect((await context.app.request('/api/projects', { headers: { Authorization: 'Bearer abcdefghijklmnopqrstuvwxyz' } })).status).toBe(401)
+    expect((await context.json('/api/v2/auth/session', { clientId: key.clientId, nonce: challenge.nonce, signature })).status).toBe(200)
+    expect((await context.json('/api/v2/auth/session', { clientId: key.clientId, nonce: challenge.nonce, signature })).status).toBe(401)
+    expect((await context.app.request('/api/v2/projects', { headers: { Authorization: 'Bearer abcdefghijklmnopqrstuvwxyz' } })).status).toBe(401)
   })
 })

@@ -12,7 +12,6 @@ import { LiveTurnManager } from './live-turn-manager.js'
 import { loadOrCreateMachineIdentity } from './machine-identity.js'
 import { defaultModelCatalogProvider, type ModelCatalogProvider } from './model-catalog.js'
 import { ensureModelCatalog } from './model-catalog-startup.js'
-import { ProjectFilesWatcherRegistry } from './project-files-watcher-registry.js'
 import { RawTranscriptCoordinator } from './raw-transcript-coordinator.js'
 import { RequestLedger } from './request-ledger.js'
 import { sessionActivity, sessionActivityVersion } from './routes/project-routes-shared.js'
@@ -21,7 +20,6 @@ import { SessionPinStore } from './session-pin-store.js'
 import { SessionRawTranscriptCacheStore, TranscriptUnavailableError } from './session-raw-transcript-cache.js'
 import { SessionSearchStore } from './session-search-store.js'
 import { SessionSubagentStore } from './session-subagent-store.js'
-import { SessionWatcherRegistry } from './session-watcher-registry.js'
 import { type SettingsStore, SqliteSettingsStore } from './settings-store.js'
 import { TerminalRegistry } from './terminal-registry.js'
 import { SqliteTerminalStore } from './terminal-store.js'
@@ -57,8 +55,6 @@ export async function closeServerResources(input: {
   rawTranscriptCoordinator: { close(): void | Promise<void> }
   turnMetaStore: { close(): void }
   cottaDb: { close(): void }
-  projectFilesWatcherRegistry?: { close(): void }
-  sessionWatcherRegistry?: { close(): void }
   terminalRegistry?: { detachAll(): void }
 }): Promise<void> {
   // First: no registry change may start a runtime (rebuildRuntimeAfterCliIdle) while the runtimes close.
@@ -66,8 +62,6 @@ export async function closeServerResources(input: {
   // Claude Code under cotta-shim keeps running; the next daemon reconnects to it.
   await input.liveTurnManager.closeAll({ keepShims: true })
   input.indexChangeNotifier.close()
-  input.projectFilesWatcherRegistry?.close()
-  input.sessionWatcherRegistry?.close()
   // Terminals under cotta-shim keep running too; the next daemon takes them over.
   input.terminalRegistry?.detachAll()
   try {
@@ -308,8 +302,6 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     settingsStore,
     turnOptionsStore,
   })
-  const projectFilesWatcherRegistry = new ProjectFilesWatcherRegistry()
-  const sessionWatcherRegistry = new SessionWatcherRegistry()
   const terminalRegistry = new TerminalRegistry({ store: new SqliteTerminalStore(cottaDb) })
   const recoveredTerminals = terminalRegistry.recover()
   if (recoveredTerminals > 0) console.log(`Taking over ${recoveredTerminals} terminal${recoveredTerminals === 1 ? '' : 's'} left running under cotta-shim.`)
@@ -326,10 +318,7 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     claudeCodeApi,
     liveTurnManager,
     indexChangeNotifier,
-    selectedSessionVersionReader: timelineVersion,
     timelineVersionReader: timelineVersion,
-    refreshTaskSnapshot: (sessionId: string, projectId?: string) => rawTranscriptCoordinator.refreshTaskSnapshot(sessionId, projectId),
-    refreshSubagentIndex: (sessionId: string) => rawTranscriptCoordinator.refreshSubagentIndex(sessionId),
     subagentStore,
     syncTranscriptIndex,
     settingsStore,
@@ -342,9 +331,7 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     rawTranscriptCache,
     transcriptIndex: rawTranscriptCache.index,
     sessionSearchStore,
-    sessionSearchReady: () => rawTranscriptCoordinator.ensureReady(),
     modelCatalogProvider: catalogProvider,
-    sessionWatcherRegistry,
     requestLedger,
     clientAuthenticator,
   }
@@ -371,8 +358,6 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     rawTranscriptCoordinator,
     turnMetaStore,
     cottaDb,
-    projectFilesWatcherRegistry,
-    sessionWatcherRegistry,
     terminalRegistry,
   }
   let closing: Promise<void> | null = null
@@ -394,11 +379,7 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     /** Everything the HTTP routes need, all backed by this core's single set of resources. */
     appInput: {
       ...projectRoutesInput,
-      projectFilesWatcherRegistry,
       claudeSessionRegistry,
-      tokenUsageStore,
-      tokenUsageReady: () => rawTranscriptCoordinator.ensureReady(),
-      tokenUsageRefresh: () => rawTranscriptCoordinator.refreshUsageNow(),
       terminalRegistry,
     },
     /** Releases every owned resource in the established order. Idempotent: later calls share the first close. */

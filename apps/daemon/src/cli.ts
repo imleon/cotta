@@ -79,7 +79,7 @@ function runningServer(): { record: PidRecord | null } | null {
 }
 
 function responds(record: PidRecord): Promise<boolean> {
-  return fetch(`${serverUrl(record)}/api/auth/session`, { signal: AbortSignal.timeout(3000) })
+  return fetch(`${serverUrl(record)}/api/v2/machine/health`, { signal: AbortSignal.timeout(3000) })
     .then((response) => response.ok)
     .catch(() => false)
 }

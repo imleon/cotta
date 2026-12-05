@@ -17,7 +17,7 @@ import { locateSession, type ProjectRoutesInput, resolveSessionProject } from '.
  */
 
 /** The expected failures of starting a turn, as API errors; anything else is rethrown. */
-export function turnSubmissionError(error: unknown): never {
+function turnSubmissionError(error: unknown): never {
   if (error instanceof SubmitTurnError) throw new ApiError(error.code === 'session_not_found' ? 404 : 400, error.code)
   if (error instanceof ProjectDirectoryUnavailableError) throw new ApiError(409, 'project_directory_unavailable')
   if (error instanceof SessionProjectMismatchError) throw new ApiError(409, 'session_project_mismatch')
@@ -25,7 +25,7 @@ export function turnSubmissionError(error: unknown): never {
   if (error instanceof SessionTurnInProgressError) throw new ApiError(409, 'session_turn_in_progress')
   if (error instanceof SessionDeletingError) throw new ApiError(409, 'session_deleting')
   if (error instanceof RequestIdConflictError) throw new ApiError(409, 'request_id_conflict')
-  if (error instanceof ClaudeCliUnavailableError) throw new ApiError(503, error.code, error.message, { message: error.message })
+  if (error instanceof ClaudeCliUnavailableError) throw new ApiError(503, error.code, error.message)
   throw error
 }
 
@@ -55,7 +55,7 @@ export async function renameSession(input: ProjectRoutesInput, projectId: string
     const renamed = await input.claudeCodeApi.renameSession(projectId, sessionId, title)
     if (!renamed) throw new ApiError(404, 'session_not_found')
   } catch (error) {
-    if (error instanceof SessionTranscriptMutationError) throw new ApiError(409, 'session_transcript_conflict', error.message, { message: error.message })
+    if (error instanceof SessionTranscriptMutationError) throw new ApiError(409, 'session_transcript_conflict', error.message)
     throw error
   }
   const change = { projectId, sessionId, kind: 'changed' as const }
@@ -73,20 +73,6 @@ export async function renameSession(input: ProjectRoutesInput, projectId: string
     input.indexChangeNotifier?.publishChange(change)
   } catch (error) {
     console.error('session:rename notification failed', sessionId, error)
-  }
-}
-
-export async function forkSession(input: ProjectRoutesInput, projectId: string, sourceSessionId: string, upToMessageId: string | undefined): Promise<{ projectId: string; sessionId: string }> {
-  try {
-    const sessionId = await input.claudeCodeApi.forkSession(projectId, sourceSessionId, upToMessageId)
-    if (!sessionId) throw new ApiError(404, 'session_not_found')
-    const change = { projectId, sessionId, kind: 'changed' as const }
-    await input.syncTranscriptIndex?.(change)
-    input.indexChangeNotifier?.publishChange(change)
-    return { projectId, sessionId }
-  } catch (error) {
-    if (error instanceof SessionTranscriptMutationError) throw new ApiError(409, 'session_transcript_conflict', error.message, { message: error.message })
-    throw error
   }
 }
 
@@ -117,7 +103,7 @@ export async function deleteSession(input: ProjectRoutesInput, projectId: string
       input.liveTurnManager.clearRuntimeTurnProjection(sessionId)
     } catch (error) {
       if (error instanceof ApiError) throw error
-      if (error instanceof SessionTranscriptMutationError) throw new ApiError(409, 'session_transcript_conflict', error.message, { message: error.message })
+      if (error instanceof SessionTranscriptMutationError) throw new ApiError(409, 'session_transcript_conflict', error.message)
       console.error('session:delete failed', error)
       throw new ApiError(500, turnWasRunning ? 'session_delete_failed_after_interrupt' : 'session_delete_failed')
     }
@@ -298,7 +284,7 @@ export function respondToPermission(input: ProjectRoutesInput, sessionId: string
   if (!result) throw new ApiError(503, 'permissions_unavailable')
   if (result.status === 'not_found') throw new ApiError(404, 'permission_request_not_found')
   if (result.status === 'invalid_update') throw new ApiError(400, 'invalid_permission_update')
-  if (result.status === 'conflict') throw new ApiError(409, 'permission_already_answered', undefined, { decision: result.decision })
+  if (result.status === 'conflict') throw new ApiError(409, 'permission_already_answered')
   return { status: result.status }
 }
 
@@ -306,6 +292,6 @@ export function respondToQuestion(input: ProjectRoutesInput, sessionId: string, 
   const result = answerQuestion(input, sessionId, requestId, decision)
   if (!result) throw new ApiError(503, 'questions_unavailable')
   if (result.status === 'not_found' || result.status === 'invalid_update') throw new ApiError(404, 'question_request_not_found')
-  if (result.status === 'conflict') throw new ApiError(409, 'question_already_answered', undefined, { decision: result.decision })
+  if (result.status === 'conflict') throw new ApiError(409, 'question_already_answered')
   return { status: result.status }
 }

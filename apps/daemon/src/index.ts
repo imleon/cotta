@@ -15,35 +15,26 @@ import { createCottaCore, createSessionMutationTarget } from './core.js'
 import { acquireServerLock, cottaVersion, serverUrl, writePidRecord } from './cotta-home.js'
 import { DirectListener, directGuard, isDirectRequest, loadOrCreateDirectCertificate } from './direct-listener.js'
 import { type DirectPairing, registerDirectPairRoute } from './direct-pairing.js'
-import { registerDirectoryRoutes } from './directory-routes.js'
 import { loadEnvironmentAtStart } from './environment.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
 import { LiveTurnManager } from './live-turn-manager.js'
-import { createMachineUpdater, registerMachineUpdateRoutes, runsAsService } from './machine-update.js'
+import { createMachineUpdater, runsAsService } from './machine-update.js'
 import { defaultModelCatalogProvider, type ModelCatalogProvider } from './model-catalog.js'
-import { ProjectFilesWatcherRegistry } from './project-files-watcher-registry.js'
 import type { RequestLedger } from './request-ledger.js'
-import { registerHealthRoute } from './routes/health.js'
-import { registerProjectFileRoutes } from './routes/project-files.js'
-import {
-  type ProjectRoutesLiveTurnManager,
-  type ProjectRoutesRawTranscriptCache,
-  type ProjectRoutesSessionSearchReady,
-  type ProjectRoutesSessionSearchStore,
-  type ProjectRoutesTimelineMetadataReader,
-  type ProjectRoutesTranscriptSyncer,
-  registerProjectRoutes,
-} from './routes/projects.js'
-import { registerTokenUsageRoutes } from './routes/token-usage-routes.js'
+import type {
+  ProjectRoutesLiveTurnManager,
+  ProjectRoutesRawTranscriptCache,
+  ProjectRoutesSessionSearchStore,
+  ProjectRoutesTimelineMetadataReader,
+  ProjectRoutesTranscriptSyncer,
+} from './routes/project-routes-shared.js'
 import { startLine, stopLine, timestampServerLog } from './server-log.js'
 import type { SessionContextUsageStore } from './session-context-usage-store.js'
 import type { SessionPinStore } from './session-pin-store.js'
 import type { SessionSubagentStore } from './session-subagent-store.js'
-import { SessionWatcherRegistry } from './session-watcher-registry.js'
 import type { SettingsStore } from './settings-store.js'
 import type { TerminalRegistry } from './terminal-registry.js'
 import { attachTerminalWebSocket, registerTerminalRoutes } from './terminal-websocket.js'
-import type { TokenUsageStore } from './token-usage-store.js'
 import type { TranscriptIndexStore } from './transcript-index-store.js'
 import type { TurnOptionsStore } from './turn-options-store.js'
 import { LiveOverlayStore } from './v2/live-overlay.js'
@@ -60,11 +51,7 @@ type CreateAppOptions = {
   liveTurnManager?: ProjectRoutesLiveTurnManager
   indexChangeNotifier?: Pick<IndexChangeNotifier, 'versionSnapshot' | 'subscribe' | 'publishChange'> &
     Partial<Pick<IndexChangeNotifier, 'snapshot' | 'observeSession' | 'publishSessionVersion' | 'publishSubagentChange'>>
-  selectedSessionVersionReader?: (projectId: string, sessionId: string) => string | null
-  refreshTaskSnapshot?: (sessionId: string, projectId?: string) => Promise<unknown>
-  refreshSubagentIndex?: (sessionId: string) => Promise<boolean>
   subagentStore?: SessionSubagentStore
-  sessionWatcherRegistry?: Pick<SessionWatcherRegistry, 'acquireTask' | 'acquireSubagent'>
   syncTranscriptIndex?: (input?: IndexChangeInput) => Promise<void>
   modelCatalogProvider?: ModelCatalogProvider
   settingsStore?: SettingsStore
@@ -76,12 +63,7 @@ type CreateAppOptions = {
   transcriptSyncer?: ProjectRoutesTranscriptSyncer
   rawTranscriptCache?: ProjectRoutesRawTranscriptCache
   sessionSearchStore?: ProjectRoutesSessionSearchStore
-  sessionSearchReady?: ProjectRoutesSessionSearchReady
   auth?: CottaAuth
-  tokenUsageStore?: TokenUsageStore
-  tokenUsageReady?: () => Promise<void>
-  tokenUsageRefresh?: () => Promise<void>
-  projectFilesWatcherRegistry?: Pick<ProjectFilesWatcherRegistry, 'acquire'>
   terminalRegistry?: TerminalRegistry
   requestLedger?: RequestLedger
   /** Gate on this machine's Claude Code CLI before starting a turn; absent in tests that do not exercise it. */
@@ -118,10 +100,7 @@ export function createApp(input: CreateAppInput): Hono {
       input.settingsStore,
     )
   const sessionSearchStore = input.sessionSearchStore
-  const sessionSearchReady = input.sessionSearchReady
   const modelCatalogProvider = input.modelCatalogProvider ?? defaultModelCatalogProvider
-  const sessionWatcherRegistry = input.sessionWatcherRegistry ?? new SessionWatcherRegistry()
-  const projectFilesWatcherRegistry = input.projectFilesWatcherRegistry ?? new ProjectFilesWatcherRegistry()
   const settingsStore = input.settingsStore
   const auth = input.auth ?? (process.env.NODE_ENV === 'test' ? noopAuth() : createAuth())
   app.use('*', requestId())
@@ -141,28 +120,17 @@ export function createApp(input: CreateAppInput): Hono {
     )
     return c.json({ error: 'internal_server_error', requestId }, 500)
   })
-  registerHealthRoute(app, input.claudeCli ?? claudeCliReadiness)
-  auth.registerRoutes(app)
   input.clientAuthenticator?.registerRoutes(app)
-  input.clientAuthenticator?.registerV2Routes(app)
   if (input.direct) registerDirectPairRoute(app, { ...input.direct, isDirect: isDirectRequest })
   const updater = createMachineUpdater()
-  registerMachineUpdateRoutes(app, updater)
-  registerProjectFileRoutes(app, { claudeCodeApi, watcherRegistry: projectFilesWatcherRegistry })
-  registerDirectoryRoutes(app)
   if (input.terminalRegistry) registerTerminalRoutes(app, { registry: input.terminalRegistry, trustedClient: auth.trustedClient })
-  registerTokenUsageRoutes(app, input.tokenUsageStore, input.tokenUsageReady, input.tokenUsageRefresh)
   const projectRoutesInput = {
     claudeCodeApi,
     liveTurnManager,
     modelCatalogProvider,
     indexChangeNotifier,
-    selectedSessionVersionReader: input.selectedSessionVersionReader,
     timelineVersionReader: input.timelineVersionReader,
-    refreshTaskSnapshot: input.refreshTaskSnapshot,
-    refreshSubagentIndex: input.refreshSubagentIndex,
     subagentStore: input.subagentStore,
-    sessionWatcherRegistry,
     syncTranscriptIndex: input.syncTranscriptIndex,
     settingsStore,
     turnOptionsStore: input.turnOptionsStore,
@@ -174,11 +142,9 @@ export function createApp(input: CreateAppInput): Hono {
     rawTranscriptCache,
     transcriptIndex: input.transcriptIndex,
     sessionSearchStore,
-    sessionSearchReady,
     requestLedger: input.requestLedger,
     claudeCli: input.claudeCli,
   }
-  registerProjectRoutes(app, projectRoutesInput)
   // Machine API v2: the running turn's live messages are kept for every session from its start (LiveOverlayStore);
   // each watched session's hub turns live events, transcript writes and run-state changes into v2 events.
   const liveOverlay = new LiveOverlayStore()

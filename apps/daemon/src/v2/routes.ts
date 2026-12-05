@@ -45,8 +45,8 @@ import { ApiError, parseBody, v2Error, v2Handle } from './api-error.js'
 import type { SessionEventHubs } from './session-events.js'
 import { projectTurns, readSessionStateV2, readTranscriptPage, type SessionViewInput } from './session-view.js'
 
-/** Route versions this daemon serves: `/api/*` (1) and `/api/v2/*` (2). */
-export const API_VERSIONS = [1, 2]
+/** Route versions this daemon serves: `/api/v2/*` (2). */
+export const API_VERSIONS = [2]
 
 export type V2RoutesInput = {
   view: SessionViewInput

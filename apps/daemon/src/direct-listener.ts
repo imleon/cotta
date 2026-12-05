@@ -155,15 +155,7 @@ export function isDirectRequest(c: Context): boolean {
 }
 
 /** Paths the direct listener serves before a client holds a token. */
-const DIRECT_PUBLIC_PATHS = new Set([
-  '/api/health',
-  '/api/direct/pair',
-  '/api/clients/challenge',
-  '/api/clients/session',
-  '/api/v2/machine/health',
-  '/api/v2/auth/direct/pair',
-  '/api/v2/auth/challenge',
-])
+const DIRECT_PUBLIC_PATHS = new Set(['/api/v2/machine/health', '/api/v2/auth/direct/pair', '/api/v2/auth/challenge'])
 
 /**
  * On the direct listener everything but pairing, the challenge and health needs a trusted client's token: no cookie

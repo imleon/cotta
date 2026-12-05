@@ -1,9 +1,8 @@
 import { homedir } from 'node:os'
-import { type AppSettingsUpdate, type ModelCatalogResponse, modelCatalogResponseSchema, settingsResponseSchema, settingsUpdateRequestSchema } from '@cotta/shared'
-import type { Hono } from 'hono'
+import { type AppSettingsUpdate, type ModelCatalogResponse, modelCatalogResponseSchema } from '@cotta/shared'
 import { projectPathFromId } from '../claude-code-api.js'
 import { normalizeModelEffortSelection, readSettings } from '../turn-options.js'
-import { ApiError, v1Handle } from '../v2/api-error.js'
+import { ApiError } from '../v2/api-error.js'
 import type { ProjectRoutesInput } from './project-routes-shared.js'
 
 /** Saves a partial update of this machine's settings (model and effort are normalized together). */
@@ -36,45 +35,4 @@ export async function modelCatalog(input: ProjectRoutesInput, projectId: string 
   const catalog = await input.modelCatalogProvider(cwd)
   input.settingsStore?.setMany('global', { modelCatalog: catalog })
   return modelCatalogResponseSchema.parse(catalog)
-}
-
-export function registerProjectSettingsRoutes(app: Hono, input: ProjectRoutesInput): void {
-  app.get('/api/settings', (c) => c.json(settingsResponseSchema.parse({ settings: readSettings(input.settingsStore) })))
-
-  app.put('/api/settings', async (c) => {
-    try {
-      const body = settingsUpdateRequestSchema.safeParse(await c.req.json())
-      if (!body.success) return c.json({ error: 'invalid_settings_update' }, 400)
-      updateSettings(input, body.data.settings)
-      return c.json(settingsResponseSchema.parse({ settings: readSettings(input.settingsStore) }))
-    } catch (error) {
-      console.error('settings:update failed', error)
-      return c.json({ error: 'settings_update_failed' }, 500)
-    }
-  })
-
-  app.post('/api/settings/model-catalog/refresh', (c) =>
-    v1Handle(
-      c,
-      async () => {
-        await modelCatalog(input, c.req.query('projectId'), true)
-        return c.json(settingsResponseSchema.parse({ settings: readSettings(input.settingsStore) }))
-      },
-      (error) => {
-        console.error('settings:model-catalog-refresh failed', error)
-        return c.json({ error: 'model_catalog_refresh_failed' }, 500)
-      },
-    ),
-  )
-
-  app.get('/api/model-catalog', (c) =>
-    v1Handle(
-      c,
-      async () => c.json(await modelCatalog(input, c.req.query('projectId'))),
-      (error) => {
-        console.error('model-catalog:list failed', error)
-        return c.json({ error: 'model_catalog_failed' }, 500)
-      },
-    ),
-  )
 }

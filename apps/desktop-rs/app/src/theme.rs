@@ -1,4 +1,4 @@
-//! Cotta's palette (packages/ui/src/styles/base.css) as a rune-kit `Kit`. Cotta has no dark theme
+//! Cotta's palette (from the former Electron app's stylesheet) as a rune-kit `Kit`. Cotta has no dark theme
 //! yet; the dark seed is a warm counterpart of the light one.
 use rune::Color;
 use rune::color::hex;

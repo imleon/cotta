@@ -99,26 +99,21 @@ export function directPairProofs(code: string, input: { certificateFingerprint: 
   }
 }
 
-/** `POST /api/direct/pair`: only on the direct listener, where the certificate the client saw is this daemon's own. */
+/** `POST /api/v2/auth/direct/pair`: only on the direct listener, where the certificate the client saw is this daemon's own. */
 export function registerDirectPairRoute(
   app: import('hono').Hono,
   input: { pairing: DirectPairing; certificateFingerprint: () => string; machine: () => DirectPairResponse['machine']; isDirect: (c: import('hono').Context) => boolean },
 ): void {
-  // Same exchange in both API versions; only the error shape differs.
-  for (const [path, fail] of [
-    ['/api/direct/pair', (c: import('hono').Context, status: 400 | 401 | 403 | 404 | 429, code: string) => c.json({ error: code }, status)],
-    ['/api/v2/auth/direct/pair', (c: import('hono').Context, status: 400 | 401 | 403 | 404 | 429, code: string) => v2Error(c, status, code)],
-  ] as const) {
-    app.post(path, async (c) => {
-      if (!input.isDirect(c)) return fail(c, 404, 'not_found')
-      const parsed = directPairRequestSchema.safeParse(await c.req.json().catch(() => null))
-      if (!parsed.success) return fail(c, 400, 'invalid_pair_request')
-      try {
-        return c.json(input.pairing.pair(parsed.data, { certificateFingerprint: input.certificateFingerprint(), machine: input.machine() }))
-      } catch (error) {
-        if (!(error instanceof DirectPairError)) throw error
-        return fail(c, error.code === 'too_many_attempts' ? 429 : error.code === 'client_revoked' ? 403 : error.code === 'invalid_client' ? 400 : 401, error.code)
-      }
-    })
-  }
+  const fail = (c: import('hono').Context, status: 400 | 401 | 403 | 404 | 429, code: string) => v2Error(c, status, code)
+  app.post('/api/v2/auth/direct/pair', async (c) => {
+    if (!input.isDirect(c)) return fail(c, 404, 'not_found')
+    const parsed = directPairRequestSchema.safeParse(await c.req.json().catch(() => null))
+    if (!parsed.success) return fail(c, 400, 'invalid_pair_request')
+    try {
+      return c.json(input.pairing.pair(parsed.data, { certificateFingerprint: input.certificateFingerprint(), machine: input.machine() }))
+    } catch (error) {
+      if (!(error instanceof DirectPairError)) throw error
+      return fail(c, error.code === 'too_many_attempts' ? 429 : error.code === 'client_revoked' ? 403 : error.code === 'invalid_client' ? 400 : 401, error.code)
+    }
+  })
 }

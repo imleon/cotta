@@ -35,16 +35,6 @@ export async function v2Handle(c: Context, name: string, run: () => Promise<Resp
   }
 }
 
-/** Runs a v1 handler over a shared operation: an ApiError becomes v1's `{ error: code, ...extra }`. */
-export async function v1Handle(c: Context, run: () => Promise<Response> | Response, onUnexpected: (error: unknown) => Response): Promise<Response> {
-  try {
-    return await run()
-  } catch (error) {
-    if (error instanceof ApiError) return c.json({ error: error.code, ...(error.extra ?? {}) }, error.status)
-    return onUnexpected(error)
-  }
-}
-
 /** A JSON body parsed against a schema, or a 400 with `code`. */
 export async function parseBody<T>(c: Context, schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } }, code: string): Promise<T> {
   const parsed = schema.safeParse(await c.req.json().catch(() => null))

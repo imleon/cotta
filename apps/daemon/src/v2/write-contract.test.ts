@@ -8,7 +8,7 @@ import { ClaudeCliReadiness } from '../claude-cli/readiness.js'
 import { createCottaDatabase } from '../database.js'
 import { SessionTurnInProgressError } from '../live-turn-manager.js'
 import { RequestLedger } from '../request-ledger.js'
-import { createTestApp, memorySettingsStore, modelCatalog, project } from './project-routes-test-helpers.js'
+import { createTestApp, memorySettingsStore, modelCatalog, project } from '../routes/project-routes-test-helpers.js'
 
 const sessionId = '10000000-0000-4000-8000-000000000001'
 const otherSessionId = '10000000-0000-4000-8000-000000000002'
@@ -64,7 +64,7 @@ async function writeApp(overrides: LiveTurnManagerOverrides = {}, options: { now
 }
 
 function createSession(app: Awaited<ReturnType<typeof writeApp>>['app'], targetSessionId = sessionId, userMessageUuid = turnId) {
-  return app.request(`/api/projects/${project.id}/sessions`, {
+  return app.request(`/api/v2/projects/${project.id}/sessions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId: targetSessionId, text: 'hello', userMessageUuid }),
@@ -84,7 +84,7 @@ describe('write request contract: turn submission', () => {
     const missing = await writeApp({}, { claudeCli: new ClaudeCliReadiness(async () => null) })
     const refused = await createSession(missing.app, otherSessionId)
     expect(refused.status).toBe(503)
-    expect(await refused.json()).toEqual({ error: 'claude_cli_not_found', message: expect.stringContaining('Install it') })
+    expect(await refused.json()).toEqual({ error: { code: 'claude_cli_not_found', message: expect.stringContaining('Install it') } })
     expect(missing.startTurn).not.toHaveBeenCalled()
 
     // A retry of a submission the daemon already accepted is answered from its receipt, CLI or not.
@@ -136,7 +136,7 @@ describe('write request contract: turn submission', () => {
     const reused = await createSession(app, otherSessionId)
 
     expect(reused.status).toBe(409)
-    expect(await reused.json()).toEqual({ error: 'request_id_conflict' })
+    expect(await reused.json()).toMatchObject({ error: { code: 'request_id_conflict' } })
     expect(startTurn).toHaveBeenCalledOnce()
   })
 
@@ -190,7 +190,7 @@ describe('write request contract: submission status', () => {
   async function status(overrides: LiveTurnManagerOverrides, prepare?: (context: Awaited<ReturnType<typeof writeApp>>) => Promise<void>) {
     const context = await writeApp(overrides)
     await prepare?.(context)
-    const response = await context.app.request(`/api/sessions/${sessionId}/turns/${turnId}`)
+    const response = await context.app.request(`/api/v2/sessions/${sessionId}/turns/${turnId}`)
     expect(response.status).toBe(200)
     return response.json()
   }
@@ -224,20 +224,20 @@ describe('write request contract: answers and interrupt', () => {
         return { status: 'answered' }
       },
     })
-    const path = `/api/sessions/${sessionId}/permissions/request-1`
+    const path = `/api/v2/sessions/${sessionId}/permissions/request-1`
 
     const first = await post(app, path, { decision: 'allow' })
     const retry = await post(app, path, { decision: 'allow' })
     const conflicting = await post(app, path, { decision: 'deny', message: 'no' })
-    const unknown = await post(app, `/api/sessions/${sessionId}/permissions/request-2`, { decision: 'allow' })
+    const unknown = await post(app, `/api/v2/sessions/${sessionId}/permissions/request-2`, { decision: 'allow' })
 
     expect(await first.json()).toEqual({ ok: true, status: 'answered' })
     expect(retry.status).toBe(200)
     expect(await retry.json()).toEqual({ ok: true, status: 'already_answered' })
     expect(conflicting.status).toBe(409)
-    expect(await conflicting.json()).toEqual({ error: 'permission_already_answered', decision: { decision: 'allow' } })
+    expect(await conflicting.json()).toMatchObject({ error: { code: 'permission_already_answered' } })
     expect(unknown.status).toBe(404)
-    expect(await unknown.json()).toEqual({ error: 'permission_request_not_found' })
+    expect(await unknown.json()).toMatchObject({ error: { code: 'permission_request_not_found' } })
   })
 
   it('treats a retried question answer as already answered regardless of key order', async () => {
@@ -249,7 +249,7 @@ describe('write request contract: answers and interrupt', () => {
         return { status: 'answered' }
       },
     })
-    const path = `/api/sessions/${sessionId}/questions/request-1`
+    const path = `/api/v2/sessions/${sessionId}/questions/request-1`
 
     await post(app, path, { behavior: 'completed', toolUseID: 'tool-1', answers: { a: '1', b: '2' } })
     const retry = await post(app, path, { answers: { b: '2', a: '1' }, toolUseID: 'tool-1', behavior: 'completed' })
@@ -260,10 +260,10 @@ describe('write request contract: answers and interrupt', () => {
   it('interrupts only the turn the client targeted', async () => {
     const { app, interrupt } = await writeApp({ interrupt: async (_sessionId, userMessageUuid) => userMessageUuid === undefined || userMessageUuid === turnId })
 
-    const targeted = await post(app, `/api/sessions/${sessionId}/interrupt`, { userMessageUuid: turnId })
-    const stale = await post(app, `/api/sessions/${sessionId}/interrupt`, { userMessageUuid: otherSessionId })
-    const legacy = await post(app, `/api/sessions/${sessionId}/interrupt`)
-    const invalid = await post(app, `/api/sessions/${sessionId}/interrupt`, { userMessageUuid: 'not-a-uuid' })
+    const targeted = await post(app, `/api/v2/sessions/${sessionId}/interrupt`, { userMessageUuid: turnId })
+    const stale = await post(app, `/api/v2/sessions/${sessionId}/interrupt`, { userMessageUuid: otherSessionId })
+    const legacy = await post(app, `/api/v2/sessions/${sessionId}/interrupt`)
+    const invalid = await post(app, `/api/v2/sessions/${sessionId}/interrupt`, { userMessageUuid: 'not-a-uuid' })
 
     expect(await targeted.json()).toEqual({ interrupted: true })
     expect(await stale.json()).toEqual({ interrupted: false })

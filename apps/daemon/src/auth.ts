@@ -1,13 +1,13 @@
-import type { Context, Hono, Next } from 'hono'
+import type { Context, Next } from 'hono'
 import { type AuthFailure, bearerToken, type ClientAuthenticator, isClientAuthPublicPath } from './client-auth.js'
 import { v2Error } from './v2/api-error.js'
 
-/** Paths of either API version that answer without a session. */
+/** Paths that answer without a session. */
 export function isPublicPath(path: string): boolean {
-  return path === '/api/health' || path === '/api/v2/machine/health' || path === '/api/direct/pair' || path === '/api/v2/auth/direct/pair' || path === '/api/auth/session'
+  return path === '/api/v2/machine/health' || path === '/api/v2/auth/direct/pair'
 }
 
-/** The 401 for a request without a working session: v2 says why (see AuthFailure), v1 only `unauthorized`. */
+/** The 401 for a request without a working session: v2 says why (see AuthFailure); the terminal routes only `unauthorized`. */
 export function unauthorized(c: Context, failure: AuthFailure): Response {
   return c.req.path.startsWith('/api/v2/') ? v2Error(c, 401, failure) : c.json({ error: 'unauthorized' }, 401)
 }
@@ -29,7 +29,6 @@ export function noopAuth(): CottaAuth {
       await next()
       return undefined
     },
-    registerRoutes: () => {},
     trustedClient: () => true,
     watchClient: () => () => true,
   }
@@ -46,7 +45,7 @@ export function createAuth(input: { clientAuthenticator?: Pick<ClientAuthenticat
   }
 
   const middleware = async (c: Context, next: Next) => {
-    // `/api/direct/pair` answers only on the direct listener, where its code is the credential (see direct-pairing).
+    // `/api/v2/auth/direct/pair` answers only on the direct listener, where its code is the credential (see direct-pairing).
     if (isPublicPath(c.req.path) || (input.clientAuthenticator && isClientAuthPublicPath(c.req.path, c.req.method))) {
       await next()
       return
@@ -59,16 +58,8 @@ export function createAuth(input: { clientAuthenticator?: Pick<ClientAuthenticat
     return unauthorized(c, result.failure)
   }
 
-  function registerRoutes(app: Hono): void {
-    app.get('/api/auth/session', (c) => {
-      const client = authenticate(c.req.header('Authorization'))
-      return c.json(client ? { authenticated: true, client: { clientId: client.clientId, name: client.name } } : { authenticated: false })
-    })
-  }
-
   return {
     middleware,
-    registerRoutes,
     /** Whether an `Authorization` header carries a trusted client's session. */
     trustedClient: (authorization: string | undefined) => Boolean(authenticate(authorization)),
     /**

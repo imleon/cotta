@@ -22,8 +22,7 @@ const sessionRequestSchema = z.strictObject({ clientId: z.string().min(1).max(64
 
 /** Paths a client must reach before it holds a session token. */
 export function isClientAuthPublicPath(path: string, method = 'POST'): boolean {
-  if (path === '/api/clients/pairings' || path.startsWith('/api/clients/pairings/') || path === '/api/clients/challenge' || path === '/api/clients/session') return true
-  // v2: `GET /api/v2/auth/session` tells a client whether its token still works, so it needs one.
+  // `GET /api/v2/auth/session` tells a client whether its token still works, so it needs one.
   return path === '/api/v2/auth/pairings' || path.startsWith('/api/v2/auth/pairings/') || path === '/api/v2/auth/challenge' || (path === '/api/v2/auth/session' && method === 'POST')
 }
 
@@ -141,7 +140,7 @@ export class ClientAuthenticator {
   }
 
   /** Machine API v2 auth routes (`/api/v2/auth/*`); errors are `{ error: { code, message } }`. */
-  registerV2Routes(app: Hono): void {
+  registerRoutes(app: Hono): void {
     const machine = { publicKey: this.machine.publicKey, fingerprint: this.machine.fingerprint }
 
     app.post('/api/v2/auth/pairings', async (c) => {
@@ -184,43 +183,6 @@ export class ClientAuthenticator {
 
     // Permanent: the same key can never be trusted again (pairing refuses it); a new key must pair.
     app.delete('/api/v2/auth/clients/:clientId', (c) => (this.revokeClient(c.req.param('clientId')) ? c.json({ ok: true }) : v2Error(c, 404, 'client_not_found')))
-  }
-
-  registerRoutes(app: Hono): void {
-    const machine = { publicKey: this.machine.publicKey, fingerprint: this.machine.fingerprint }
-
-    app.post('/api/clients/pairings', async (c) => {
-      const parsed = pairingRequestSchema.safeParse(await c.req.json().catch(() => null))
-      if (!parsed.success) return c.json({ error: 'invalid_pairing_request' }, 400)
-      try {
-        const request = this.store.requestPairing(parsed.data)
-        return c.json({ code: formatPairingCode(request.code), clientId: request.clientId, fingerprint: request.fingerprint, expiresAtMs: request.expiresAtMs, machine }, 201)
-      } catch (error) {
-        if (error instanceof PairingError) return c.json({ error: error.code }, error.code === 'too_many_pending_pairings' ? 429 : error.code === 'client_revoked' ? 403 : 400)
-        throw error
-      }
-    })
-
-    app.get('/api/clients/pairings/:code', (c) => {
-      const pairing = this.pairingStatus(c.req.param('code'))
-      return pairing ? c.json({ ...pairing, machine }) : c.json({ error: 'pairing_not_found' }, 404)
-    })
-
-    app.post('/api/clients/challenge', async (c) => {
-      const parsed = challengeRequestSchema.safeParse(await c.req.json().catch(() => null))
-      if (!parsed.success) return c.json({ error: 'invalid_challenge_request' }, 400)
-      const challenge = this.challenge(parsed.data.clientId)
-      if (!challenge) return c.json({ error: 'client_not_trusted' }, 403)
-      return c.json({ ...challenge, machine })
-    })
-
-    app.post('/api/clients/session', async (c) => {
-      const parsed = sessionRequestSchema.safeParse(await c.req.json().catch(() => null))
-      if (!parsed.success) return c.json({ error: 'invalid_session_request' }, 400)
-      const session = this.openSession(parsed.data)
-      if (!session) return c.json({ error: 'client_authentication_failed' }, 401)
-      return c.json(session)
-    })
   }
 }
 

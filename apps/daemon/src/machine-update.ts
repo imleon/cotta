@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { Hono } from 'hono'
 import { z } from 'zod'
 import { cottaHome } from './cotta-home.js'
 
@@ -64,17 +63,12 @@ export const detachedSpawn: UpdateSpawner = (script, logFile) => {
   }
 }
 
-/**
- * `POST /api/machine/update { version }`: starts the update and answers at once (202); the daemon restarts on the new
- * version shortly after. `GET /api/machine/update` reads the last update's log, to show why one did not finish.
- * Only an installed daemon (install.sh or npm) updates; a source checkout answers 409.
- */
 /** How long a started update keeps others out: as long as the App waits for one (a failed one must not block forever). */
 const UPDATE_IN_PROGRESS_MS = 5 * 60 * 1000
 
 export type MachineUpdater = ReturnType<typeof createMachineUpdater>
 
-/** Starts installed-daemon updates, one at a time, and reads the last one's log. Shared by both API versions. */
+/** Starts installed-daemon updates, one at a time, and reads the last one's log.  */
 export function createMachineUpdater(options: { installRoot?: string; home?: string; spawn?: UpdateSpawner; service?: boolean; now?: () => number } = {}) {
   const home = options.home ?? cottaHome()
   const now = options.now ?? Date.now
@@ -101,15 +95,4 @@ export function createMachineUpdater(options: { installRoot?: string; home?: str
       return existsSync(file) ? readFileSync(file, 'utf8').split('\n').slice(-30).join('\n') : null
     },
   }
-}
-
-export function registerMachineUpdateRoutes(app: Hono, updater: MachineUpdater = createMachineUpdater()): void {
-  app.post('/api/machine/update', async (c) => {
-    const parsed = updateRequestSchema.safeParse(await c.req.json().catch(() => null))
-    if (!parsed.success) return c.json({ error: 'invalid_version' }, 400)
-    const started = updater.start(parsed.data.version)
-    if (!started.ok) return c.json({ error: started.error }, 409)
-    return c.json({ status: 'started', version: parsed.data.version }, 202)
-  })
-  app.get('/api/machine/update', (c) => c.json({ log: updater.log() }))
 }

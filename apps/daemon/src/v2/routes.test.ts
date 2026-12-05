@@ -67,7 +67,7 @@ async function readEvents(response: Response, done: (events: SessionEventV2[]) =
 describe('Machine API v2 routes', () => {
   it('answers health with the route versions, and errors in the v2 shape', async () => {
     const { app } = liveApp()
-    expect(await (await app.request('/api/v2/machine/health')).json()).toMatchObject({ ok: true, apiVersions: [1, 2] })
+    expect(await (await app.request('/api/v2/machine/health')).json()).toMatchObject({ ok: true, apiVersions: [2] })
     const missing = await app.request('/api/v2/sessions/nope/timeline')
     expect(missing.status).toBe(404)
     expect(await missing.json()).toEqual({ error: { code: 'session_not_found', message: 'session not found' } })

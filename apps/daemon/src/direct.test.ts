@@ -152,16 +152,16 @@ describe('direct listener guard', () => {
 
   it('serves only health, pairing and the challenge without a token', async () => {
     const { app: created } = await app()
-    for (const path of ['/', '/api/auth/session', '/api/projects', '/api/settings']) {
+    for (const path of ['/', '/api/v2/auth/session', '/api/v2/projects', '/api/v2/machine/settings']) {
       expect((await created.request(path, {}, direct)).status, path).toBe(401)
     }
-    expect((await created.request('/api/health', {}, direct)).status).toBe(200)
-    expect((await created.request('/api/clients/challenge', { method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json' } }, direct)).status).toBe(400)
+    expect((await created.request('/api/v2/machine/health', {}, direct)).status).toBe(200)
+    expect((await created.request('/api/v2/auth/challenge', { method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json' } }, direct)).status).toBe(400)
   })
 
   it("lets a trusted client's token through on the direct listener", async () => {
     const { app: created, token } = await app()
-    const response = await created.request('/api/projects', { headers: { Authorization: `Bearer ${token()}` } }, direct)
+    const response = await created.request('/api/v2/projects', { headers: { Authorization: `Bearer ${token()}` } }, direct)
     expect(response.status).toBe(200)
   })
 
@@ -171,8 +171,8 @@ describe('direct listener guard', () => {
     pairing.addCode(code)
     const { request } = pairRequest(code, `sha256:${'c'.repeat(64)}`)
     const init = { method: 'POST', body: JSON.stringify(request), headers: { 'Content-Type': 'application/json' } }
-    expect((await created.request('/api/direct/pair', init)).status).toBe(404)
-    expect((await created.request('/api/direct/pair', init, direct)).status).toBe(200)
+    expect((await created.request('/api/v2/auth/direct/pair', init)).status).toBe(404)
+    expect((await created.request('/api/v2/auth/direct/pair', init, direct)).status).toBe(200)
   })
 
   it('denies everything but the public paths when the app has no client authentication', async () => {
@@ -331,11 +331,14 @@ describe('DirectListener', () => {
     const seen = (await getOverTls(port, '/')).fingerprint
     const { client, request, expectedDaemonProof } = pairRequest(code, seen)
     const response = await new Promise<{ status: number; body: string }>((resolve, reject) => {
-      const outgoing = httpsRequest({ host: '127.0.0.1', port, path: '/api/direct/pair', method: 'POST', rejectUnauthorized: false, headers: { 'Content-Type': 'application/json' } }, (incoming) => {
-        let body = ''
-        incoming.on('data', (chunk) => (body += chunk))
-        incoming.on('end', () => resolve({ status: incoming.statusCode ?? 0, body }))
-      })
+      const outgoing = httpsRequest(
+        { host: '127.0.0.1', port, path: '/api/v2/auth/direct/pair', method: 'POST', rejectUnauthorized: false, headers: { 'Content-Type': 'application/json' } },
+        (incoming) => {
+          let body = ''
+          incoming.on('data', (chunk) => (body += chunk))
+          incoming.on('end', () => resolve({ status: incoming.statusCode ?? 0, body }))
+        },
+      )
       outgoing.on('error', reject)
       outgoing.end(JSON.stringify(request))
     })

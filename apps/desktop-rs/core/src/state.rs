@@ -35,6 +35,14 @@ pub enum MachineState {
         user_code: Option<String>,
         verification_url: Option<String>,
     },
+    /// A direct machine not paired yet: the user runs `install_command` (or `connect_command`, when Cotta is installed)
+    /// on it; the app keeps trying `address` and pairs as soon as the machine listens with the code.
+    AwaitingConnect {
+        address: String,
+        install_command: Option<String>,
+        connect_command: String,
+        code_expires_at_ms: i64,
+    },
     /// Pairing this app's key with the daemon.
     Pairing,
     Ready {
@@ -87,6 +95,7 @@ impl std::fmt::Debug for MachineState {
                     MachineState::Unregistered { .. } => "Unregistered",
                     MachineState::Registering { .. } => "Registering",
                     MachineState::Pairing => "Pairing",
+                    MachineState::AwaitingConnect { .. } => "AwaitingConnect",
                     _ => "?",
                 }
             ),
@@ -106,6 +115,8 @@ pub enum MachineAction {
     Lost(String),
     /// The machine was removed: its connection ends.
     Close,
+    /// A direct machine not paired yet: a fresh pairing code.
+    NewCode,
 }
 
 /// `a` compared with `b` as Cotta versions (`0.2.0-alpha.21`): numeric parts, then a pre-release sorts before the

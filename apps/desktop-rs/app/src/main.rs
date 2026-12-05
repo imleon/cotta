@@ -33,16 +33,19 @@ fn sidebar(s: &App, k: &Kit) -> El {
                     SideRow::New(m, p) => format!("n:{}:{}", s.machines[*m].id, s.machines[*m].projects[*p].summary.id),
                     SideRow::Session(m, p, j) => format!("s:{}:{}", s.machines[*m].id, s.machines[*m].projects[*p].sessions[*j].id),
                     SideRow::More(m, p) => format!("m:{}:{}", s.machines[*m].id, s.machines[*m].projects[*p].summary.id),
+                    SideRow::Account(i) => format!("account:{}", s.account[*i].machine_id),
                 })
             },
             move |s: &App, i| side_row(s, i, &kit),
         )
+        .footer(machines::account_footer(s, k))
         .build(k)
 }
 
 fn side_row(s: &App, i: usize, k: &Kit) -> El {
     match s.side_rows[i].clone() {
         SideRow::Machine(m) => machines::sidebar_row(s, m, k),
+        SideRow::Account(i) => machines::account_row(s, i, k),
         SideRow::Project(m, p) => {
             let project = &s.machines[m].projects[p];
             SidebarRow::new(format!("{} {}", if project.open { "▾" } else { "▸" }, project.summary.name))
@@ -102,7 +105,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let mut layer = Vec::new();
     let here = s.here();
     let open = s.draft.is_some() || s.selected.is_some();
-    let main = if !open && !here.state.ready() {
+    let main = if let Some(id) = &s.account_view {
+        machines::account_view(s, id, &k)
+    } else if !open && !here.state.ready() {
         setup::view(here, &k)
     } else {
         let mut main = col().key("main").w_full().h_full().min_h(0.0);

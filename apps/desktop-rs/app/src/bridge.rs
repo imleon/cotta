@@ -54,6 +54,13 @@ impl Core {
                 open_url: open_url.clone(),
             },
         );
+        let cloud = cotta_core::cloud::Cloud::new(
+            cotta_core::cloud::cloud_url(),
+            cotta_core::identity::store_for("cloud-token"),
+            format!("Cotta on {host}"),
+            identity.client_id.clone(),
+            open_url.clone(),
+        );
         let directory = Directory::start(
             Shared {
                 runtime: runtime.handle().clone(),
@@ -64,6 +71,7 @@ impl Core {
                 client_name: format!("Cotta on {host}"),
                 open_url,
             },
+            cloud,
             local,
         );
         Ok(Core { runtime, directory })
@@ -81,13 +89,39 @@ fn hostname() -> String {
         .unwrap_or_else(|| "this Mac".into())
 }
 
-/// Follows the directory's list (machines added and removed) into the app.
+/// Follows the directory (machines added, removed or renamed), the account's unpaired machines and the sign-in into
+/// the app.
 pub fn follow_directory(core: &Core, handle: AppHandle<App>) {
-    let mut list = core.directory.list.subscribe();
+    let mut list = core.directory.list();
+    let h = handle.clone();
     core.runtime.spawn(async move {
-        while list.changed().await.is_ok() {
+        loop {
             let entries = list.borrow_and_update().clone();
-            handle.update(move |s, _| s.machines_listed(entries));
+            h.update(move |s, _| s.machines_listed(entries));
+            if list.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut account = core.directory.account();
+    let h = handle.clone();
+    core.runtime.spawn(async move {
+        loop {
+            let machines = account.borrow_and_update().clone();
+            h.update(move |s, _| s.account_listed(machines));
+            if account.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut cloud = core.directory.cloud().state.subscribe();
+    core.runtime.spawn(async move {
+        loop {
+            let state = cloud.borrow_and_update().clone();
+            handle.update(move |s, _| s.cloud = state);
+            if cloud.changed().await.is_err() {
+                return;
+            }
         }
     });
 }

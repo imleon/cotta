@@ -22,6 +22,7 @@ pub enum IdentityError {
 pub trait SecretStore: Send + Sync {
     fn load(&self) -> Result<Option<Vec<u8>>, IdentityError>;
     fn save(&self, secret: &[u8]) -> Result<(), IdentityError>;
+    fn delete(&self) -> Result<(), IdentityError>;
 }
 
 pub struct KeychainStore {
@@ -42,6 +43,13 @@ impl SecretStore for KeychainStore {
     fn save(&self, secret: &[u8]) -> Result<(), IdentityError> {
         security_framework::passwords::set_generic_password(&self.service, &self.account, secret)
             .map_err(|error| IdentityError::Keychain(error.to_string()))
+    }
+
+    fn delete(&self) -> Result<(), IdentityError> {
+        match security_framework::passwords::delete_generic_password(&self.service, &self.account) {
+            Err(error) if error.code() != -25300 => Err(IdentityError::Keychain(error.to_string())),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -74,16 +82,28 @@ impl SecretStore for FileStore {
         std::fs::rename(temporary, &self.0)?;
         Ok(())
     }
+
+    fn delete(&self) -> Result<(), IdentityError> {
+        match std::fs::remove_file(&self.0) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The store this build uses.
 pub fn default_store() -> Box<dyn SecretStore> {
+    store_for("client-key")
+}
+
+/// A secret of this app by name: a Keychain item, or a `<name>.dev` file in development builds.
+pub fn store_for(name: &str) -> Box<dyn SecretStore> {
     if crate::paths::development() {
-        Box::new(FileStore(crate::paths::data_dir().join("client-key.dev")))
+        Box::new(FileStore(crate::paths::data_dir().join(format!("{name}.dev"))))
     } else {
         Box::new(KeychainStore {
             service: crate::paths::BUNDLE_ID.to_owned(),
-            account: "client-key".to_owned(),
+            account: name.to_owned(),
         })
     }
 }

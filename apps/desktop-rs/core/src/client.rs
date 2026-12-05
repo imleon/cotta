@@ -45,6 +45,11 @@ impl ClientError {
     pub fn unreachable(&self) -> bool {
         matches!(self, ClientError::Transport(_))
     }
+
+    /// A pinned connection met another certificate than the one paired with.
+    pub fn certificate_mismatch(&self) -> bool {
+        matches!(self, ClientError::Transport(message) if message.contains(crate::pin::MISMATCH))
+    }
 }
 
 impl From<reqwest::Error> for ClientError {

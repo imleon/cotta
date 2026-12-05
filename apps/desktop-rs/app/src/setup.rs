@@ -74,6 +74,31 @@ fn step(machine: &Machine, k: &Kit) -> (String, Option<String>, Vec<El>) {
             user_code.clone().map(|c| format!("Code {c}")),
             vec![b("Cancel", MachineAction::CancelRegister, false)],
         ),
+        MachineState::AwaitingConnect {
+            install_command,
+            connect_command,
+            code_expires_at_ms,
+            ..
+        } => {
+            let minutes = ((code_expires_at_ms - now_ms()) / 60_000).max(0);
+            let mut body = String::new();
+            if let Some(install) = install_command {
+                body.push_str(&format!(
+                    "Run this on the machine to install Cotta and connect:\n{install}\n\nIf Cotta is already installed there:\n"
+                ));
+            } else {
+                body.push_str("Run this on the machine:\n");
+            }
+            body.push_str(connect_command);
+            body.push_str(&format!(
+                "\n\nThe code in it works for about {minutes} more minutes. Cotta pairs as soon as the machine listens."
+            ));
+            (
+                format!("Connect {label}"),
+                Some(body),
+                vec![b("New code", MachineAction::NewCode, false)],
+            )
+        }
         MachineState::Pairing => (format!("Pairing Cotta with {name}…"), None, vec![]),
         MachineState::Ready { .. } => ("Connected".into(), None, vec![]),
         MachineState::Reconnecting { message, .. } => (
@@ -85,6 +110,12 @@ fn step(machine: &Machine, k: &Kit) -> (String, Option<String>, Vec<El>) {
     }
 }
 
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 /// A word or two on how the machine is, for its sidebar row.
 pub fn status(state: &MachineState) -> &'static str {
     match state {
@@ -93,6 +124,7 @@ pub fn status(state: &MachineState) -> &'static str {
         MachineState::Reconnecting { .. } => "Reconnecting…",
         MachineState::Installing | MachineState::Updating { .. } | MachineState::Starting => "Setting up…",
         MachineState::Error { .. } => "Can't connect",
+        MachineState::AwaitingConnect { .. } => "Waiting for it to connect…",
         _ => "Needs setup",
     }
 }

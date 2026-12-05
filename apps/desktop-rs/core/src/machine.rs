@@ -55,6 +55,10 @@ pub struct MachineHandle {
 }
 
 impl MachineHandle {
+    pub(crate) fn new(state: watch::Receiver<MachineState>, actions: mpsc::UnboundedSender<MachineAction>) -> MachineHandle {
+        MachineHandle { state, actions }
+    }
+
     pub fn act(&self, action: MachineAction) {
         let _ = self.actions.send(action);
     }
@@ -242,6 +246,7 @@ impl Machine {
                 Next::Stop
             }
             MachineAction::Retry => Next::Advance,
+            MachineAction::NewCode => Next::Wait,
             MachineAction::TrustHost => {
                 if let (Via::Ssh(ssh), Some(entries)) = (&self.options.via, self.pending_hosts.take())
                     && let Err(error) = ssh.trust(&entries)

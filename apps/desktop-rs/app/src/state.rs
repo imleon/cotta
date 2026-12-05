@@ -8,7 +8,8 @@ use cotta_core::api::{
     SessionSummary, SettingsV2, TimelineBlockV2, TurnV2,
 };
 use cotta_core::client::MachineClient;
-use cotta_core::directory::{MachineEntry, MachineKind};
+use cotta_core::cloud::CloudState;
+use cotta_core::directory::{AccountMachine, MachineEntry, MachineKind};
 use cotta_core::machine::MachineHandle;
 use cotta_core::state::{MachineAction, MachineState};
 use cotta_core::timeline::{Change, SessionTimeline, block_id};
@@ -78,6 +79,8 @@ pub enum SideRow {
     New(usize, usize),
     Session(usize, usize, usize),
     More(usize, usize),
+    /// A machine on the account that this app hasn't paired.
+    Account(usize),
 }
 
 /// What the main pane shows for the selected session. A load answer for an older `attempt` changes nothing.
@@ -151,8 +154,9 @@ pub const MODES: [(PermissionMode, &str); 6] = [
     (PermissionMode::BypassPermissions, "Bypass permissions"),
 ];
 
-/// The Add machine dialog.
+/// The Add machine dialog: over SSH, or directly by address.
 pub struct AddMachine {
+    pub direct: bool,
     pub destination: TextEdit,
     pub error: Option<String>,
 }
@@ -191,6 +195,11 @@ pub struct App {
     pub adding: Option<AddMachine>,
     /// The machine whose removal waits for confirmation.
     pub removing: Option<String>,
+    /// The account's machines this app hasn't paired.
+    pub account: Vec<AccountMachine>,
+    /// The account machine the main pane shows, instead of the current machine.
+    pub account_view: Option<String>,
+    pub cloud: CloudState,
 }
 
 impl App {
@@ -224,6 +233,9 @@ impl App {
             spare: TextEdit::new(""),
             adding: None,
             removing: None,
+            account: Vec::new(),
+            account_view: None,
+            cloud: CloudState::SignedOut { error: None },
         };
         for machine in &app.machines {
             crate::bridge::follow_machine(&app, machine);
@@ -260,7 +272,9 @@ impl App {
     pub fn machines_listed(&mut self, entries: Vec<MachineEntry>) {
         self.machines.retain(|m| entries.iter().any(|e| e.id == m.id));
         for entry in entries {
-            if self.machine(&entry.id).is_none() {
+            if let Some(machine) = self.machine_mut(&entry.id) {
+                machine.label = entry.label;
+            } else {
                 let machine = Machine::new(entry);
                 crate::bridge::follow_machine(self, &machine);
                 self.machines.push(machine);
@@ -322,11 +336,43 @@ impl App {
                 }
             }
         }
+        rows.extend((0..self.account.len()).map(SideRow::Account));
         self.side_rows = rows;
+    }
+
+    pub fn account_listed(&mut self, machines: Vec<AccountMachine>) {
+        self.account = machines;
+        if self
+            .account_view
+            .as_ref()
+            .is_some_and(|id| !self.account.iter().any(|m| &m.machine_id == id))
+        {
+            self.account_view = None;
+        }
+        self.rebuild_side_rows();
+    }
+
+    pub fn show_account_machine(&mut self, machine_id: String) {
+        self.close_session();
+        self.account_view = Some(machine_id);
+    }
+
+    /// Pairs an account machine directly at the address it reported.
+    pub fn pair_account_machine(&mut self, address: String) {
+        match self.core.directory.add_direct(&address) {
+            Ok(id) => {
+                let entries = self.core.directory.entries();
+                self.machines_listed(entries);
+                self.focus(id);
+                self.close_session();
+            }
+            Err(error) => self.notice = Some(error),
+        }
     }
 
     /// Clears the open session or new session.
     fn close_session(&mut self) {
+        self.account_view = None;
         self.selected = None;
         self.draft = None;
         self.attempt += 1;
@@ -347,6 +393,7 @@ impl App {
 
     /// A machine's row: opens or closes it, and shows its setup while it isn't connected.
     pub fn machine_pressed(&mut self, id: String) {
+        self.account_view = None;
         let ready = self.machine(&id).is_some_and(|m| m.state.ready());
         if let Some(machine) = self.machine_mut(&id) {
             machine.open = !machine.open || !ready;
@@ -360,6 +407,7 @@ impl App {
 
     pub fn select(&mut self, machine: String, session_id: String) {
         self.focus(machine);
+        self.account_view = None;
         if self.selected.as_deref() == Some(session_id.as_str()) && matches!(self.timeline, Timeline::Ready(_)) {
             return;
         }
@@ -892,6 +940,7 @@ impl App {
 
     pub fn open_add_machine(&mut self) {
         self.adding = Some(AddMachine {
+            direct: false,
             destination: TextEdit::new(""),
             error: None,
         });
@@ -900,7 +949,12 @@ impl App {
     /// Adds the SSH machine typed in the dialog and shows its setup.
     pub fn add_machine(&mut self) {
         let Some(adding) = &mut self.adding else { return };
-        match self.core.directory.add_ssh(&adding.destination.text) {
+        let added = if adding.direct {
+            self.core.directory.add_direct(&adding.destination.text)
+        } else {
+            self.core.directory.add_ssh(&adding.destination.text)
+        };
+        match added {
             Ok(id) => {
                 self.adding = None;
                 let entries = self.core.directory.entries();

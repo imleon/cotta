@@ -37,6 +37,13 @@ impl Core {
         let custom = std::env::var_os("COTTA_DESKTOP_CLI").map(std::path::PathBuf::from);
         let release = (!development && custom.is_none()).then(|| cotta_core::paths::app_version().to_owned());
         let host = hostname();
+        let cloud = cotta_core::cloud::Cloud::new(
+            cotta_core::cloud::cloud_url(),
+            cotta_core::identity::store_for("cloud-token"),
+            format!("Cotta on {host}"),
+            identity.client_id.clone(),
+            open_url.clone(),
+        );
         let local = spawn_machine(
             runtime.handle(),
             identity.clone(),
@@ -54,14 +61,8 @@ impl Core {
                 register_name: Some(host.clone()),
                 client_name: format!("Cotta on {host}"),
                 open_url: open_url.clone(),
+                account: Some(cloud.clone()),
             },
-        );
-        let cloud = cotta_core::cloud::Cloud::new(
-            cotta_core::cloud::cloud_url(),
-            cotta_core::identity::store_for("cloud-token"),
-            format!("Cotta on {host}"),
-            identity.client_id.clone(),
-            open_url.clone(),
         );
         let directory = Directory::start(
             Shared {
@@ -139,7 +140,7 @@ pub fn follow_directory(core: &Core, handle: AppHandle<App>) {
     core.runtime.spawn(async move {
         loop {
             let state = cloud.borrow_and_update().clone();
-            handle.update(move |s, _| s.cloud = state);
+            handle.update(move |s, _| s.cloud_changed(state));
             if cloud.changed().await.is_err() {
                 return;
             }

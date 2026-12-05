@@ -124,6 +124,10 @@ impl Cloud {
         })
     }
 
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
     pub fn signed_in(&self) -> bool {
         self.stored.lock().unwrap().is_some()
     }
@@ -268,6 +272,54 @@ impl Cloud {
     }
 }
 
+impl Cloud {
+    /// Approves a machine's registration (the code `cotta register` printed) for the signed-in account, as its
+    /// activation page would; the machine's new id.
+    pub async fn approve_registration(&self, user_code: &str) -> Result<String, String> {
+        let token = self
+            .stored
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.token.clone())
+            .ok_or("Sign in to register machines.")?;
+        let response = self
+            .http
+            .post(format!("{}/v1/machines/registrations/approve", self.url))
+            .bearer_auth(token)
+            .json(&json!({ "userCode": user_code }))
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| format!("Could not reach your Cotta account: {e}"))?;
+        let status = response.status();
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Answer {
+            machine_id: Option<String>,
+            error: Option<String>,
+        }
+        let answer: Answer = response.json().await.unwrap_or(Answer {
+            machine_id: None,
+            error: None,
+        });
+        match (status.is_success(), answer.machine_id, answer.error.as_deref()) {
+            (true, Some(id), _) => Ok(id),
+            (_, _, Some("machine_already_registered")) => {
+                Err("This machine's key is already registered to another Cotta account. Remove it there first.".to_owned())
+            }
+            (_, _, Some("registration_not_found")) => Err("The registration expired. Try again.".to_owned()),
+            _ if status == reqwest::StatusCode::UNAUTHORIZED => Err("Your sign-in expired. Sign in again.".to_owned()),
+            _ => Err(format!("Your Cotta account refused the registration ({status}).")),
+        }
+    }
+
+    /// Whether `machine_id` is one of the signed-in account's machines; None when that can't be told now.
+    pub async fn owns(&self, machine_id: &str) -> Option<bool> {
+        Some(self.machines().await?.iter().any(|m| m.machine_id == machine_id))
+    }
+}
+
 /// Waits for the browser's callback for this sign-in (anything else on the port is turned away); its code, or the
 /// error the cloud sent.
 async fn callback(listener: &tokio::net::TcpListener, state: &str) -> Result<String, String> {
@@ -383,6 +435,11 @@ mod tests {
                     assert_eq!(body["code"], "the-code");
                     assert_eq!(body["clientId"], "client-1");
                     r#"{"token":"tok","expiresAtMs":0,"account":{"githubLogin":"octo"}}"#.to_owned()
+                } else if head.starts_with("POST /v1/machines/registrations/approve") {
+                    assert!(head.contains("Bearer tok") || head.contains("bearer tok"));
+                    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                    assert_eq!(body["userCode"], "ABCD-EFGH");
+                    r#"{"machineId":"m2"}"#.to_owned()
                 } else if head.starts_with("GET /v1/machines") {
                     assert!(head.contains("Bearer tok") || head.contains("bearer tok"));
                     r#"{"machines":[{"machineId":"m1","name":"tw","fingerprint":"SHA256:x","online":true,"addresses":[{"url":"https://10.0.0.5:3443","certificateFingerprint":"sha256:ab"}],"platform":"linux"}]}"#.to_owned()
@@ -437,5 +494,8 @@ mod tests {
         assert_eq!(machines[0].address(), Some(("10.0.0.5".to_owned(), 3443)));
         assert_eq!(address_for(&machines, "SHA256:x", "sha256:ab"), Some(("10.0.0.5".to_owned(), 3443)));
         assert_eq!(address_for(&machines, "SHA256:x", "sha256:other"), None);
+        assert_eq!(cloud.approve_registration("ABCD-EFGH").await, Ok("m2".to_owned()));
+        assert_eq!(cloud.owns("m1").await, Some(true));
+        assert_eq!(cloud.owns("m9").await, Some(false));
     }
 }

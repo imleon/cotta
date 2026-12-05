@@ -229,6 +229,7 @@ pub struct App {
 
 impl App {
     pub fn new(handle: AppHandle<App>, core: Arc<Core>) -> App {
+        let core_cloud = core.directory.cloud().clone();
         let machines: Vec<Machine> = core.directory.entries().into_iter().map(Machine::new).collect();
         let mut app = App {
             handle,
@@ -260,7 +261,7 @@ impl App {
             removing: None,
             account: Vec::new(),
             account_view: None,
-            cloud: CloudState::SignedOut { error: None },
+            cloud: core_cloud.state.borrow().clone(),
             update: cotta_core::update::UpdateState::Idle,
             subagents: Vec::new(),
             whole: HashSet::new(),
@@ -397,6 +398,17 @@ impl App {
             }
             Err(error) => self.notice = Some(error),
         }
+    }
+
+    /// The account's state changed; signed out, nothing stays open (the machines disconnect).
+    pub fn cloud_changed(&mut self, state: CloudState) {
+        if matches!(state, CloudState::SignedOut { .. }) && !matches!(self.cloud, CloudState::SignedOut { .. }) {
+            self.close_session();
+            self.adding = None;
+            self.removing = None;
+            self.folder = None;
+        }
+        self.cloud = state;
     }
 
     /// Clears the open session or new session.

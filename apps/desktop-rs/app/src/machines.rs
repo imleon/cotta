@@ -105,6 +105,48 @@ pub fn account_view(s: &App, machine_id: &str, k: &Kit) -> El {
         .child(actions)
 }
 
+/// The whole window while signed out: Cotta is used only through a Cotta account, This Mac included.
+pub fn sign_in_view(s: &App, k: &Kit) -> El {
+    let (body, button) = match &s.cloud {
+        CloudState::SigningIn => (
+            "Continue in your browser…".to_owned(),
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut App| s.core.directory.cloud().cancel_sign_in())
+                .build(k)
+                .key("sign-in-cancel"),
+        ),
+        CloudState::SignedOut { error } => (
+            error
+                .clone()
+                .unwrap_or_else(|| "Sign in with GitHub to use your machines, this Mac included.".to_owned()),
+            Button::new("Sign in")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut App| s.core.directory.sign_in())
+                .build(k)
+                .key("sign-in"),
+        ),
+        CloudState::SignedIn { .. } => (String::new(), col()),
+    };
+    col()
+        .key("sign-in-view")
+        .w_full()
+        .h_full()
+        .center()
+        .gap(12.0)
+        .px(48.0)
+        .child(text("Sign in to Cotta").font(k.ty.body_medium).color(k.c.text_base))
+        .child(
+            text(body)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .align(rune::Align::Center)
+                .max_w(420.0),
+        )
+        .child(button)
+}
+
 /// The sign-in to the user's Cotta account, at the sidebar's foot.
 pub fn account_footer(s: &App, k: &Kit) -> El {
     let small = |label: &str, key: &str, f: fn(&mut App)| {

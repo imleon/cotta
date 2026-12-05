@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::cli::{DaemonCli, DaemonStatus};
 use crate::client::{ClientError, KnownMachine, MachineClient};
+use crate::cloud::Cloud;
 use crate::identity::ClientIdentity;
 use crate::ssh::{DIAGNOSE, HostCheck, Ssh, Tunnel};
 use crate::state::{MachineAction, MachineState, compare_versions};
@@ -45,6 +46,9 @@ pub struct MachineOptions {
     /// How this app is named on the machine ("Cotta on <host>").
     pub client_name: String,
     pub open_url: Arc<dyn Fn(String) + Send + Sync>,
+    /// The Cotta account the app signs in to: nothing is connected while signed out, the machine is registered to it
+    /// (approved by the app, without the browser), and one on another account isn't used. None: no account needed.
+    pub account: Option<Arc<Cloud>>,
 }
 
 /// One machine's connection, as the app holds it.
@@ -293,7 +297,11 @@ impl Machine {
             }
             MachineAction::Start => self.start().await,
             MachineAction::Register => {
-                self.register();
+                self.register(false);
+                Next::Wait
+            }
+            MachineAction::Reregister => {
+                self.register(true);
                 Next::Wait
             }
             MachineAction::CancelRegister => {
@@ -345,12 +353,18 @@ impl Machine {
         Next::Wait
     }
 
-    /// Runs `cotta register` and opens its approval link in the browser; the step ends when the command does.
-    fn register(&mut self) {
-        let MachineState::Unregistered { fingerprint } = self.current() else {
-            return;
+    /// Runs `cotta register` (`--replace` for a machine its account lost) and approves its code for the app's
+    /// account, or without one opens its approval link in the browser; the step ends when the command does.
+    fn register(&mut self, replace: bool) {
+        let fingerprint = match (self.current(), replace) {
+            (MachineState::Unregistered { fingerprint }, false) | (MachineState::NotOnAccount { fingerprint, .. }, true) => fingerprint,
+            _ => return,
         };
         if self.registration.is_some() {
+            return;
+        }
+        let account = self.options.account.clone();
+        if account.as_ref().is_some_and(|a| !a.signed_in()) {
             return;
         }
         self.set(MachineState::Registering {
@@ -367,31 +381,62 @@ impl Machine {
             self.options.label.clone(),
         );
         self.registration = Some(tokio::spawn(async move {
+            let cloud_url = account.as_ref().map(|a| a.url().to_owned());
             let mut args = vec!["register"];
+            if let Some(url) = &cloud_url {
+                args.extend(["--cloud", url]);
+            }
             if let Some(name) = &name {
                 args.extend(["--name", name]);
             }
+            if replace {
+                args.push("--replace");
+            }
             let mut output: Vec<String> = Vec::new();
             let mut opened = false;
-            let code = cli
-                .stream(&args, |line| {
-                    output.push(line.to_owned());
-                    if !opened
-                        && let Some(url) = line
-                            .split_whitespace()
-                            .find(|w| w.starts_with("http") && w.contains("/activate?code="))
-                    {
-                        opened = true;
-                        let user_code = url.split("code=").nth(1).map(str::to_owned);
-                        state.send_replace(MachineState::Registering {
-                            fingerprint: fingerprint.clone(),
-                            user_code,
-                            verification_url: Some(url.to_owned()),
-                        });
-                        open(url.to_owned());
+            let (code_tx, mut code_rx) = mpsc::unbounded_channel::<String>();
+            let command = cli.stream(&args, |line| {
+                output.push(line.to_owned());
+                if !opened
+                    && let Some(url) = line
+                        .split_whitespace()
+                        .find(|w| w.starts_with("http") && w.contains("/activate?code="))
+                {
+                    opened = true;
+                    let user_code = url.split("code=").nth(1).map(str::to_owned);
+                    state.send_replace(MachineState::Registering {
+                        fingerprint: fingerprint.clone(),
+                        user_code: user_code.clone(),
+                        verification_url: Some(url.to_owned()),
+                    });
+                    match (&account, user_code) {
+                        (Some(_), Some(user_code)) => {
+                            let _ = code_tx.send(user_code);
+                        }
+                        _ => open(url.to_owned()),
                     }
-                })
-                .await;
+                }
+            });
+            // With an account the app approves the code itself; a refusal ends the command (it would wait for nothing).
+            let approve = async {
+                let Some(account) = &account else {
+                    return std::future::pending().await;
+                };
+                let Some(user_code) = code_rx.recv().await else {
+                    return std::future::pending().await;
+                };
+                match account.approve_registration(&user_code).await {
+                    Ok(_) => std::future::pending().await,
+                    Err(error) => error,
+                }
+            };
+            let code = tokio::select! {
+                code = command => code,
+                refused = approve => {
+                    state.send_replace(MachineState::Error { message: refused, details: None });
+                    return;
+                }
+            };
             if code != Some(0) {
                 let message = if opened {
                     "Registration did not finish (the code expired or was not approved). Try again.".to_owned()
@@ -434,7 +479,12 @@ impl Machine {
                 if state.ready() {
                     self.reconnect_attempt = None;
                 }
+                let unregistered = matches!(state, MachineState::Unregistered { .. });
                 self.set(state);
+                // Signed in, registering needs nothing from the user.
+                if unregistered && self.options.account.is_some() {
+                    self.register(false);
+                }
             }
             Err(message) if self.reconnect_attempt.is_some() => self.schedule_reconnect(message),
             Err(message) => self.set(MachineState::Error { message, details: None }),
@@ -443,6 +493,10 @@ impl Machine {
 
     /// Works out the current step, taking the automatic ones (updating, pairing, signing in).
     async fn connect(&mut self) -> Result<MachineState, String> {
+        if self.options.account.as_ref().is_some_and(|a| !a.signed_in()) {
+            self.tunnel = None;
+            return Ok(MachineState::SignedOut);
+        }
         if let Via::Ssh(ssh) = &self.options.via
             && !self.host_trusted
         {
@@ -480,8 +534,17 @@ impl Machine {
             self.update_tried = true;
             status = self.update(status, &release).await?;
         }
-        if status.machine.machine_id.is_none() {
+        let Some(machine_id) = status.machine.machine_id.clone() else {
             return Ok(MachineState::Unregistered {
+                fingerprint: status.machine.fingerprint,
+            });
+        };
+        // Not known while the account can't be reached: the machine is used as before.
+        if let Some(account) = &self.options.account
+            && account.owns(&machine_id).await == Some(false)
+        {
+            return Ok(MachineState::NotOnAccount {
+                machine_id,
                 fingerprint: status.machine.fingerprint,
             });
         }

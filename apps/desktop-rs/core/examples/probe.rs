@@ -30,6 +30,7 @@ fn main() {
             register_name: None,
             client_name: "Cotta (probe)".into(),
             open_url: Arc::new(|url| println!("open {url}")),
+            account: None,
         },
     );
     runtime.block_on(async move {

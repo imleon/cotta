@@ -7,6 +7,14 @@ use crate::client::MachineClient;
 #[derive(Clone)]
 pub enum MachineState {
     Checking,
+    /// The app isn't signed in to a Cotta account: no machine is connected until it is.
+    SignedOut,
+    /// The machine is registered (as `machine_id`), but not to the account the app is signed in to: the account
+    /// removed it, or it is another account's.
+    NotOnAccount {
+        machine_id: String,
+        fingerprint: String,
+    },
     /// SSH: the host's key isn't known yet; connecting needs the user to confirm these fingerprints.
     HostUnknown {
         fingerprints: Vec<String>,
@@ -86,6 +94,8 @@ impl std::fmt::Debug for MachineState {
                 "{}",
                 match other {
                     MachineState::Checking => "Checking",
+                    MachineState::SignedOut => "SignedOut",
+                    MachineState::NotOnAccount { .. } => "NotOnAccount",
                     MachineState::HostUnknown { .. } => "HostUnknown",
                     MachineState::NotInstalled { .. } => "NotInstalled",
                     MachineState::Installing => "Installing",
@@ -110,6 +120,8 @@ pub enum MachineAction {
     Install,
     Start,
     Register,
+    /// Registers a machine that isn't on the account (`NotOnAccount`) to it, replacing its old registration.
+    Reregister,
     CancelRegister,
     /// The app lost the machine (a request or event stream could not reach it).
     Lost(String),

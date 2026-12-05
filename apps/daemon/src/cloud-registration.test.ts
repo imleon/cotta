@@ -87,6 +87,21 @@ describe('cotta register', () => {
   })
 })
 
+describe('cotta register --replace', () => {
+  it('registers again over a record, which stays until the new registration is approved', async () => {
+    const { dir, identity } = await identityFixture()
+    await registerMachine({ identity, cloudUrl: 'http://cloud.test', io: io(), fetch: fakeCloud(identity, [{ status: 'approved', machineId: 'm_old' }]).fetchImpl, dir })
+
+    const lapsed = fakeCloud(identity, [{ status: 'expired' }])
+    expect(await registerMachine({ identity, cloudUrl: 'http://cloud.test', replace: true, io: io(), fetch: lapsed.fetchImpl, dir })).toBe(1)
+    expect(readMachineRecord(dir)).toMatchObject({ machineId: 'm_old' })
+
+    const again = fakeCloud(identity, [{ status: 'approved', machineId: 'm_new' }])
+    expect(await registerMachine({ identity, cloudUrl: 'http://cloud.test', replace: true, io: io(), fetch: again.fetchImpl, dir })).toBe(0)
+    expect(readMachineRecord(dir)).toMatchObject({ machineId: 'm_new' })
+  })
+})
+
 describe('cloud heartbeat', () => {
   it('signs the exact body and reports unreachable clouds as status 0', async () => {
     const { identity } = await identityFixture()

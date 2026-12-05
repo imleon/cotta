@@ -271,6 +271,8 @@ pub struct DirectOptions {
     /// The release the install command installs; none in development.
     pub release: Option<String>,
     pub client_name: String,
+    /// Nothing is connected or paired while this account is signed out. None: no account needed.
+    pub account: Option<Arc<crate::cloud::Cloud>>,
 }
 
 struct Direct {
@@ -445,6 +447,9 @@ impl Direct {
     }
 
     async fn advance(&mut self) {
+        if self.options.account.as_ref().is_some_and(|a| !a.signed_in()) {
+            return self.set(MachineState::SignedOut);
+        }
         let Some(saved) = (self.options.saved)() else { return };
         let Some(pin) = saved.pin.clone() else {
             self.show_command(saved, false);

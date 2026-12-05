@@ -102,6 +102,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let dark = cx.system_dark();
     let k = theme::kit(dark);
     let x = theme::extra(dark);
+    if !matches!(s.cloud, cotta_core::cloud::CloudState::SignedIn { .. }) {
+        return rune_kit::root(machines::sign_in_view(s, &k), Vec::new());
+    }
     let mut layer = Vec::new();
     let here = s.here();
     let open = s.draft.is_some() || s.selected.is_some();

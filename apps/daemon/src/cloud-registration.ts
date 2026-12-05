@@ -57,12 +57,22 @@ type RegisterIo = { log(message: string): void; error(message: string): void; sl
  * `cotta register`: binds this machine identity to a cloud account by device code. The daemon proves it holds the
  * machine key, prints a code and link, and waits while the user approves it in a signed-in browser.
  */
-export async function registerMachine(input: { identity: MachineIdentity; cloudUrl: string; name?: string; io: RegisterIo; fetch?: typeof fetch; now?: () => number; dir?: string }): Promise<number> {
+export async function registerMachine(input: {
+  identity: MachineIdentity
+  cloudUrl: string
+  name?: string
+  /** Register again though a record exists (the account lost the machine); the record is replaced only on success. */
+  replace?: boolean
+  io: RegisterIo
+  fetch?: typeof fetch
+  now?: () => number
+  dir?: string
+}): Promise<number> {
   const { identity, io } = input
   const request = input.fetch ?? fetch
   const now = input.now ?? Date.now
   const existing = readMachineRecord(input.dir)
-  if (existing) {
+  if (existing && !input.replace) {
     io.log(`This machine is already registered (${existing.machineId} at ${existing.cloudUrl}).`)
     return 0
   }

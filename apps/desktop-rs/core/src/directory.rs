@@ -121,7 +121,7 @@ impl Directory {
             address: None,
             handle: local,
         }];
-        entries.extend(saved.ssh.iter().filter_map(|m| ssh_entry(&inner.shared, m)));
+        entries.extend(saved.ssh.iter().filter_map(|m| ssh_entry(&inner, m)));
         let direct: Vec<SavedDirect> = inner.direct.lock().unwrap().values().cloned().collect();
         let mut direct = direct;
         direct.sort_by(|a, b| a.id.cmp(&b.id));
@@ -161,7 +161,7 @@ impl Directory {
         }
         let id = new_id("ssh-");
         let entry = ssh_entry(
-            &self.0.shared,
+            &self.0,
             &SavedSsh {
                 id: id.clone(),
                 destination: destination.to_owned(),
@@ -225,11 +225,19 @@ impl Directory {
     fn follow_account(&self) {
         let weak = Arc::downgrade(&self.0);
         let mut state = self.0.cloud.state.subscribe();
+        let mut was_signed_in = self.0.cloud.signed_in();
         self.0.shared.runtime.spawn(async move {
             loop {
                 let signed_in = matches!(*state.borrow_and_update(), CloudState::SignedIn { .. });
                 {
                     let Some(inner) = weak.upgrade() else { return };
+                    // Machines connect only while signed in: each takes its next step on signing in or out.
+                    if signed_in != was_signed_in {
+                        was_signed_in = signed_in;
+                        for entry in inner.entries.lock().unwrap().iter() {
+                            entry.handle.act(MachineAction::Retry);
+                        }
+                    }
                     if signed_in {
                         if let Some(machines) = inner.cloud.machines().await {
                             inner.sync(machines);
@@ -408,7 +416,8 @@ fn valid_id(id: &str, prefix: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)))
 }
 
-fn ssh_entry(shared: &Shared, saved: &SavedSsh) -> Option<MachineEntry> {
+fn ssh_entry(inner: &Inner, saved: &SavedSsh) -> Option<MachineEntry> {
+    let shared = &inner.shared;
     if !valid_id(&saved.id, "ssh-") {
         return None;
     }
@@ -426,6 +435,7 @@ fn ssh_entry(shared: &Shared, saved: &SavedSsh) -> Option<MachineEntry> {
             register_name: None,
             client_name: shared.client_name.clone(),
             open_url: shared.open_url.clone(),
+            account: Some(inner.cloud.clone()),
         },
     );
     Some(MachineEntry {
@@ -469,6 +479,7 @@ fn direct_entry(inner: &Arc<Inner>, saved: &SavedDirect) -> MachineEntry {
             locate: Some(locate),
             release: inner.shared.release.clone(),
             client_name: inner.shared.client_name.clone(),
+            account: Some(inner.cloud.clone()),
         },
     );
     MachineEntry {

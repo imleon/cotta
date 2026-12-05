@@ -31,7 +31,9 @@ Commands:
   status [--json]                                  Show whether the server is running (--json: for clients such as Desktop)
   identity                                         Show this machine's identity fingerprint
   clients list|approve|revoke                      Manage clients trusted to use this machine
-  register [--cloud <url>] [--name <name>]         Register this machine to your Cotta cloud account
+  register [--cloud <url>] [--name <name>] [--replace]
+                                                   Register this machine to your Cotta cloud account (--replace: again,
+                                                   when the account no longer has it; the old record stays until then)
   connect --listen <address> [--pair <code>]       Let a Cotta app reach this machine directly (the app gives the command)
   listen [status|off]                              Show or stop direct connections
   env [detect|show]                                Detect the PATH the server runs tools with (from your login shell)
@@ -326,6 +328,7 @@ export async function main(argv: string[]): Promise<number> {
       all: { type: 'boolean', short: 'a' },
       cloud: { type: 'string' },
       name: { type: 'string' },
+      replace: { type: 'boolean' },
       listen: { type: 'string' },
       pair: { type: 'string' },
       port: { type: 'string' },
@@ -361,7 +364,13 @@ export async function main(argv: string[]): Promise<number> {
       // Reaching the cloud may need the user's proxy, which a command run over SSH (from Desktop) does not get.
       environment.applyDetectedEnvironment(environment.readDetectedEnvironment())
       environment.useEnvironmentProxy()
-      return registerMachine({ identity: loadOrCreateMachineIdentity(), cloudUrl: cloudUrl(values.cloud), name: values.name, io: { log: console.log, error: console.error, sleep } })
+      return registerMachine({
+        identity: loadOrCreateMachineIdentity(),
+        cloudUrl: cloudUrl(values.cloud),
+        name: values.name,
+        replace: values.replace ?? false,
+        io: { log: console.log, error: console.error, sleep },
+      })
     }
     case 'connect':
       return (await import('./cli-direct.js')).connectCommand(

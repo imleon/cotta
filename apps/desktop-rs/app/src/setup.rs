@@ -28,6 +28,17 @@ fn step(machine: &Machine, k: &Kit) -> (String, Option<String>, Vec<El>) {
     let b = |label: &str, action: MachineAction, primary: bool| button(machine, label, action, primary, k);
     match &machine.state {
         MachineState::Checking => (format!("Connecting to {label}…"), None, vec![]),
+        MachineState::SignedOut => ("Sign in to use Cotta".into(), None, vec![]),
+        MachineState::NotOnAccount { machine_id, fingerprint } => (
+            format!("{label} isn't on your Cotta account"),
+            Some(format!(
+                "It is registered as {machine_id}, which your account doesn't have: it was removed there, or it belongs to another account. Register it to your account again; if it belongs to another account, remove it there first.\nMachine key {fingerprint}"
+            )),
+            vec![
+                b("Register to this account", MachineAction::Reregister, true),
+                b("Check again", MachineAction::Retry, false),
+            ],
+        ),
         MachineState::HostUnknown { fingerprints } => (
             format!("Trust {label}?"),
             Some(format!(
@@ -66,11 +77,11 @@ fn step(machine: &Machine, k: &Kit) -> (String, Option<String>, Vec<El>) {
         ),
         MachineState::Unregistered { fingerprint } => (
             format!("Link {name} to your Cotta account"),
-            Some(format!("Registering opens your browser to approve it.\nMachine key {fingerprint}")),
+            Some(format!("Machine key {fingerprint}")),
             vec![b("Register", MachineAction::Register, true)],
         ),
         MachineState::Registering { user_code, .. } => (
-            format!("Approve {name} in your browser"),
+            format!("Registering {name} to your Cotta account…"),
             user_code.clone().map(|c| format!("Code {c}")),
             vec![b("Cancel", MachineAction::CancelRegister, false)],
         ),
@@ -124,6 +135,8 @@ pub fn status(state: &MachineState) -> &'static str {
         MachineState::Reconnecting { .. } => "Reconnecting…",
         MachineState::Installing | MachineState::Updating { .. } | MachineState::Starting => "Setting up…",
         MachineState::Error { .. } => "Can't connect",
+        MachineState::SignedOut => "Signed out",
+        MachineState::NotOnAccount { .. } => "Not on your account",
         MachineState::AwaitingConnect { .. } => "Waiting for it to connect…",
         _ => "Needs setup",
     }

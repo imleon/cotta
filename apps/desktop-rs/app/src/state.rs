@@ -1,4 +1,5 @@
-//! The app's state: the machine, its projects and sessions, and the open session's timeline.
+//! The app's state: the machines, their projects and sessions, and the open session's timeline. The open session
+//! (or new session) belongs to the current machine, `App::current`.
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -6,7 +7,9 @@ use cotta_core::api::{
     DirectoryListingV2, EffortLevel, ModelCatalogItem, PendingApproval, PermissionMode, ProjectSummary, QuestionItem, SessionDetailV2,
     SessionSummary, SettingsV2, TimelineBlockV2, TurnV2,
 };
-use cotta_core::local::MachineHandle;
+use cotta_core::client::MachineClient;
+use cotta_core::directory::{MachineEntry, MachineKind};
+use cotta_core::machine::MachineHandle;
 use cotta_core::state::{MachineAction, MachineState};
 use cotta_core::timeline::{Change, SessionTimeline, block_id};
 use rune::{AppHandle, Image, ImageCache, TextEdit, Tx};
@@ -24,13 +27,57 @@ pub struct Project {
     pub more: Option<String>,
 }
 
-/// One sidebar row.
+/// A machine in the sidebar: its connection and what was read from it.
+pub struct Machine {
+    pub id: String,
+    pub kind: MachineKind,
+    pub label: String,
+    pub handle: MachineHandle,
+    pub state: MachineState,
+    pub projects: Vec<Project>,
+    pub projects_error: Option<String>,
+    pub settings: Option<SettingsV2>,
+    /// Models by project; empty while loading.
+    pub models: HashMap<String, Vec<ModelCatalogItem>>,
+    /// The machine events stream follows this generation; a stream for an older one stops.
+    pub watch: Arc<std::sync::atomic::AtomicU64>,
+    pub open: bool,
+}
+
+impl Machine {
+    fn new(entry: MachineEntry) -> Machine {
+        Machine {
+            state: entry.handle.current(),
+            id: entry.id,
+            kind: entry.kind,
+            label: entry.label,
+            handle: entry.handle,
+            projects: Vec::new(),
+            projects_error: None,
+            settings: None,
+            models: HashMap::new(),
+            watch: Arc::default(),
+            open: true,
+        }
+    }
+
+    pub fn client(&self) -> Option<Arc<MachineClient>> {
+        self.state.client().cloned()
+    }
+
+    pub fn session(&self, id: &str) -> Option<&SessionSummary> {
+        self.projects.iter().flat_map(|p| &p.sessions).find(|s| s.id == id)
+    }
+}
+
+/// One sidebar row; indices point into `App::machines` and their projects.
 #[derive(Clone, Debug)]
 pub enum SideRow {
-    Project(usize),
-    New(usize),
-    Session(usize, usize),
-    More(usize),
+    Machine(usize),
+    Project(usize, usize),
+    New(usize, usize),
+    Session(usize, usize, usize),
+    More(usize, usize),
 }
 
 /// What the main pane shows for the selected session. A load answer for an older `attempt` changes nothing.
@@ -67,7 +114,7 @@ pub enum Menu {
     Effort,
 }
 
-/// A session not started yet: the composer's first message creates it in this project.
+/// A session not started yet: the composer's first message creates it in this project of the current machine.
 pub struct Draft {
     pub project_id: String,
     pub name: String,
@@ -75,6 +122,7 @@ pub struct Draft {
 
 /// The folder picker for a new session in a folder that has none yet.
 pub struct FolderPicker {
+    pub machine: String,
     pub listing: Option<DirectoryListingV2>,
     pub loading: bool,
     pub error: Option<String>,
@@ -103,13 +151,18 @@ pub const MODES: [(PermissionMode, &str); 6] = [
     (PermissionMode::BypassPermissions, "Bypass permissions"),
 ];
 
+/// The Add machine dialog.
+pub struct AddMachine {
+    pub destination: TextEdit,
+    pub error: Option<String>,
+}
+
 pub struct App {
     pub handle: AppHandle<App>,
     pub core: Arc<Core>,
-    pub machine: MachineHandle,
-    pub machine_state: MachineState,
-    pub projects: Vec<Project>,
-    pub projects_error: Option<String>,
+    pub machines: Vec<Machine>,
+    /// The machine the main pane is about: the open session's, or one being set up.
+    pub current: String,
     pub side_rows: Vec<SideRow>,
     pub selected: Option<String>,
     pub attempt: u64,
@@ -127,9 +180,6 @@ pub struct App {
     pub sending: bool,
     pub notice: Option<String>,
     pub sidebar: PaneState,
-    pub settings: Option<SettingsV2>,
-    /// Models by project; empty while loading.
-    pub models: HashMap<String, Vec<ModelCatalogItem>>,
     pub menu: Option<Menu>,
     /// Requests answered and not yet gone from the session's state.
     pub answering: HashSet<String>,
@@ -138,20 +188,19 @@ pub struct App {
     pub folder: Option<FolderPicker>,
     /// Takes edits meant for a field that is gone.
     pub spare: TextEdit,
-    /// The machine events stream follows this generation; a stream for an older one stops.
-    pub machine_watch: Arc<std::sync::atomic::AtomicU64>,
+    pub adding: Option<AddMachine>,
+    /// The machine whose removal waits for confirmation.
+    pub removing: Option<String>,
 }
 
 impl App {
     pub fn new(handle: AppHandle<App>, core: Arc<Core>) -> App {
-        let machine = core.local.clone();
-        App {
+        let machines: Vec<Machine> = core.directory.entries().into_iter().map(Machine::new).collect();
+        let mut app = App {
             handle,
-            machine_state: machine.current(),
-            machine,
+            current: machines[0].id.clone(),
+            machines,
             core,
-            projects: Vec::new(),
-            projects_error: None,
             side_rows: Vec::new(),
             selected: None,
             attempt: 0,
@@ -167,66 +216,150 @@ impl App {
             sending: false,
             notice: None,
             sidebar: PaneState::new(280.0).range(200.0, 480.0),
-            settings: None,
-            models: HashMap::new(),
             menu: None,
             answering: HashSet::new(),
             questions: HashMap::new(),
             draft: None,
             folder: None,
             spare: TextEdit::new(""),
-            machine_watch: Arc::default(),
+            adding: None,
+            removing: None,
+        };
+        for machine in &app.machines {
+            crate::bridge::follow_machine(&app, machine);
+        }
+        app.rebuild_side_rows();
+        app
+    }
+
+    pub fn machine(&self, id: &str) -> Option<&Machine> {
+        self.machines.iter().find(|m| m.id == id)
+    }
+
+    pub fn machine_mut(&mut self, id: &str) -> Option<&mut Machine> {
+        self.machines.iter_mut().find(|m| m.id == id)
+    }
+
+    /// The current machine.
+    pub fn here(&self) -> &Machine {
+        self.machine(&self.current).unwrap_or(&self.machines[0])
+    }
+
+    /// The current machine's client, when connected.
+    pub fn client(&self) -> Option<Arc<MachineClient>> {
+        self.here().client()
+    }
+
+    pub fn act_on(&mut self, machine: &str, action: MachineAction) {
+        if let Some(machine) = self.machine(machine) {
+            machine.handle.act(action);
         }
     }
 
-    pub fn act(&mut self, action: MachineAction) {
-        self.machine.act(action);
+    /// The directory's list changed: machines added or removed.
+    pub fn machines_listed(&mut self, entries: Vec<MachineEntry>) {
+        self.machines.retain(|m| entries.iter().any(|e| e.id == m.id));
+        for entry in entries {
+            if self.machine(&entry.id).is_none() {
+                let machine = Machine::new(entry);
+                crate::bridge::follow_machine(self, &machine);
+                self.machines.push(machine);
+            }
+        }
+        if self.machine(&self.current).is_none() {
+            self.focus(self.machines[0].id.clone());
+        }
+        self.rebuild_side_rows();
     }
 
-    /// The machine's state changed.
-    pub fn machine_changed(&mut self, state: MachineState) {
-        let was_ready = self.machine_state.ready();
-        let client_changed = match (self.machine_state.client(), state.client()) {
+    /// A machine's state changed.
+    pub fn machine_changed(&mut self, id: &str, state: MachineState) {
+        let current = self.current == id;
+        let Some(machine) = self.machine_mut(id) else { return };
+        let was_ready = machine.state.ready();
+        let client_changed = match (machine.state.client(), state.client()) {
             (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
             _ => false,
         };
-        self.machine_state = state;
-        if !self.machine_state.ready() {
+        machine.state = state;
+        if !machine.state.ready() {
             // Its stream ends with the connection; a new one starts once ready again.
-            self.machine_watch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            machine.watch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        if self.machine_state.ready() && (!was_ready || client_changed) {
-            let generation = self.machine_watch.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            crate::bridge::watch_machine(self, generation);
-            crate::bridge::load_projects(self);
-            crate::bridge::load_settings(self);
-            self.models.clear();
-            if let Some(id) = self.selected.clone() {
-                self.watch(id);
+        if machine.state.ready() && (!was_ready || client_changed) {
+            let generation = machine.watch.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            machine.models.clear();
+            crate::bridge::watch_machine(self, id, generation);
+            crate::bridge::load_projects(self, id);
+            crate::bridge::load_settings(self, id);
+            if current && let Some(session) = self.selected.clone() {
+                self.watch(session);
             }
         }
+        self.rebuild_side_rows();
     }
 
+    /// A session of the current machine.
     pub fn session(&self, id: &str) -> Option<&SessionSummary> {
-        self.projects.iter().flat_map(|p| &p.sessions).find(|s| s.id == id)
+        self.here().session(id)
     }
 
     pub fn rebuild_side_rows(&mut self) {
         let mut rows = Vec::new();
-        for (p, project) in self.projects.iter().enumerate() {
-            rows.push(SideRow::Project(p));
-            if project.open {
-                rows.push(SideRow::New(p));
-                rows.extend((0..project.sessions.len()).map(|s| SideRow::Session(p, s)));
-                if project.more.is_some() {
-                    rows.push(SideRow::More(p));
+        for (m, machine) in self.machines.iter().enumerate() {
+            rows.push(SideRow::Machine(m));
+            if !machine.open {
+                continue;
+            }
+            for (p, project) in machine.projects.iter().enumerate() {
+                rows.push(SideRow::Project(m, p));
+                if project.open {
+                    rows.push(SideRow::New(m, p));
+                    rows.extend((0..project.sessions.len()).map(|s| SideRow::Session(m, p, s)));
+                    if project.more.is_some() {
+                        rows.push(SideRow::More(m, p));
+                    }
                 }
             }
         }
         self.side_rows = rows;
     }
 
-    pub fn select(&mut self, session_id: String) {
+    /// Clears the open session or new session.
+    fn close_session(&mut self) {
+        self.selected = None;
+        self.draft = None;
+        self.attempt += 1;
+        self.watching.store(self.attempt, std::sync::atomic::Ordering::Relaxed);
+        self.timeline = Timeline::Empty;
+        self.rows.clear();
+        self.menu = None;
+        self.notice = None;
+    }
+
+    /// Makes `id` the current machine; the open session closes when it is another machine's.
+    pub fn focus(&mut self, id: String) {
+        if self.current != id {
+            self.close_session();
+            self.current = id;
+        }
+    }
+
+    /// A machine's row: opens or closes it, and shows its setup while it isn't connected.
+    pub fn machine_pressed(&mut self, id: String) {
+        let ready = self.machine(&id).is_some_and(|m| m.state.ready());
+        if let Some(machine) = self.machine_mut(&id) {
+            machine.open = !machine.open || !ready;
+        }
+        if !ready {
+            self.focus(id);
+            self.close_session();
+        }
+        self.rebuild_side_rows();
+    }
+
+    pub fn select(&mut self, machine: String, session_id: String) {
+        self.focus(machine);
         if self.selected.as_deref() == Some(session_id.as_str()) && matches!(self.timeline, Timeline::Ready(_)) {
             return;
         }
@@ -259,7 +392,8 @@ impl App {
     pub fn timeline_loaded(&mut self, timeline: SessionTimeline) {
         // A session just created is not in the lists read before its transcript was written.
         if self.session(&timeline.session_id).is_none() {
-            crate::bridge::load_projects(self);
+            let current = self.current.clone();
+            crate::bridge::load_projects(self, &current);
         }
         self.timeline = Timeline::Ready(Box::new(timeline));
         self.request_images();
@@ -293,7 +427,7 @@ impl App {
 
     fn request_images(&mut self) {
         let Some(cache) = self.image_cache.clone() else { return };
-        let Some(client) = self.machine_state.client().cloned() else {
+        let Some(client) = self.client() else {
             return;
         };
         let Some(session) = self.selected.clone() else { return };
@@ -409,7 +543,7 @@ impl App {
     pub fn send(&mut self) {
         let text = self.composer.text.trim().to_owned();
         if let Some(draft) = &self.draft {
-            let Some(client) = self.machine_state.client().cloned() else {
+            let Some(client) = self.client() else {
                 return;
             };
             if text.is_empty() || self.sending {
@@ -420,7 +554,7 @@ impl App {
             crate::bridge::create_session(self, client, draft.project_id.clone(), text);
             return;
         }
-        let (Some(session), Some(client)) = (self.selected.clone(), self.machine_state.client().cloned()) else {
+        let (Some(session), Some(client)) = (self.selected.clone(), self.client()) else {
             return;
         };
         if text.is_empty() || self.sending {
@@ -432,7 +566,7 @@ impl App {
     }
 
     pub fn interrupt(&mut self) {
-        let (Some(session), Some(client)) = (self.selected.clone(), self.machine_state.client().cloned()) else {
+        let (Some(session), Some(client)) = (self.selected.clone(), self.client()) else {
             return;
         };
         crate::bridge::interrupt(self, client, session);
@@ -452,14 +586,22 @@ impl App {
             .map(|s| s.project_id.clone())
     }
 
-    /// The session's new summary and state, after a change.
+    /// A session's new summary and state, after a change on the current machine.
     pub fn session_updated(&mut self, detail: SessionDetailV2) {
-        for project in &mut self.projects {
+        let current = self.current.clone();
+        self.session_changed(&current, detail);
+    }
+
+    fn session_changed(&mut self, machine: &str, detail: SessionDetailV2) {
+        let current = self.current == machine;
+        let Some(machine) = self.machine_mut(machine) else { return };
+        for project in &mut machine.projects {
             if let Some(session) = project.sessions.iter_mut().find(|s| s.id == detail.session.id) {
                 *session = detail.session.clone();
             }
         }
-        if let Timeline::Ready(timeline) = &mut self.timeline
+        if current
+            && let Timeline::Ready(timeline) = &mut self.timeline
             && timeline.session_id == detail.session.id
         {
             timeline.state = detail.state;
@@ -482,7 +624,7 @@ impl App {
 
     pub fn models_for_selected(&self) -> &[ModelCatalogItem] {
         self.selected_project()
-            .and_then(|p| self.models.get(&p))
+            .and_then(|p| self.here().models.get(&p))
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
@@ -493,7 +635,7 @@ impl App {
             return (None, None, None);
         };
         let own = &timeline.state.turn_options;
-        let defaults = self.settings.as_ref();
+        let defaults = self.here().settings.as_ref();
         (
             own.permission_mode
                 .clone()
@@ -639,19 +781,24 @@ impl App {
     }
 
     /// Opens the composer for a new session in a project.
-    pub fn new_session(&mut self, project_id: String, name: String) {
-        self.selected = None;
-        self.attempt += 1;
-        self.watching.store(self.attempt, std::sync::atomic::Ordering::Relaxed);
-        self.timeline = Timeline::Empty;
-        self.rows.clear();
-        self.menu = None;
-        self.notice = None;
+    pub fn new_session(&mut self, machine: String, project_id: String, name: String) {
+        self.focus(machine);
+        self.close_session();
         self.draft = Some(Draft { project_id, name });
     }
 
+    /// The folder picker, for the current machine (or the first connected one).
     pub fn open_folder_picker(&mut self) {
+        let machine = if self.here().state.ready() {
+            self.current.clone()
+        } else {
+            match self.machines.iter().find(|m| m.state.ready()) {
+                Some(m) => m.id.clone(),
+                None => return,
+            }
+        };
         self.folder = Some(FolderPicker {
+            machine,
             listing: None,
             loading: true,
             error: None,
@@ -691,16 +838,17 @@ impl App {
         };
         let name = listing.path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("/").to_owned();
         let project_id = listing.project_id.clone();
-        self.folder = None;
-        self.new_session(project_id, name);
+        let machine = self.folder.take().map(|p| p.machine).unwrap_or_default();
+        self.new_session(machine, project_id, name);
     }
 }
 
 impl App {
     /// A project's newest sessions, re-read: they replace the ones at the top, and sessions loaded further down stay.
     /// False when the project isn't in the list.
-    pub fn project_page(&mut self, project_id: &str, list: cotta_core::api::SessionListV2) -> bool {
-        let Some(project) = self.projects.iter_mut().find(|p| p.summary.id == project_id) else {
+    pub fn project_page(&mut self, machine: &str, project_id: &str, list: cotta_core::api::SessionListV2) -> bool {
+        let Some(machine) = self.machine_mut(machine) else { return true };
+        let Some(project) = machine.projects.iter_mut().find(|p| p.summary.id == project_id) else {
             return false;
         };
         if let Some(summary) = list.project {
@@ -720,28 +868,53 @@ impl App {
 
     /// A session's new summary from the machine. A session new to the list goes to the top of its project; false when
     /// that project isn't in the list.
-    pub fn session_seen(&mut self, detail: SessionDetailV2) -> bool {
-        let known = self.session(&detail.session.id).is_some();
-        if !known {
-            let Some(project) = self.projects.iter_mut().find(|p| p.summary.id == detail.session.project_id) else {
+    pub fn session_seen(&mut self, machine_id: &str, detail: SessionDetailV2) -> bool {
+        let Some(machine) = self.machine_mut(machine_id) else { return true };
+        if machine.session(&detail.session.id).is_none() {
+            let Some(project) = machine.projects.iter_mut().find(|p| p.summary.id == detail.session.project_id) else {
                 return false;
             };
             project.sessions.insert(0, detail.session.clone());
         }
-        self.session_updated(detail);
+        self.session_changed(machine_id, detail);
         true
     }
 
-    pub fn session_removed(&mut self, project_id: &str, session_id: &str) {
-        if let Some(project) = self.projects.iter_mut().find(|p| p.summary.id == project_id) {
+    pub fn session_removed(&mut self, machine_id: &str, project_id: &str, session_id: &str) {
+        let Some(machine) = self.machine_mut(machine_id) else { return };
+        if let Some(project) = machine.projects.iter_mut().find(|p| p.summary.id == project_id) {
             project.sessions.retain(|s| s.id != session_id);
         }
-        if self.selected.as_deref() == Some(session_id) {
-            self.selected = None;
-            self.attempt += 1;
-            self.watching.store(self.attempt, std::sync::atomic::Ordering::Relaxed);
-            self.timeline = Timeline::Empty;
-            self.rows.clear();
+        if self.current == machine_id && self.selected.as_deref() == Some(session_id) {
+            self.close_session();
+        }
+    }
+
+    pub fn open_add_machine(&mut self) {
+        self.adding = Some(AddMachine {
+            destination: TextEdit::new(""),
+            error: None,
+        });
+    }
+
+    /// Adds the SSH machine typed in the dialog and shows its setup.
+    pub fn add_machine(&mut self) {
+        let Some(adding) = &mut self.adding else { return };
+        match self.core.directory.add_ssh(&adding.destination.text) {
+            Ok(id) => {
+                self.adding = None;
+                let entries = self.core.directory.entries();
+                self.machines_listed(entries);
+                self.focus(id);
+                self.close_session();
+            }
+            Err(error) => adding.error = Some(error),
+        }
+    }
+
+    pub fn remove_machine(&mut self) {
+        if let Some(id) = self.removing.take() {
+            self.core.directory.remove(&id);
         }
     }
 }

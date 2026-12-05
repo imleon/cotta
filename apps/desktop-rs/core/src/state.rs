@@ -104,6 +104,8 @@ pub enum MachineAction {
     CancelRegister,
     /// The app lost the machine (a request or event stream could not reach it).
     Lost(String),
+    /// The machine was removed: its connection ends.
+    Close,
 }
 
 /// `a` compared with `b` as Cotta versions (`0.2.0-alpha.21`): numeric parts, then a pre-release sorts before the

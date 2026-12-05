@@ -105,7 +105,11 @@ pub fn build(s: &App, k: &Kit, layer: &mut Vec<El>) {
                     .key("folder-use"),
             ),
     );
-    Dialog::new("folder", "New session in a folder")
+    let title = match s.machine(&picker.machine) {
+        Some(machine) if s.machines.len() > 1 => format!("New session on {}", machine.label),
+        _ => "New session in a folder".to_owned(),
+    };
+    Dialog::new("folder", title)
         .description("Choose the folder Claude works in.")
         .open(true)
         .width(560.0)

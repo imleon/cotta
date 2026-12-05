@@ -1,5 +1,6 @@
-//! The machine on this Mac: the daemon installed here (or a development checkout's), from installed to connected.
-//! It runs as a task on the core's runtime; the app sends actions and watches its state.
+//! One machine's connection, from installed to connected: the daemon on this Mac (or a development checkout's), or
+//! one reached over SSH through a tunnel. It runs as a task on the core's runtime; the app sends actions and watches
+//! its state.
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ use tokio::sync::{mpsc, watch};
 use crate::cli::{DaemonCli, DaemonStatus};
 use crate::client::{ClientError, KnownMachine, MachineClient};
 use crate::identity::ClientIdentity;
+use crate::ssh::{DIAGNOSE, HostCheck, Ssh, Tunnel};
 use crate::state::{MachineAction, MachineState, compare_versions};
 
 const START_TIMEOUT: Duration = Duration::from_secs(120);
@@ -19,15 +21,24 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const RECONNECT_DELAYS: [u64; 5] = [1, 2, 5, 10, 30];
 const REPOSITORY: &str = "imleon/cotta";
 
-pub struct LocalOptions {
+/// How the app reaches the machine.
+pub enum Via {
+    /// The daemon on this Mac, at the address it reports.
+    Local,
+    /// Over SSH: commands run through `ssh`, and the API through a forwarded port.
+    Ssh(Ssh),
+}
+
+pub struct MachineOptions {
+    pub via: Via,
     pub cli: DaemonCli,
-    /// "This Mac", in messages.
+    /// "This Mac", or the SSH destination, in messages.
     pub label: String,
     /// Where the machine's key, as first seen here, is kept.
     pub known_file: PathBuf,
     /// Starts the daemon: `service install` when installed, `start` for a development checkout.
     pub start_args: Vec<String>,
-    /// The release this app installs, and that the daemon follows (the app's own); none in development.
+    /// The release this app installs (the app's own; none in development). This Mac's daemon also follows it.
     pub release: Option<String>,
     /// The name the machine registers with; none lets the daemon use its host name.
     pub register_name: Option<String>,
@@ -60,6 +71,11 @@ struct Known {
     fingerprint: String,
 }
 
+/// The line a user runs on a machine to install `version` by hand.
+pub fn manual_install_command(version: &str) -> String {
+    format!("curl -fsSL https://raw.githubusercontent.com/{REPOSITORY}/v{version}/apps/daemon/install.sh | sh -s -- --version {version}")
+}
+
 /// The script that installs `version` from its GitHub release (as `install.sh` does by hand); `service` also
 /// (re)starts the login service, which restarts a running daemon on the new version.
 pub fn install_script(version: &str, service: bool) -> Result<String, String> {
@@ -76,8 +92,8 @@ pub fn install_script(version: &str, service: bool) -> Result<String, String> {
     .join("\n"))
 }
 
-struct Local {
-    options: LocalOptions,
+struct Machine {
+    options: MachineOptions,
     identity: Arc<ClientIdentity>,
     http: reqwest::Client,
     state: watch::Sender<MachineState>,
@@ -87,13 +103,21 @@ struct Local {
     /// The release an update was tried for in this run, so a failed one isn't retried in a loop.
     update_tried: bool,
     registration: Option<tokio::task::JoinHandle<()>>,
+    /// SSH: the host key was found trusted in this run.
+    host_trusted: bool,
+    /// SSH: the host keys shown for the user to confirm.
+    pending_hosts: Option<String>,
+    /// SSH: the forward to the daemon, and the remote port it goes to.
+    tunnel: Option<(Tunnel, u16)>,
+    /// SSH: the local port last used, kept across reconnects when free.
+    tunnel_port: Option<u16>,
 }
 
-pub fn spawn_local(runtime: &tokio::runtime::Handle, identity: Arc<ClientIdentity>, options: LocalOptions) -> MachineHandle {
+pub fn spawn_machine(runtime: &tokio::runtime::Handle, identity: Arc<ClientIdentity>, options: MachineOptions) -> MachineHandle {
     let (state, receiver) = watch::channel(MachineState::Checking);
     let (actions_tx, actions) = mpsc::unbounded_channel();
     let http = reqwest::Client::builder().no_proxy().build().expect("http client");
-    let local = Local {
+    let machine = Machine {
         options,
         identity,
         http,
@@ -103,8 +127,12 @@ pub fn spawn_local(runtime: &tokio::runtime::Handle, identity: Arc<ClientIdentit
         reconnect_attempt: None,
         update_tried: false,
         registration: None,
+        host_trusted: false,
+        pending_hosts: None,
+        tunnel: None,
+        tunnel_port: None,
     };
-    runtime.spawn(local.run());
+    runtime.spawn(machine.run());
     MachineHandle {
         state: receiver,
         actions: actions_tx,
@@ -114,9 +142,16 @@ pub fn spawn_local(runtime: &tokio::runtime::Handle, identity: Arc<ClientIdentit
 enum Next {
     Advance,
     Wait,
+    Stop,
 }
 
-impl Local {
+enum Wake {
+    Action(Option<MachineAction>),
+    Probe,
+    TunnelClosed(String),
+}
+
+impl Machine {
     fn set(&self, state: MachineState) {
         self.state.send_replace(state);
     }
@@ -128,21 +163,46 @@ impl Local {
     async fn run(mut self) {
         let mut next = Next::Advance;
         loop {
-            if let Next::Advance = next {
-                self.advance().await;
+            match next {
+                Next::Advance => self.advance().await,
+                Next::Wait => {}
+                Next::Stop => return,
             }
             next = match self.current() {
-                MachineState::Ready { client, .. } => tokio::select! {
-                    action = self.actions.recv() => match action { Some(action) => self.act(action).await, None => return },
-                    _ = tokio::time::sleep(PROBE_INTERVAL) => {
-                        let health = self.http.get(format!("{}/api/v2/machine/health", client.base())).timeout(PROBE_TIMEOUT).send().await;
-                        match health {
-                            Ok(response) if response.status().is_success() => Next::Wait,
-                            Ok(response) => self.lost(format!("{} answered {}.", self.options.label, response.status())),
-                            Err(_) => self.lost(format!("{} stopped answering.", self.options.label)),
+                MachineState::Ready { client, .. } => {
+                    let wake = {
+                        let label = self.options.label.clone();
+                        let (actions, tunnel) = (&mut self.actions, &mut self.tunnel);
+                        tokio::select! {
+                            action = actions.recv() => Wake::Action(action),
+                            _ = tokio::time::sleep(PROBE_INTERVAL) => Wake::Probe,
+                            message = async {
+                                match tunnel.as_mut() {
+                                    Some((tunnel, _)) => tunnel.exited(&label).await,
+                                    None => std::future::pending().await,
+                                }
+                            } => Wake::TunnelClosed(message),
+                        }
+                    };
+                    match wake {
+                        Wake::Action(Some(action)) => self.act(action).await,
+                        Wake::Action(None) => return,
+                        Wake::TunnelClosed(message) => self.lost(message),
+                        Wake::Probe => {
+                            let health = self
+                                .http
+                                .get(format!("{}/api/v2/machine/health", client.base()))
+                                .timeout(PROBE_TIMEOUT)
+                                .send()
+                                .await;
+                            match health {
+                                Ok(response) if response.status().is_success() => Next::Wait,
+                                Ok(response) => self.lost(format!("{} answered {}.", self.options.label, response.status())),
+                                Err(_) => self.lost(format!("{} stopped answering.", self.options.label)),
+                            }
                         }
                     }
-                },
+                }
                 MachineState::Reconnecting { retry_at, .. } => tokio::select! {
                     action = self.actions.recv() => match action { Some(action) => self.act(action).await, None => return },
                     _ = tokio::time::sleep_until(retry_at.into()) => Next::Advance,
@@ -156,6 +216,8 @@ impl Local {
     }
 
     fn lost(&mut self, message: String) -> Next {
+        // A tunnel whose network went away keeps accepting connections that never answer: opened again.
+        self.tunnel = None;
         self.reconnect_attempt.get_or_insert(0);
         self.schedule_reconnect(message);
         Next::Wait
@@ -173,7 +235,25 @@ impl Local {
 
     async fn act(&mut self, action: MachineAction) -> Next {
         match action {
-            MachineAction::Retry | MachineAction::TrustHost => Next::Advance,
+            MachineAction::Close => {
+                if let Some(registration) = self.registration.take() {
+                    registration.abort();
+                }
+                Next::Stop
+            }
+            MachineAction::Retry => Next::Advance,
+            MachineAction::TrustHost => {
+                if let (Via::Ssh(ssh), Some(entries)) = (&self.options.via, self.pending_hosts.take())
+                    && let Err(error) = ssh.trust(&entries)
+                {
+                    self.set(MachineState::Error {
+                        message: format!("Cotta could not keep the host key: {error}"),
+                        details: None,
+                    });
+                    return Next::Wait;
+                }
+                Next::Advance
+            }
             MachineAction::Lost(message) => match self.current() {
                 MachineState::Ready { .. } | MachineState::Reconnecting { .. } => self.lost(message),
                 _ => Next::Wait,
@@ -183,15 +263,19 @@ impl Local {
                     return Next::Wait;
                 };
                 self.set(MachineState::Installing);
-                let output = match install_script(&release, false) {
-                    Ok(script) => DaemonCli::local("/bin/sh".into()).run(&["-c", &script]).await,
-                    Err(error) => {
-                        self.set(MachineState::Error {
-                            message: error,
-                            details: None,
-                        });
-                        return Next::Wait;
-                    }
+                let output = match &self.options.via {
+                    // The service is started by the Start step on this Mac; over SSH the install starts it.
+                    Via::Local => match install_script(&release, false) {
+                        Ok(script) => DaemonCli::local("/bin/sh".into()).run(&["-c", &script]).await,
+                        Err(error) => {
+                            self.set(MachineState::Error {
+                                message: error,
+                                details: None,
+                            });
+                            return Next::Wait;
+                        }
+                    },
+                    Via::Ssh(ssh) => ssh.install(&release).await,
                 };
                 if !output.ok() {
                     self.set(MachineState::Error {
@@ -241,7 +325,10 @@ impl Local {
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        let details = DaemonCli::local("/bin/sh".into()).run(&["-c", DIAGNOSE]).await;
+        let details = match &self.options.via {
+            Via::Local => DaemonCli::local("/bin/sh".into()).run(&["-c", DIAGNOSE]).await,
+            Via::Ssh(ssh) => ssh.diagnose().await,
+        };
         self.set(MachineState::Error {
             message: format!(
                 "The Cotta daemon on {} did not start within {} seconds.",
@@ -351,19 +438,37 @@ impl Local {
 
     /// Works out the current step, taking the automatic ones (updating, pairing, signing in).
     async fn connect(&mut self) -> Result<MachineState, String> {
+        if let Via::Ssh(ssh) = &self.options.via
+            && !self.host_trusted
+        {
+            match ssh.check_host().await {
+                HostCheck::Trusted => self.host_trusted = true,
+                HostCheck::Unknown { fingerprints, entries } => {
+                    self.pending_hosts = Some(entries);
+                    return Ok(MachineState::HostUnknown { fingerprints });
+                }
+                HostCheck::Failed(message) => return Err(message),
+            }
+        }
         let cli = &self.options.cli;
-        if !cli.program.exists() {
+        if !cli.available().await? {
             let release = self.options.release.as_deref();
+            let command = match &self.options.via {
+                Via::Local => release.and_then(|r| install_script(r, true).ok()),
+                Via::Ssh(_) => release.map(manual_install_command),
+            };
             return Ok(MachineState::NotInstalled {
                 can_install: release.is_some(),
-                command: release.and_then(|r| install_script(r, true).ok()),
+                command,
             });
         }
         let mut status = cli.status().await?;
         if !status.running || status.url.is_none() {
+            self.tunnel = None;
             return Ok(MachineState::NotRunning);
         }
-        if let Some(release) = self.options.release.clone()
+        // This Mac's daemon follows the app; machines elsewhere are updated by the user.
+        if let (Via::Local, Some(release)) = (&self.options.via, self.options.release.clone())
             && compare_versions(&status.version, &release).is_lt()
             && !self.update_tried
         {
@@ -389,7 +494,7 @@ impl Local {
             Some(_) => {}
             None => self.remember(&status),
         }
-        let url = status.url.clone().unwrap_or_default();
+        let url = self.address(&status).await?;
         let machine = KnownMachine {
             fingerprint: status.machine.fingerprint.clone(),
             public_key: status.machine.public_key.clone(),
@@ -418,6 +523,30 @@ impl Local {
             fingerprint: status.machine.fingerprint,
             machine_id: status.machine.machine_id,
         })
+    }
+
+    /// Where the app reaches the daemon: the address it reports, or a tunnel to it.
+    async fn address(&mut self, status: &DaemonStatus) -> Result<String, String> {
+        let url = status.url.clone().unwrap_or_default();
+        let Via::Ssh(ssh) = &self.options.via else {
+            return Ok(url);
+        };
+        let port = url::Url::parse(&url)
+            .ok()
+            .and_then(|u| u.port())
+            .ok_or_else(|| format!("{} reported its daemon at {url}, which has no port.", self.options.label))?;
+        if let Some((tunnel, remote)) = &mut self.tunnel
+            && *remote == port
+            && tunnel.alive()
+        {
+            return Ok(tunnel.url());
+        }
+        self.tunnel = None;
+        let tunnel = ssh.tunnel(port, self.tunnel_port).await?;
+        let address = tunnel.url();
+        self.tunnel_port = Some(tunnel.port);
+        self.tunnel = Some((tunnel, port));
+        Ok(address)
     }
 
     /// Pairs this app's key, approved on the machine itself (`cotta clients approve`, the trusted path).
@@ -470,6 +599,3 @@ impl Local {
 
 /// The oldest daemon this app talks to (the first with Machine API v2).
 pub const MIN_DAEMON: &str = "0.2.0-alpha.22";
-
-/// Prints the daemon's service status and last log lines, for one that did not start.
-const DIAGNOSE: &str = r#""$HOME/.cotta/current/bin/cotta" service status 2>&1; echo; echo "--- ~/.cotta/cotta.log (last 20 lines)"; tail -n 20 "$HOME/.cotta/cotta.log" 2>&1"#;

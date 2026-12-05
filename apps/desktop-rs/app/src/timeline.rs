@@ -13,7 +13,7 @@ const MAX_WIDTH: f32 = 820.0;
 
 pub fn view(s: &App, k: &Kit, x: &Extra) -> El {
     match &s.timeline {
-        Timeline::Empty => placeholder(k, if s.projects.is_empty() { "" } else { "Choose a session" }),
+        Timeline::Empty => placeholder(k, if s.here().projects.is_empty() { "" } else { "Choose a session" }),
         Timeline::Loading => placeholder(k, "Loading…"),
         Timeline::Failed(error) => placeholder(k, error),
         Timeline::Ready(_) => list(s, k, x),

@@ -1,4 +1,4 @@
-//! Running a machine's `cotta` command: on this Mac directly, or (later) over SSH.
+//! Running a machine's `cotta` command: on this Mac directly, or over SSH.
 use std::path::PathBuf;
 use std::process::Stdio;
 
@@ -71,6 +71,9 @@ pub struct DaemonCli {
     pub prefix: Vec<String>,
     /// Extra environment (a development daemon's database).
     pub env: Vec<(String, String)>,
+    /// Over SSH to this destination: `program` is ssh, and the arguments go to the host's `cotta` as one quoted
+    /// command line.
+    pub remote: Option<String>,
 }
 
 impl DaemonCli {
@@ -79,21 +82,57 @@ impl DaemonCli {
             program,
             prefix: Vec::new(),
             env: Vec::new(),
+            remote: None,
         }
     }
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(&self.program);
+        command.args(&self.prefix);
+        if self.remote.is_some() {
+            let quoted: Vec<String> = args.iter().map(|a| crate::ssh::shell_quote(a)).collect();
+            command.arg(format!("exec {} {}", crate::ssh::REMOTE_COTTA, quoted.join(" ")));
+        } else {
+            command.args(args);
+        }
         command
-            .args(&self.prefix)
-            .args(args)
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .kill_on_drop(true);
         command
     }
 
+    /// Whether there is a `cotta` command to run; over SSH, an error when the host can't be reached.
+    pub async fn available(&self) -> Result<bool, String> {
+        let Some(destination) = &self.remote else {
+            return Ok(self.program.exists());
+        };
+        let mut command = Command::new(&self.program);
+        command
+            .args(&self.prefix)
+            .arg(format!("test -x {}", crate::ssh::REMOTE_COTTA))
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        match command.output().await {
+            Ok(output) if output.status.code() == Some(255) || output.status.code().is_none() => {
+                Err(crate::ssh::ssh_failure(&String::from_utf8_lossy(&output.stderr), destination).1)
+            }
+            Ok(output) => Ok(output.status.success()),
+            Err(error) => Err(format!("Could not run ssh: {error}")),
+        }
+    }
+
     pub async fn run(&self, args: &[&str]) -> CliOutput {
+        let mut output = self.run_raw(args).await;
+        if let Some(destination) = &self.remote
+            && matches!(output.code, Some(255) | None)
+        {
+            output.stderr = crate::ssh::ssh_failure(&output.stderr, destination).1;
+        }
+        output
+    }
+
+    async fn run_raw(&self, args: &[&str]) -> CliOutput {
         match self.command(args).output().await {
             Ok(output) => CliOutput {
                 code: output.status.code(),

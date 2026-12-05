@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use cotta_core::cli::DaemonCli;
 use cotta_core::identity::{ClientIdentity, default_store};
-use cotta_core::local::{LocalOptions, spawn_local};
+use cotta_core::machine::{MachineOptions, Via, spawn_machine};
 use cotta_core::state::MachineState;
 use cotta_core::timeline::{SessionTimeline, decode_event, decode_timeline};
 use futures_util::StreamExt;
@@ -17,10 +17,11 @@ fn main() {
     let cli = std::env::var_os("COTTA_DESKTOP_CLI")
         .map(Into::into)
         .unwrap_or_else(cotta_core::paths::installed_cli);
-    let machine = spawn_local(
+    let machine = spawn_machine(
         runtime.handle(),
         identity,
-        LocalOptions {
+        MachineOptions {
+            via: Via::Local,
             cli: DaemonCli::local(cli),
             label: "This Mac".into(),
             known_file: cotta_core::paths::data_dir().join("machines/local.json"),

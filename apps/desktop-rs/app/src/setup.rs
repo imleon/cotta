@@ -1,42 +1,63 @@
-//! This Mac's setup steps (install, start, register, pairing) and what went wrong, with their actions.
+//! A machine's setup steps (host key, install, start, register, pairing) and what went wrong, with their actions.
+use cotta_core::directory::MachineKind;
 use cotta_core::state::{MachineAction, MachineState};
 use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
-use crate::state::App;
+use crate::state::{App, Machine};
 
-fn button(label: &str, action: MachineAction, primary: bool, k: &Kit) -> El {
+fn button(machine: &Machine, label: &str, action: MachineAction, primary: bool, k: &Kit) -> El {
+    let id = machine.id.clone();
     Button::new(label)
         .variant(if primary { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
         .control_size(ControlSize::Small)
-        .on_press(move |s: &mut App| s.act(action.clone()))
+        .on_press(move |s: &mut App| s.act_on(&id, action.clone()))
         .build(k)
+        .key(format!("{}:{label}", machine.id))
 }
 
 /// The step's title, explanation and actions.
-fn step(state: &MachineState, k: &Kit) -> (String, Option<String>, Vec<El>) {
-    match state {
-        MachineState::Checking => ("Connecting to This Mac…".into(), None, vec![]),
-        MachineState::HostUnknown { .. } => ("Unknown host".into(), None, vec![]),
+fn step(machine: &Machine, k: &Kit) -> (String, Option<String>, Vec<El>) {
+    let label = &machine.label;
+    // "this Mac" reads better than "This Mac" mid-sentence.
+    let name = if machine.kind == MachineKind::Local {
+        "this Mac".to_owned()
+    } else {
+        label.clone()
+    };
+    let b = |label: &str, action: MachineAction, primary: bool| button(machine, label, action, primary, k);
+    match &machine.state {
+        MachineState::Checking => (format!("Connecting to {label}…"), None, vec![]),
+        MachineState::HostUnknown { fingerprints } => (
+            format!("Trust {label}?"),
+            Some(format!(
+                "Cotta hasn't connected to this host before. Check that its key fingerprint matches the one the host shows for itself (ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub on it):\n\n{}",
+                fingerprints.join("\n")
+            )),
+            vec![b("Trust and connect", MachineAction::TrustHost, true)],
+        ),
         MachineState::NotInstalled { can_install, command } => (
-            "Cotta isn't installed on this Mac".into(),
+            format!("Cotta isn't installed on {name}"),
             command.clone().map(|c| format!("To install it by hand, run:\n{c}")),
             if *can_install {
-                vec![button("Install", MachineAction::Install, true, k)]
+                vec![
+                    b("Install", MachineAction::Install, true),
+                    b("Check again", MachineAction::Retry, false),
+                ]
             } else {
-                vec![button("Check again", MachineAction::Retry, false, k)]
+                vec![b("Check again", MachineAction::Retry, false)]
             },
         ),
-        MachineState::Installing => ("Installing Cotta…".into(), None, vec![]),
+        MachineState::Installing => (format!("Installing Cotta on {name}…"), None, vec![]),
         MachineState::Updating { from, to } => (
             format!("Updating Cotta from {from} to {to}…"),
             Some("Running turns carry on through the restart.".into()),
             vec![],
         ),
         MachineState::NotRunning => (
-            "Cotta isn't running on this Mac".into(),
+            format!("Cotta isn't running on {name}"),
             None,
-            vec![button("Start", MachineAction::Start, true, k)],
+            vec![b("Start", MachineAction::Start, true)],
         ),
         MachineState::Starting => (
             "Starting Cotta…".into(),
@@ -44,33 +65,52 @@ fn step(state: &MachineState, k: &Kit) -> (String, Option<String>, Vec<El>) {
             vec![],
         ),
         MachineState::Unregistered { fingerprint } => (
-            "Link this Mac to your Cotta account".into(),
+            format!("Link {name} to your Cotta account"),
             Some(format!("Registering opens your browser to approve it.\nMachine key {fingerprint}")),
-            vec![button("Register", MachineAction::Register, true, k)],
+            vec![b("Register", MachineAction::Register, true)],
         ),
         MachineState::Registering { user_code, .. } => (
-            "Approve this Mac in your browser".into(),
+            format!("Approve {name} in your browser"),
             user_code.clone().map(|c| format!("Code {c}")),
-            vec![button("Cancel", MachineAction::CancelRegister, false, k)],
+            vec![b("Cancel", MachineAction::CancelRegister, false)],
         ),
-        MachineState::Pairing => ("Pairing Cotta with this Mac…".into(), None, vec![]),
+        MachineState::Pairing => (format!("Pairing Cotta with {name}…"), None, vec![]),
         MachineState::Ready { .. } => ("Connected".into(), None, vec![]),
         MachineState::Reconnecting { message, .. } => (
             format!("{message} Reconnecting…"),
             None,
-            vec![button("Retry now", MachineAction::Retry, false, k)],
+            vec![b("Retry now", MachineAction::Retry, false)],
         ),
-        MachineState::Error { message, details } => (
-            message.clone(),
-            details.clone(),
-            vec![button("Retry", MachineAction::Retry, true, k)],
-        ),
+        MachineState::Error { message, details } => (message.clone(), details.clone(), vec![b("Retry", MachineAction::Retry, true)]),
     }
 }
 
-/// The main pane while This Mac isn't connected and nothing was loaded yet.
-pub fn view(s: &App, k: &Kit) -> El {
-    let (title, body, actions) = step(&s.machine_state, k);
+/// A word or two on how the machine is, for its sidebar row.
+pub fn status(state: &MachineState) -> &'static str {
+    match state {
+        MachineState::Ready { .. } => "Connected",
+        MachineState::Checking | MachineState::Pairing => "Connecting…",
+        MachineState::Reconnecting { .. } => "Reconnecting…",
+        MachineState::Installing | MachineState::Updating { .. } | MachineState::Starting => "Setting up…",
+        MachineState::Error { .. } => "Can't connect",
+        _ => "Needs setup",
+    }
+}
+
+/// The main pane while the current machine isn't connected and no session is open.
+pub fn view(machine: &Machine, k: &Kit) -> El {
+    let (title, body, mut actions) = step(machine, k);
+    if machine.kind != MachineKind::Local {
+        let id = machine.id.clone();
+        actions.push(
+            Button::new("Remove machine…")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut App| s.removing = Some(id.clone()))
+                .build(k)
+                .key("remove-machine"),
+        );
+    }
     let mut c = col().key("setup").grow(1.0).min_h(0.0).center().gap(12.0).px(48.0).child(
         text(title)
             .font(k.ty.body_medium)
@@ -93,8 +133,8 @@ pub fn view(s: &App, k: &Kit) -> El {
 }
 
 /// A strip above the timeline while the connection is being restored.
-pub fn banner(s: &App, k: &Kit) -> El {
-    let (title, _, actions) = step(&s.machine_state, k);
+pub fn banner(machine: &Machine, k: &Kit) -> El {
+    let (title, _, actions) = step(machine, k);
     row()
         .key("banner")
         .w_full()

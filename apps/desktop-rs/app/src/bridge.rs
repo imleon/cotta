@@ -6,18 +6,19 @@ use std::time::Duration;
 
 use cotta_core::cli::DaemonCli;
 use cotta_core::client::{ClientError, MachineClient, encode};
+use cotta_core::directory::{Directory, Shared};
 use cotta_core::identity::{ClientIdentity, default_store};
-use cotta_core::local::{LocalOptions, MachineHandle, spawn_local};
+use cotta_core::machine::{MachineOptions, Via, spawn_machine};
 use cotta_core::state::MachineAction;
 use cotta_core::timeline::{SessionTimeline, decode_event, decode_timeline};
 use futures_util::StreamExt;
 use rune::{AppHandle, ImageCache};
 
-use crate::state::{App, Project, Timeline};
+use crate::state::{App, Machine, Project, Timeline};
 
 pub struct Core {
     pub runtime: tokio::runtime::Runtime,
-    pub local: MachineHandle,
+    pub directory: Directory,
 }
 
 impl Core {
@@ -34,10 +35,11 @@ impl Core {
         let custom = std::env::var_os("COTTA_DESKTOP_CLI").map(std::path::PathBuf::from);
         let release = (!development && custom.is_none()).then(|| env!("CARGO_PKG_VERSION").to_owned());
         let host = hostname();
-        let local = spawn_local(
+        let local = spawn_machine(
             runtime.handle(),
-            identity,
-            LocalOptions {
+            identity.clone(),
+            MachineOptions {
+                via: Via::Local,
                 start_args: if custom.is_some() && development {
                     vec!["start".into()]
                 } else {
@@ -46,13 +48,25 @@ impl Core {
                 cli: DaemonCli::local(custom.unwrap_or_else(cotta_core::paths::installed_cli)),
                 label: "This Mac".into(),
                 known_file: cotta_core::paths::data_dir().join("machines/local.json"),
-                release,
+                release: release.clone(),
                 register_name: Some(host.clone()),
+                client_name: format!("Cotta on {host}"),
+                open_url: open_url.clone(),
+            },
+        );
+        let directory = Directory::start(
+            Shared {
+                runtime: runtime.handle().clone(),
+                identity,
+                data_dir: cotta_core::paths::data_dir(),
+                // Machines elsewhere get the app's release; a development build has none to give.
+                release: (!development).then(|| env!("CARGO_PKG_VERSION").to_owned()),
                 client_name: format!("Cotta on {host}"),
                 open_url,
             },
+            local,
         );
-        Ok(Core { runtime, local })
+        Ok(Core { runtime, directory })
     }
 }
 
@@ -67,13 +81,26 @@ fn hostname() -> String {
         .unwrap_or_else(|| "this Mac".into())
 }
 
-/// Follows the machine's state into the app.
-pub fn follow_machine(core: &Core, handle: AppHandle<App>) {
-    let mut state = core.local.state.clone();
+/// Follows the directory's list (machines added and removed) into the app.
+pub fn follow_directory(core: &Core, handle: AppHandle<App>) {
+    let mut list = core.directory.list.subscribe();
     core.runtime.spawn(async move {
+        while list.changed().await.is_ok() {
+            let entries = list.borrow_and_update().clone();
+            handle.update(move |s, _| s.machines_listed(entries));
+        }
+    });
+}
+
+/// Follows a machine's state into the app, until the machine is gone.
+pub fn follow_machine(s: &App, machine: &Machine) {
+    let mut state = machine.handle.state.clone();
+    let (handle, id) = (s.handle.clone(), machine.id.clone());
+    s.core.runtime.spawn(async move {
         loop {
             let current = state.borrow_and_update().clone();
-            handle.update(move |s, _| s.machine_changed(current));
+            let id = id.clone();
+            handle.update(move |s, _| s.machine_changed(&id, current));
             if state.changed().await.is_err() {
                 return;
             }
@@ -81,30 +108,46 @@ pub fn follow_machine(core: &Core, handle: AppHandle<App>) {
     });
 }
 
-/// A failed request: a machine that can't be reached is reported lost, so it reconnects.
+/// A failed request to the current machine: one that can't be reached is reported lost, so it reconnects.
 fn failed(s: &mut App, error: &ClientError) -> String {
+    let current = s.current.clone();
+    failed_on(s, &current, error)
+}
+
+fn failed_on(s: &mut App, machine: &str, error: &ClientError) -> String {
     if error.unreachable() {
-        s.act(MachineAction::Lost(error.to_string()));
+        s.act_on(machine, MachineAction::Lost(error.to_string()));
     }
     error.to_string()
 }
 
-pub fn load_projects(s: &mut App) {
-    let Some(client) = s.machine_state.client().cloned() else { return };
-    let handle = s.handle.clone();
+pub fn load_projects(s: &mut App, machine_id: &str) {
+    let Some(client) = s.machine(machine_id).and_then(Machine::client) else {
+        return;
+    };
+    let (handle, id) = (s.handle.clone(), machine_id.to_owned());
     s.core.runtime.spawn(async move {
         let projects = match client.projects(None).await {
             Ok(list) => list.items,
             Err(error) => {
-                handle.update(move |s, _| s.projects_error = Some(failed(s, &error)));
+                handle.update(move |s, _| {
+                    let message = failed_on(s, &id, &error);
+                    if let Some(machine) = s.machine_mut(&id) {
+                        machine.projects_error = Some(message);
+                    }
+                    s.rebuild_side_rows();
+                });
                 return;
             }
         };
         let sessions = futures_util::future::join_all(projects.iter().map(|p| client.sessions(&p.id, 15, None))).await;
         handle.update(move |s, _| {
-            let open: std::collections::HashSet<String> = s.projects.iter().filter(|p| p.open).map(|p| p.summary.id.clone()).collect();
-            let first_load = s.projects.is_empty();
-            s.projects = projects
+            let (is_current, nothing_open) = (s.current == id, s.selected.is_none() && s.draft.is_none());
+            let Some(machine) = s.machine_mut(&id) else { return };
+            let open: std::collections::HashSet<String> =
+                machine.projects.iter().filter(|p| p.open).map(|p| p.summary.id.clone()).collect();
+            let first_load = machine.projects.is_empty();
+            machine.projects = projects
                 .into_iter()
                 .zip(sessions)
                 .enumerate()
@@ -119,38 +162,44 @@ pub fn load_projects(s: &mut App) {
                     }
                 })
                 .collect();
-            s.projects_error = None;
+            machine.projects_error = None;
+            let first = machine.projects.iter().find_map(|p| p.sessions.first()).map(|s| s.id.clone());
             s.rebuild_side_rows();
             s.session_models();
-            if s.selected.is_none()
-                && let Some(first) = s.projects.iter().find_map(|p| p.sessions.first()).map(|s| s.id.clone())
+            // At launch, This Mac's newest session opens.
+            if is_current
+                && nothing_open
+                && let Some(first) = first
             {
-                s.select(first);
+                s.select(id, first);
             }
         });
     });
 }
 
-pub fn load_more_sessions(s: &mut App, p: usize) {
-    let (Some(client), Some(project)) = (s.machine_state.client().cloned(), s.projects.get(p)) else {
+pub fn load_more_sessions(s: &mut App, m: usize, p: usize) {
+    let Some(machine) = s.machines.get(m) else { return };
+    let (Some(client), Some(project)) = (machine.client(), machine.projects.get(p)) else {
         return;
     };
     let (project_id, Some(cursor)) = (project.summary.id.clone(), project.more.clone()) else {
         return;
     };
-    let handle = s.handle.clone();
+    let (handle, id) = (s.handle.clone(), machine.id.clone());
     s.core.runtime.spawn(async move {
         let result = client.sessions(&project_id, 30, Some(&cursor)).await;
         handle.update(move |s, _| {
-            let Some(project) = s.projects.iter_mut().find(|p| p.summary.id == project_id) else {
-                return;
-            };
             match result {
                 Ok(list) => {
-                    project.sessions.extend(list.items);
-                    project.more = list.next_cursor;
+                    if let Some(project) = s
+                        .machine_mut(&id)
+                        .and_then(|m| m.projects.iter_mut().find(|p| p.summary.id == project_id))
+                    {
+                        project.sessions.extend(list.items);
+                        project.more = list.next_cursor;
+                    }
                 }
-                Err(error) => s.notice = Some(failed(s, &error)),
+                Err(error) => s.notice = Some(failed_on(s, &id, &error)),
             }
             s.rebuild_side_rows();
         });
@@ -160,7 +209,7 @@ pub fn load_more_sessions(s: &mut App, p: usize) {
 /// Loads the session's newest page, then applies its events from there; reconnects (resuming after the last event)
 /// while the session stays selected (`s.watching` still holds `attempt`).
 pub fn watch_session(s: &mut App, session_id: String, attempt: u64) {
-    let Some(client) = s.machine_state.client().cloned() else { return };
+    let Some(client) = s.client() else { return };
     let (handle, watching) = (s.handle.clone(), s.watching.clone());
     let current = move || watching.load(Ordering::Relaxed) == attempt;
     s.core.runtime.spawn(async move {
@@ -227,8 +276,7 @@ pub fn watch_session(s: &mut App, session_id: String, attempt: u64) {
 }
 
 pub fn load_older(s: &mut App) {
-    let (Some(client), Some(session), Timeline::Ready(timeline)) = (s.machine_state.client().cloned(), s.selected.clone(), &s.timeline)
-    else {
+    let (Some(client), Some(session), Timeline::Ready(timeline)) = (s.client(), s.selected.clone(), &s.timeline) else {
         return;
     };
     let Some(cursor) = timeline.older.clone() else { return };
@@ -301,33 +349,44 @@ pub fn interrupt(s: &App, client: Arc<MachineClient>, session: String) {
 }
 
 /// The machine's settings (its defaults for new turns).
-pub fn load_settings(s: &App) {
-    let Some(client) = s.machine_state.client().cloned() else { return };
-    let handle = s.handle.clone();
+pub fn load_settings(s: &App, machine_id: &str) {
+    let Some(client) = s.machine(machine_id).and_then(Machine::client) else {
+        return;
+    };
+    let (handle, id) = (s.handle.clone(), machine_id.to_owned());
     s.core.runtime.spawn(async move {
         if let Ok(settings) = client.settings().await {
-            handle.update(move |s, _| s.settings = Some(settings));
+            handle.update(move |s, _| {
+                if let Some(machine) = s.machine_mut(&id) {
+                    machine.settings = Some(settings);
+                }
+            });
         }
     });
 }
 
-/// The models a project's sessions can use, once per project.
+/// The models a project's sessions can use (the current machine's), once per project.
 pub fn load_models(s: &mut App, project_id: String) {
-    let Some(client) = s.machine_state.client().cloned() else { return };
-    if s.models.contains_key(&project_id) {
+    let id = s.current.clone();
+    let Some(machine) = s.machine_mut(&id) else { return };
+    let Some(client) = machine.client() else { return };
+    if machine.models.contains_key(&project_id) {
         return;
     }
-    s.models.insert(project_id.clone(), Vec::new());
+    machine.models.insert(project_id.clone(), Vec::new());
     let handle = s.handle.clone();
     s.core.runtime.spawn(async move {
         let result = client.models(Some(&project_id)).await;
-        handle.update(move |s, _| match result {
-            Ok(catalog) => {
-                s.models.insert(project_id, catalog.models);
-            }
-            Err(_) => {
-                // Asked again next time the project's session opens.
-                s.models.remove(&project_id);
+        handle.update(move |s, _| {
+            let Some(machine) = s.machine_mut(&id) else { return };
+            match result {
+                Ok(catalog) => {
+                    machine.models.insert(project_id, catalog.models);
+                }
+                Err(_) => {
+                    // Asked again next time the project's session opens.
+                    machine.models.remove(&project_id);
+                }
             }
         });
     });
@@ -335,7 +394,7 @@ pub fn load_models(s: &mut App, project_id: String) {
 
 /// Changes the session's title, mode, model or effort; the answer carries its new state.
 pub fn patch_session(s: &App, session: String, patch: serde_json::Value) {
-    let Some(client) = s.machine_state.client().cloned() else { return };
+    let Some(client) = s.client() else { return };
     let handle = s.handle.clone();
     s.core.runtime.spawn(async move {
         let result = client.patch_session(&session, patch).await;
@@ -348,7 +407,7 @@ pub fn patch_session(s: &App, session: String, patch: serde_json::Value) {
 
 /// Answers a permission request or a question; the request leaves the session's state once the daemon has it.
 pub fn answer(s: &App, session: String, request_id: String, question: bool, body: serde_json::Value) {
-    let Some(client) = s.machine_state.client().cloned() else { return };
+    let Some(client) = s.client() else { return };
     let handle = s.handle.clone();
     s.core.runtime.spawn(async move {
         let result = if question {
@@ -367,7 +426,9 @@ pub fn answer(s: &App, session: String, request_id: String, question: bool, body
 
 /// Lists a folder on the machine for the folder picker (its home when `path` is None).
 pub fn list_directory(s: &App, path: Option<String>) {
-    let Some(client) = s.machine_state.client().cloned() else { return };
+    let Some(client) = s.folder.as_ref().and_then(|p| s.machine(&p.machine)).and_then(Machine::client) else {
+        return;
+    };
     let handle = s.handle.clone();
     s.core.runtime.spawn(async move {
         let result = client.directories(path.as_deref()).await;
@@ -398,8 +459,9 @@ pub fn create_session(s: &App, client: Arc<MachineClient>, project_id: String, t
                 Ok(submission) => {
                     s.composer = rune::TextEdit::new("");
                     s.draft = None;
-                    s.select(submission.session_id);
-                    load_projects(s);
+                    let current = s.current.clone();
+                    s.select(current.clone(), submission.session_id);
+                    load_projects(s, &current);
                 }
                 Err(error) => s.notice = Some(failed(s, &error)),
             }
@@ -451,9 +513,10 @@ const SESSION_READS: usize = 12;
 /// Follows the machine's changes (`/api/v2/events`) while `generation` is current, keeping the sidebar's lists and
 /// states fresh. Events come in bursts while a turn runs: each burst is gathered for a moment and read once. A
 /// reconnect re-reads everything, since what happened while away is unknown.
-pub fn watch_machine(s: &App, generation: u64) {
-    let Some(client) = s.machine_state.client().cloned() else { return };
-    let (handle, current) = (s.handle.clone(), s.machine_watch.clone());
+pub fn watch_machine(s: &App, machine_id: &str, generation: u64) {
+    let Some(machine) = s.machine(machine_id) else { return };
+    let Some(client) = machine.client() else { return };
+    let (handle, current, id) = (s.handle.clone(), machine.watch.clone(), machine_id.to_owned());
     let live = move || current.load(Ordering::Relaxed) == generation;
     s.core.runtime.spawn(async move {
         let mut connected_before = false;
@@ -491,7 +554,7 @@ pub fn watch_machine(s: &App, generation: u64) {
                 if !live() {
                     return;
                 }
-                apply_changes(&client, &handle, changes).await;
+                apply_changes(&client, &handle, &id, changes).await;
                 if ended {
                     break;
                 }
@@ -501,12 +564,13 @@ pub fn watch_machine(s: &App, generation: u64) {
     });
 }
 
-async fn apply_changes(client: &Arc<MachineClient>, handle: &AppHandle<App>, mut changes: Changes) {
+async fn apply_changes(client: &Arc<MachineClient>, handle: &AppHandle<App>, machine_id: &str, mut changes: Changes) {
     if !changes.all && changes.projects.is_empty() && changes.sessions.is_empty() && changes.removed.is_empty() {
         return;
     }
+    let id = machine_id.to_owned();
     if changes.all {
-        handle.update(|s, _| load_projects(s));
+        handle.update(move |s, _| load_projects(s, &id));
         return;
     }
     if changes.sessions.len() > SESSION_READS {
@@ -522,20 +586,20 @@ async fn apply_changes(client: &Arc<MachineClient>, handle: &AppHandle<App>, mut
         let mut unknown = false;
         for (project_id, page) in projects.into_iter().zip(pages) {
             match page {
-                Ok(list) => unknown |= !s.project_page(&project_id, list),
-                Err(error) if error.unreachable() => s.act(MachineAction::Lost(error.to_string())),
+                Ok(list) => unknown |= !s.project_page(&id, &project_id, list),
+                Err(error) if error.unreachable() => s.act_on(&id, MachineAction::Lost(error.to_string())),
                 Err(_) => {}
             }
         }
         for detail in details.into_iter().flatten() {
-            unknown |= !s.session_seen(detail);
+            unknown |= !s.session_seen(&id, detail);
         }
         for (project_id, session_id) in removed {
-            s.session_removed(&project_id, &session_id);
+            s.session_removed(&id, &project_id, &session_id);
         }
         if unknown {
             // A project this list hasn't got yet: the whole list is read again.
-            load_projects(s);
+            load_projects(s, &id);
         } else {
             s.rebuild_side_rows();
         }

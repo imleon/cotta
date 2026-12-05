@@ -48,7 +48,9 @@ pub struct Machine {
 impl Machine {
     fn new(entry: MachineEntry) -> Machine {
         Machine {
-            state: entry.handle.current(),
+            // Not its current state: the first update from `follow_machine` then finds it connecting (or connected,
+            // which in a release build is often the case by now) and loads what a connected machine shows.
+            state: MachineState::Checking,
             id: entry.id,
             kind: entry.kind,
             label: entry.label,

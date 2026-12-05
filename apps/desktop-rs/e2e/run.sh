@@ -1,0 +1,38 @@
+#!/bin/sh
+# Runs the end-to-end scenarios (e2e/*.json) against an installed Cotta.app, on the test Mac (desktop-e2e.yml).
+#   e2e/run.sh <Cotta.app> <output folder>
+# A scenario is a Rune script (`{"t": seconds, "type": "tap", "key": …}` events, often none); its `.expect` file lists
+# what must be in the app's element tree once it has run: one string per line, matched as is (`#` lines are notes).
+# Each writes <name>.png and <name>.0.json (the tree) to the output folder. Exits 1 if any scenario fails.
+set -u
+app=$1
+out=$2
+here=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$out"
+failed=0
+for scenario in "$here"/*.json; do
+  name=$(basename "$scenario" .json)
+  at=$(sed -n 's/^# at: *//p' "$here/$name.expect" | head -1)
+  at=${at:-20}
+  echo "== $name (tree at ${at}s)"
+  "$app/Contents/MacOS/cotta" --script "$scenario" --realtime --size 1280x820 \
+    --snap "$out/$name.png" --at "$at" --tree "$out/$name" --tree-at "$at" > "$out/$name.log" 2>&1
+  code=$?
+  tree="$out/$name.0.json"
+  if [ $code -ne 0 ] || [ ! -f "$tree" ]; then
+    echo "   FAILED: the app exited $code without a tree (see $name.log)"
+    tail -5 "$out/$name.log"
+    failed=1
+    continue
+  fi
+  while IFS= read -r line; do
+    case "$line" in ''|'#'*) continue ;; esac
+    if grep -qF -- "$line" "$tree"; then
+      echo "   ok: $line"
+    else
+      echo "   FAILED: not in the tree: $line"
+      failed=1
+    fi
+  done < "$here/$name.expect"
+done
+exit $failed

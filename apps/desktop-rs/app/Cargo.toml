@@ -19,3 +19,8 @@ serde_json = { workspace = true }
 uuid = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 futures-util = "0.3"
+
+[features]
+# Rune's agent tooling (`--script`, `--snap`, `--tree`) in a release build: the end-to-end tests on the test Mac
+# drive the packaged app with it (scripts/package.sh with COTTA_TOOLING=1). Tagged releases leave it out.
+tooling = ["rune/tooling"]

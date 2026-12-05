@@ -4,7 +4,8 @@
 #   Cotta-<version>-arm64.dmg               for a first install
 # The version is the repository's (package.json) unless COTTA_VERSION is set. The bundle is signed with
 # COTTA_SIGN_IDENTITY (default "Cotta Local Signing", the certificate CI imports); an update is only installed when it
-# is signed with the same certificate as the running app. Run by the Release workflow's desktop-rs job.
+# is signed with the same certificate as the running app. COTTA_TOOLING=1 builds in Rune's tooling, for the
+# end-to-end tests (desktop-e2e.yml). Run by the Release workflow's desktop-rs job.
 set -eu
 
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -15,7 +16,10 @@ bundle_id=io.github.imleon.cotta.desktop
 [ -n "$version" ] || { echo "No version found in package.json" >&2; exit 1; }
 
 cd "$here"
-COTTA_VERSION="$version" cargo build --release --locked -p cotta-desktop
+features=
+[ "${COTTA_TOOLING:-}" = 1 ] && features="--features tooling"
+# shellcheck disable=SC2086
+COTTA_VERSION="$version" cargo build --release --locked -p cotta-desktop $features
 
 out="$here/target/package"
 app="$out/Cotta.app"

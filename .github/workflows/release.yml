@@ -124,6 +124,9 @@ jobs:
           security find-certificate -c "Cotta Local Signing" -p "$keychain" > "$RUNNER_TEMP/signing.pem"
           sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/signing.pem"
       - run: apps/desktop-rs/scripts/package.sh
+        env:
+          # A run by hand is for trying and for the test Mac (desktop-e2e.yml), which drives the app with Rune's tooling.
+          COTTA_TOOLING: ${{ startsWith(github.ref, 'refs/tags/') && '0' || '1' }}
       - name: Check the signature
         run: codesign -dvv apps/desktop-rs/target/package/Cotta.app 2>&1 | grep -E '^(Identifier|Authority)='
       - uses: actions/upload-artifact@v7

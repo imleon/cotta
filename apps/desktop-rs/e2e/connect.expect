@@ -1,0 +1,5 @@
+# at: 20
+# This Mac connects to the installed daemon, and its projects load (they didn't when it connected before the
+# sidebar was built, in a release build).
+"▾ This Mac, Connected"
+"key": "p:local:

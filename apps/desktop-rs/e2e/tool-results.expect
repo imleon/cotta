@@ -1,0 +1,8 @@
+# at: 18
+# size: 1280x2400
+# The fixture session (e2e/fixture.sh) opens at launch. Its Bash call shows its command and, after Show all, all 200
+# lines; its Read, cut at 64 KB in the timeline, shows the last line once its whole result is read from the machine.
+$ seq 1 200
+line 200
+1500 the quick brown fox
+Show less

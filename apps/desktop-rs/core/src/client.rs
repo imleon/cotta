@@ -369,6 +369,38 @@ impl MachineClient {
         self.get(&path).await
     }
 
+    /// The whole text of a tool call's result, which the timeline cuts when it is long.
+    pub async fn tool_result(&self, session_id: &str, turn_id: &str, tool_use_id: &str) -> Result<api::ToolResultTextV2, ClientError> {
+        self.get(&format!(
+            "/api/v2/sessions/{}/turns/{}/blocks/{}/result",
+            encode(session_id),
+            encode(turn_id),
+            encode(tool_use_id)
+        ))
+        .await
+    }
+
+    /// The subagents a turn started.
+    pub async fn subagents(&self, session_id: &str, turn_id: &str) -> Result<api::SubagentListV2, ClientError> {
+        self.get(&format!(
+            "/api/v2/sessions/{}/turns/{}/subagents",
+            encode(session_id),
+            encode(turn_id)
+        ))
+        .await
+    }
+
+    /// A subagent's own turns.
+    pub async fn subagent(&self, session_id: &str, turn_id: &str, agent_id: &str) -> Result<api::SubagentTimelineV2, ClientError> {
+        self.get(&format!(
+            "/api/v2/sessions/{}/turns/{}/subagents/{}",
+            encode(session_id),
+            encode(turn_id),
+            encode(agent_id)
+        ))
+        .await
+    }
+
     /// Starts a turn in a session; `new_in_project` starts a new session there instead.
     pub async fn send_turn(&self, session_id: &str, text: &str, new_in_project: Option<&str>) -> Result<api::TurnCreatedV2, ClientError> {
         let turn_id = uuid::Uuid::new_v4().to_string();

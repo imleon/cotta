@@ -1,0 +1,6 @@
+[
+  {"t": 10, "type": "tap", "key": "tool:toolu_e2e_bash"},
+  {"t": 11, "type": "tap", "key": "whole:toolu_e2e_bash"},
+  {"t": 12, "type": "tap", "key": "tool:toolu_e2e_read"},
+  {"t": 13, "type": "tap", "key": "whole:toolu_e2e_read"}
+]

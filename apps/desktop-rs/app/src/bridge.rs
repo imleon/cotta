@@ -365,17 +365,48 @@ pub fn load_older(s: &mut App) {
     });
 }
 
-pub fn fetch_image(s: &App, client: Arc<MachineClient>, cache: Arc<ImageCache>, session: String, image_id: String) {
+/// An image of the session, or (with `agent`) of one of its subagents.
+pub fn fetch_image(s: &App, client: Arc<MachineClient>, cache: Arc<ImageCache>, session: String, image_id: String, agent: Option<String>) {
     let handle = s.handle.clone();
     s.core.runtime.spawn(async move {
-        let Ok(bytes) = client
-            .bytes(&format!("/api/v2/sessions/{}/images/{}", encode(&session), encode(&image_id)))
-            .await
-        else {
+        let mut path = format!("/api/v2/sessions/{}/images/{}", encode(&session), encode(&image_id));
+        if let Some(agent) = agent {
+            path.push_str(&format!("?agentId={}", encode(&agent)));
+        }
+        let Ok(bytes) = client.bytes(&path).await else {
             return;
         };
         handle.update(move |s, _| {
             s.images.insert(image_id, Some(cache.load_scaled(bytes, 320.0, 2.0)));
+        });
+    });
+}
+
+/// Reads a subagent's turns for the main pane.
+pub fn load_subagent(s: &App, session: String, turn_id: String, agent_id: String) {
+    let Some(client) = s.client() else { return };
+    let handle = s.handle.clone();
+    s.core.runtime.spawn(async move {
+        let result = client
+            .subagent(&session, &turn_id, &agent_id)
+            .await
+            .map(|timeline| timeline.turns)
+            .map_err(|e| format!("Could not read the subagent: {e}"));
+        handle.update(move |s, _| s.subagent_loaded(&agent_id, result));
+    });
+}
+
+/// Reads the whole text of a tool call's result.
+pub fn load_tool_result(s: &App, session: String, turn_id: String, tool_use_id: String, key: String) {
+    let Some(client) = s.client() else { return };
+    let handle = s.handle.clone();
+    s.core.runtime.spawn(async move {
+        let result = match client.tool_result(&session, &turn_id, &tool_use_id).await {
+            Ok(result) => crate::state::FullResult::Ready(result.text),
+            Err(e) => crate::state::FullResult::Failed(format!("Could not read the whole result: {e}")),
+        };
+        handle.update(move |s, _| {
+            s.results.insert(key, result);
         });
     });
 }
@@ -531,6 +562,8 @@ struct Changes {
     projects: std::collections::HashSet<String>,
     sessions: std::collections::HashMap<String, String>,
     removed: Vec<(String, String)>,
+    /// Sessions whose subagents changed.
+    subagents: std::collections::HashSet<String>,
 }
 
 impl Changes {
@@ -545,7 +578,9 @@ impl Changes {
                 self.sessions.insert(session_id, project_id);
             }
             E::SessionRemoved { project_id, session_id } => self.removed.push((project_id, session_id)),
-            E::SubagentsChanged { .. } => {}
+            E::SubagentsChanged { session_id, .. } => {
+                self.subagents.insert(session_id);
+            }
         }
     }
 }
@@ -620,6 +655,14 @@ pub fn watch_machine(s: &App, machine_id: &str, generation: u64) {
 }
 
 async fn apply_changes(client: &Arc<MachineClient>, handle: &AppHandle<App>, machine_id: &str, mut changes: Changes) {
+    if !changes.subagents.is_empty() {
+        let sessions = std::mem::take(&mut changes.subagents);
+        handle.update(move |s, _| {
+            for session in &sessions {
+                s.subagents_changed(session);
+            }
+        });
+    }
     if !changes.all && changes.projects.is_empty() && changes.sessions.is_empty() && changes.removed.is_empty() {
         return;
     }

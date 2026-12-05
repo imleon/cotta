@@ -156,6 +156,23 @@ pub const MODES: [(PermissionMode, &str); 6] = [
     (PermissionMode::BypassPermissions, "Bypass permissions"),
 ];
 
+/// A subagent's turns, shown read-only in place of the session's. Its tool results, images and subagents are read
+/// through the session's turn that started it (`turn_id`).
+pub struct SubagentView {
+    pub turn_id: String,
+    pub agent_id: String,
+    pub title: String,
+    /// None while loading; kept while reloading.
+    pub turns: Option<Result<Vec<TurnV2>, String>>,
+}
+
+/// The whole text of a tool call's result, read when the timeline's copy was cut.
+pub enum FullResult {
+    Loading,
+    Ready(String),
+    Failed(String),
+}
+
 /// The Add machine dialog: over SSH, or directly by address.
 pub struct AddMachine {
     pub direct: bool,
@@ -203,6 +220,11 @@ pub struct App {
     pub account_view: Option<String>,
     pub cloud: CloudState,
     pub update: cotta_core::update::UpdateState,
+    /// Subagents opened from the session, innermost last; the main pane shows the last one.
+    pub subagents: Vec<SubagentView>,
+    /// Tool calls (by block key) showing their whole result rather than its head.
+    pub whole: HashSet<String>,
+    pub results: HashMap<String, FullResult>,
 }
 
 impl App {
@@ -240,6 +262,9 @@ impl App {
             account_view: None,
             cloud: CloudState::SignedOut { error: None },
             update: cotta_core::update::UpdateState::Idle,
+            subagents: Vec::new(),
+            whole: HashSet::new(),
+            results: HashMap::new(),
         };
         for machine in &app.machines {
             crate::bridge::follow_machine(&app, machine);
@@ -385,6 +410,9 @@ impl App {
         self.rows.clear();
         self.menu = None;
         self.notice = None;
+        self.subagents.clear();
+        self.whole.clear();
+        self.results.clear();
     }
 
     /// Makes `id` the current machine; the open session closes when it is another machine's.
@@ -423,6 +451,9 @@ impl App {
         self.diffs.clear();
         self.rows.clear();
         self.notice = None;
+        self.subagents.clear();
+        self.whole.clear();
+        self.results.clear();
         self.watch(session_id);
         self.session_models();
     }
@@ -434,10 +465,74 @@ impl App {
         crate::bridge::watch_session(self, session_id, self.attempt);
     }
 
+    /// The turns the main pane shows: the open subagent's, else the session's.
     pub fn turns(&self) -> &[TurnV2] {
+        if let Some(view) = self.subagents.last() {
+            return match &view.turns {
+                Some(Ok(turns)) => turns,
+                _ => &[],
+            };
+        }
         match &self.timeline {
             Timeline::Ready(timeline) => &timeline.turns,
             _ => &[],
+        }
+    }
+
+    /// Shows a subagent's turns; `turn_id` is the session's turn it ran in.
+    pub fn open_subagent(&mut self, turn_id: String, agent_id: String, title: String) {
+        let Some(session) = self.selected.clone() else { return };
+        // A subagent's own subagents belong to the same turn of the session.
+        let turn_id = self.subagents.first().map_or(turn_id, |v| v.turn_id.clone());
+        self.subagents.push(SubagentView {
+            turn_id: turn_id.clone(),
+            agent_id: agent_id.clone(),
+            title,
+            turns: None,
+        });
+        crate::bridge::load_subagent(self, session, turn_id, agent_id);
+        self.rebuild_rows();
+    }
+
+    /// Back to the subagent that opened this one, or to the session.
+    pub fn close_subagent(&mut self) {
+        self.subagents.pop();
+        self.request_images();
+        self.rebuild_rows();
+    }
+
+    pub fn subagent_loaded(&mut self, agent_id: &str, turns: Result<Vec<TurnV2>, String>) {
+        let Some(view) = self.subagents.iter_mut().find(|v| v.agent_id == agent_id) else {
+            return;
+        };
+        // A failed reload keeps what was shown.
+        if turns.is_ok() || !matches!(view.turns, Some(Ok(_))) {
+            view.turns = Some(turns);
+        }
+        self.request_images();
+        self.rebuild_rows();
+    }
+
+    /// The session's subagents changed: the one shown is read again.
+    pub fn subagents_changed(&mut self, session_id: &str) {
+        if self.selected.as_deref() != Some(session_id) {
+            return;
+        }
+        if let Some(view) = self.subagents.last() {
+            let (turn, agent) = (view.turn_id.clone(), view.agent_id.clone());
+            crate::bridge::load_subagent(self, session_id.to_owned(), turn, agent);
+        }
+    }
+
+    /// Shows a tool call's whole result; one the timeline cut is read from the machine.
+    pub fn show_whole_result(&mut self, key: &str, turn_id: &str, tool_use_id: &str, cut: bool) {
+        self.whole.insert(key.to_owned());
+        if cut
+            && !matches!(self.results.get(key), Some(FullResult::Ready(_) | FullResult::Loading))
+            && let Some(session) = self.selected.clone()
+        {
+            self.results.insert(key.to_owned(), FullResult::Loading);
+            crate::bridge::load_tool_result(self, session, turn_id.to_owned(), tool_use_id.to_owned(), key.to_owned());
         }
     }
 
@@ -501,7 +596,8 @@ impl App {
         for id in wanted {
             // Fetched off the UI thread, decoded on the cache's worker; drawn once it lands.
             self.images.insert(id.clone(), None);
-            crate::bridge::fetch_image(self, client.clone(), cache.clone(), session.clone(), id);
+            let agent = self.subagents.last().map(|v| v.agent_id.clone());
+            crate::bridge::fetch_image(self, client.clone(), cache.clone(), session.clone(), id, agent);
         }
     }
 
@@ -510,6 +606,7 @@ impl App {
         let mut rows = Vec::new();
         if let Timeline::Ready(timeline) = &self.timeline
             && timeline.older.is_some()
+            && self.subagents.is_empty()
         {
             rows.push(Row::Older);
         }

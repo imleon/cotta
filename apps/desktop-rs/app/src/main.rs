@@ -116,15 +116,22 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         }
         main = match &s.draft {
             Some(draft) => main.child(timeline::placeholder(&k, &format!("New session in {}", draft.name))),
-            None => main.child(timeline::view(s, &k, &x)),
+            None => {
+                if !s.subagents.is_empty() {
+                    main = main.child(timeline::subagent_bar(s, &k));
+                }
+                main.child(timeline::view(s, &k, &x))
+            }
         };
-        if s.draft.is_some() || (s.selected.is_some() && matches!(s.timeline, Timeline::Ready(_))) {
+        // A subagent is only read: what is sent goes to the session.
+        if s.draft.is_some() || (s.selected.is_some() && matches!(s.timeline, Timeline::Ready(_)) && s.subagents.is_empty()) {
             main = main.child(composer::view(s, &k, &mut layer));
         }
         main
     };
     let title = match &s.draft {
         Some(draft) => format!("New session · {}", draft.name),
+        None if !s.subagents.is_empty() => format!("Subagent · {}", s.subagents[s.subagents.len() - 1].title),
         None => s
             .selected
             .as_deref()
@@ -188,6 +195,17 @@ fn update_button(s: &App, k: &Kit) -> Option<El> {
 fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if shell::is_sidebar_toggle(ev) {
         s.sidebar.toggle();
+        return true;
+    }
+    // Esc leaves a subagent, unless something above the timeline (a menu, a dialog) takes it first.
+    if ev.key == rune::Key::Escape
+        && !s.subagents.is_empty()
+        && s.menu.is_none()
+        && s.adding.is_none()
+        && s.removing.is_none()
+        && s.folder.is_none()
+    {
+        s.close_subagent();
         return true;
     }
     false

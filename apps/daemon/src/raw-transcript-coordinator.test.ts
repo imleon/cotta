@@ -48,6 +48,19 @@ function jsonl(...values: unknown[]): string {
 }
 
 describe('RawTranscriptCoordinator', () => {
+  it('is ready with no sessions on a machine where Claude Code has not run yet', async () => {
+    const { db, projectsRoot, coordinator } = await setup()
+    await rm(projectsRoot, { recursive: true })
+    try {
+      coordinator.start()
+      await coordinator.ensureReady()
+      await coordinator.refreshNow()
+    } finally {
+      await coordinator.close()
+      db.close()
+    }
+  })
+
   it('reuses the hot timer for maintenance with no hot sessions and stops on close', async () => {
     const onMaintenanceTick = vi.fn(async () => {})
     const { db, coordinator } = await setup({ onMaintenanceTick })

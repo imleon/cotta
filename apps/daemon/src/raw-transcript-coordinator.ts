@@ -361,8 +361,13 @@ export class RawTranscriptCoordinator {
     try {
       dirs = projectIds?.map((name) => ({ name, isDirectory: () => true })) ?? (await readdir(this.cache.projectsRoot, { withFileTypes: true }))
     } catch (error) {
-      console.error('raw-transcript:full scan root failed', error)
-      throw error
+      // No ~/.claude/projects and nothing indexed: Claude Code hasn't run on this machine yet, so there are no sessions
+      // (not a failure). With sessions indexed, a missing root may be a folder gone for now: never taken as deletion.
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || projectIds || indexedBeforeScan.length) {
+        console.error('raw-transcript:full scan root failed', error)
+        throw error
+      }
+      dirs = []
     }
     for (const dirent of dirs) {
       if (!dirent.isDirectory()) continue

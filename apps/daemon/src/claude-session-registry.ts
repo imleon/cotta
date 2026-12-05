@@ -1,4 +1,4 @@
-import { constants, type FSWatcher, lstatSync, type Stats, unlinkSync, watch } from 'node:fs'
+import { constants, type FSWatcher, lstatSync, mkdirSync, type Stats, unlinkSync, watch } from 'node:fs'
 import { lstat, open, readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -131,6 +131,9 @@ export class ClaudeSessionRegistry {
 
   async start(): Promise<void> {
     if (this.closed || this.watcher) return
+    // A machine without Claude Code yet has no ~/.claude/sessions: made here (as Claude Code would) so the daemon starts
+    // and sees the sessions once Claude Code runs.
+    mkdirSync(this.sessionsDir, { recursive: true })
     const watcher = watch(this.sessionsDir, () => this.scheduleScan())
     watcher.on('error', (error) => console.error('claude-session-registry:watch failed', error))
     this.watcher = watcher

@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import * as fsSync from 'node:fs'
 import { renameSync, symlinkSync, writeFileSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
-import { mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -69,6 +69,15 @@ async function staleFixture(options: ClaudeSessionRegistryOptions = {}, records:
 }
 
 describe('ClaudeSessionRegistry stale cotta records', { timeout: 15_000, retry: 2 }, () => {
+  it('starts on a machine without Claude Code yet, making its sessions folder', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'cotta-session-registry-none-'))
+    roots.push(root)
+    const sessionsDir = join(root, '.claude', 'sessions')
+    const observer = await createClaudeSessionRegistry({ sessionsDir, debounceMs: 10 })
+    observers.push(observer)
+    expect(await readdir(sessionsDir)).toEqual([])
+  })
+
   it('cleans startup records without changing other assets and stays clean after restart', async () => {
     const { sessionsDir, observer } = await staleFixture({}, { '12345.json': stalePayload, 'transcript.jsonl': 'unchanged', '12345.sock': 'socket' })
     expect(observer.cliSessionMetadata('stale')).toBeNull()
@@ -449,7 +458,9 @@ describe('ClaudeSessionRegistry', { timeout: 15_000, retry: 2 }, () => {
     const root = await mkdtemp(join(tmpdir(), 'cotta-session-registry-missing-'))
     roots.push(root)
 
-    await expect(createClaudeSessionRegistry({ sessionsDir: join(root, 'missing') })).rejects.toMatchObject({ code: 'ENOENT' })
+    // A missing folder is made (a machine without Claude Code yet); one that can't be (under a file) still fails.
+    await writeFile(join(root, 'not-a-folder'), '')
+    await expect(createClaudeSessionRegistry({ sessionsDir: join(root, 'not-a-folder', 'sessions') })).rejects.toMatchObject({ code: 'ENOTDIR' })
   })
 
   it('loads initial metadata without replaying it as a change', async () => {

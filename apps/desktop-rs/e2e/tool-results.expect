@@ -1,5 +1,5 @@
-# at: 18
-# size: 1280x2400
+# at: 20
+# The window is the screen's height at most, so the script scrolls (beside the column, off the result boxes).
 # The fixture session (e2e/fixture.sh) opens at launch. Its Bash call shows its command and, after Show all, all 200
 # lines; its Read, cut at 64 KB in the timeline, shows the last line once its whole result is read from the machine.
 $ seq 1 200

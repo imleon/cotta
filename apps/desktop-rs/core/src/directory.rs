@@ -38,6 +38,8 @@ pub struct MachineEntry {
     pub label: String,
     /// A direct machine's address now (`host` or `host:port`).
     pub address: Option<String>,
+    /// The network interface a direct machine listens on, as the account last said.
+    pub interface: Option<String>,
     pub handle: MachineHandle,
 }
 
@@ -48,6 +50,8 @@ pub struct AccountMachine {
     pub name: String,
     /// Where it accepts direct connections (`host:port`), if it does.
     pub address: Option<String>,
+    /// The network interface that address is on.
+    pub interface: Option<String>,
     pub online: bool,
 }
 
@@ -129,6 +133,7 @@ impl Directory {
             kind: MachineKind::Local,
             label: "This Mac".to_owned(),
             address: None,
+            interface: None,
             handle: local,
         }];
         entries.extend(saved.ssh.iter().filter_map(|m| ssh_entry(&inner, m)));
@@ -297,6 +302,8 @@ impl Directory {
                         let started = Instant::now();
                         if let Some(machines) = inner.cloud.machines().await {
                             inner.sync(machines, started);
+                            let connections = inner.connections();
+                            inner.cloud.report_connections(&connections).await;
                         }
                     } else {
                         inner.account_machines.lock().unwrap().clear();
@@ -382,6 +389,28 @@ impl Inner {
         }
     }
 
+    /// How this app reaches the account's machines now: every machine here that the account has.
+    fn connections(&self) -> Vec<crate::cloud::Connection> {
+        let entries = self.entries.lock().unwrap().clone();
+        let machines = self.account_machines.lock().unwrap().clone();
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let fingerprint = self.fingerprint(entry)?;
+                let machine = machines.iter().find(|m| m.fingerprint == fingerprint)?;
+                Some(crate::cloud::Connection {
+                    machine_id: machine.machine_id.clone(),
+                    via: match entry.kind {
+                        MachineKind::Local => "local",
+                        MachineKind::Ssh => "ssh",
+                        MachineKind::Direct => "direct",
+                    },
+                    connected: entry.handle.current().ready(),
+                })
+            })
+            .collect()
+    }
+
     /// Machine keys this app knows.
     fn known_fingerprints(&self, entries: &[MachineEntry]) -> Vec<String> {
         entries.iter().filter_map(|e| self.fingerprint(e)).collect()
@@ -423,6 +452,7 @@ impl Inner {
                         format!("{host}:{port}")
                     }
                 }),
+                interface: m.direct_interface.clone(),
                 online: m.online,
             })
             .collect::<Vec<_>>();
@@ -463,7 +493,6 @@ impl Inner {
             .map(|e| e.id.clone())
             .collect();
         let mut moved = Vec::new();
-        let mut renamed = false;
         {
             let mut direct = self.direct.lock().unwrap();
             for saved in direct.values_mut() {
@@ -473,7 +502,6 @@ impl Inner {
                 };
                 if saved.name.as_deref() != Some(record.name.as_str()) {
                     saved.name = Some(record.name.clone());
-                    renamed = true;
                 }
                 if !connected.contains(&saved.id)
                     && let Some((host, port)) = crate::cloud::address_for(&machines, &pin.machine_fingerprint, &pin.certificate_fingerprint)
@@ -487,12 +515,18 @@ impl Inner {
         }
         *self.account_machines.lock().unwrap() = machines;
         let mut entries = self.entries.lock().unwrap();
-        if renamed || !moved.is_empty() {
+        {
             let direct = self.direct.lock().unwrap();
+            let machines = self.account_machines.lock().unwrap();
             for entry in entries.iter_mut() {
                 if let Some(saved) = direct.get(&entry.id) {
                     entry.label = saved.label();
                     entry.address = Some(saved.address());
+                    entry.interface = saved
+                        .pin
+                        .as_ref()
+                        .and_then(|pin| machines.iter().find(|m| m.fingerprint == pin.machine_fingerprint))
+                        .and_then(|m| m.direct_interface.clone());
                 }
             }
         }
@@ -503,18 +537,16 @@ impl Inner {
     }
 }
 
-/// Reads the account again when the machine connects: it may have just been registered to it.
+/// Reads the account again (and reports this app's connections) when the machine connects or disconnects: it may
+/// have just been registered to it.
 fn watch_entry(inner: &Arc<Inner>, entry: &MachineEntry) {
-    if entry.kind == MachineKind::Local {
-        return;
-    }
     let weak = Arc::downgrade(inner);
     let mut state = entry.handle.state.clone();
     inner.shared.runtime.spawn(async move {
         let mut ready = false;
         loop {
             let now = state.borrow_and_update().ready();
-            if now && !ready {
+            if now != ready {
                 let Some(inner) = weak.upgrade() else { return };
                 inner.refresh.notify_one();
             }
@@ -563,6 +595,7 @@ fn ssh_entry(inner: &Inner, saved: &SavedSsh) -> Option<MachineEntry> {
         kind: MachineKind::Ssh,
         label: saved.destination.clone(),
         address: None,
+        interface: None,
         handle,
     })
 }
@@ -607,6 +640,7 @@ fn direct_entry(inner: &Arc<Inner>, saved: &SavedDirect) -> MachineEntry {
         kind: MachineKind::Direct,
         label: saved.label(),
         address: Some(saved.address()),
+        interface: None,
         handle,
     }
 }

@@ -51,6 +51,14 @@
       dd { margin: 0; }
       details summary { cursor: pointer; color: var(--muted); padding-top: 10px; }
       [hidden] { display: none !important; }
+      .topology { width: 100%; height: auto; display: block; }
+      .topology text { font: 13px system-ui, sans-serif; fill: var(--fg); }
+      .topology text.sub { font-size: 11px; fill: var(--muted); }
+      .topology text.via { font-size: 11px; }
+      .topology .node { fill: var(--card); stroke: var(--line); }
+      .topology .edge { fill: none; stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 5 4; }
+      .topology .edge.connected { stroke: var(--ok); stroke-width: 2; stroke-dasharray: none; }
+      .topology .label { fill: var(--card); stroke: var(--line); }
     </style>
   </head>
   <body>
@@ -59,6 +67,7 @@
         <span class="brand">Cotta</span>
         <nav>
           <a href="#/machines" data-section="machines">Machines</a>
+          <a href="#/topology" data-section="topology">Topology</a>
           <a href="#/account" data-section="account">Account &amp; Security</a>
         </nav>
         <span class="muted small" id="login"></span>
@@ -270,7 +279,7 @@
             element('dt', { textContent: 'Last seen' }),
             element('dd', { textContent: machine.lastSeenAtMs ? time(machine.lastSeenAtMs) : 'never' }),
             element('dt', { textContent: 'Direct addresses' }),
-            element('dd', {}, ...(machine.addresses.length ? machine.addresses.map((address) => element('div', { className: 'mono', textContent: address.url })) : ['none'])),
+            element('dd', {}, ...(machine.addresses.length ? machine.addresses.map((address) => element('div', { className: 'mono', textContent: machine.directInterface ? `${address.url} (${machine.directInterface})` : address.url })) : ['none'])),
           ),
         )
         const clients = element('div')
@@ -402,6 +411,100 @@
         }
       }
 
+      // ---- Topology: which apps reach which machines, and how ----
+
+      const SVG = 'http://www.w3.org/2000/svg'
+      const svg = (tag, attributes = {}, ...children) => {
+        const node = document.createElementNS(SVG, tag)
+        for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, String(value))
+        node.append(...children.filter(Boolean))
+        return node
+      }
+      const svgText = (x, y, text, className = '', anchor = 'start') => {
+        const node = svg('text', { x, y, 'text-anchor': anchor, ...(className ? { class: className } : {}) })
+        node.textContent = text
+        return node
+      }
+      const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text)
+      const VIA = { local: 'This Mac', ssh: 'SSH', direct: 'Direct' }
+
+      async function renderTopology() {
+        const [{ apps }, { machines }] = await Promise.all([getJson('/v1/auth/apps'), getJson('/v1/machines')])
+        // One node per app key: an app signed in more than once is still one app.
+        const nodes = []
+        for (const app of apps) {
+          const known = app.clientId && nodes.find((node) => node.clientId === app.clientId)
+          if (known) known.connections.push(...app.connections.filter((c) => !known.connections.some((k) => k.machineId === c.machineId)))
+          else nodes.push({ ...app, connections: [...app.connections] })
+        }
+        const width = 720
+        const row = 64
+        const box = { w: 220, h: 46 }
+        const left = 0
+        const right = width - box.w
+        const height = Math.max(nodes.length, machines.length, 1) * row
+        const top = (count, index) => (height - count * row) / 2 + index * row + (row - box.h) / 2
+        const appY = (index) => top(nodes.length, index)
+        const machineY = (index) => top(machines.length, index)
+        const edges = svg('g')
+        const labels = svg('g')
+        const placed = []
+        nodes.forEach((app, a) => {
+          for (const connection of app.connections) {
+            const m = machines.findIndex((machine) => machine.machineId === connection.machineId)
+            if (m < 0) continue
+            const [x1, y1, x2, y2] = [left + box.w, appY(a) + box.h / 2, right, machineY(m) + box.h / 2]
+            const middle = (x1 + x2) / 2
+            const title = svg('title')
+            title.textContent = connection.connected
+              ? `${VIA[connection.via]}: connected now`
+              : `${VIA[connection.via]}: not connected${connection.lastConnectedAtMs ? ` · last ${ago(connection.lastConnectedAtMs)}` : ''}`
+            edges.append(svg('path', { class: `edge${connection.connected ? ' connected' : ''}`, d: `M ${x1} ${y1} C ${middle} ${y1}, ${middle} ${y2}, ${x2} ${y2}` }, title))
+            // The label sits on its own line, at the first point along it clear of the labels placed so far.
+            const along = (t) => {
+              const u = 1 - t
+              return [u * u * u * x1 + 3 * u * t * (u * middle + t * middle) + t * t * t * x2, u * u * u * y1 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y2]
+            }
+            const clear = ([x, y]) => placed.every(([px, py]) => Math.abs(px - x) > 64 || Math.abs(py - y) > 22)
+            const [lx, ly] = [0.5, 0.35, 0.65, 0.25, 0.75, 0.15, 0.85].map(along).find(clear) ?? along(0.5)
+            placed.push([lx, ly])
+            labels.append(svg('rect', { class: 'label', x: lx - 30, y: ly - 10, width: 60, height: 20, rx: 10 }), svgText(lx, ly + 4, VIA[connection.via], 'via', 'middle'))
+          }
+        })
+        const appNodes = nodes.map((app, a) =>
+          svg(
+            'g',
+            {},
+            svg('rect', { class: 'node', x: left, y: appY(a), width: box.w, height: box.h, rx: 8 }),
+            svgText(left + 12, appY(a) + 19, clip(app.name, 30)),
+            svgText(left + 12, appY(a) + 35, app.connections.length ? `${app.connections.filter((c) => c.connected).length} of ${app.connections.length} connected now` : 'reports no connections', 'sub'),
+          ),
+        )
+        const machineNodes = machines.map((machine, m) => {
+          const where = machine.addresses[0] ? ` · ${machine.addresses[0].url.replace('https://', '')}${machine.directInterface ? ` (${machine.directInterface})` : ''}` : ''
+          return svg(
+            'g',
+            {},
+            svg('rect', { class: 'node', x: right, y: machineY(m), width: box.w, height: box.h, rx: 8 }),
+            svg('circle', { cx: right + 14, cy: machineY(m) + 15, r: 4, fill: machine.online ? 'var(--ok)' : 'var(--muted)' }),
+            svgText(right + 24, machineY(m) + 19, clip(machine.name, 26)),
+            svgText(right + 12, machineY(m) + 35, clip(`${machine.online ? 'online' : 'offline'}${where}`, 36), 'sub'),
+          )
+        })
+        const picture = svg('svg', { class: 'topology', viewBox: `0 0 ${width} ${height}`, role: 'img', 'aria-label': 'Apps and the machines they reach' }, edges, labels, ...appNodes, ...machineNodes)
+        view.replaceChildren(
+          section(
+            heading('Topology', action('Refresh', renderTopology)),
+            element('p', {
+              className: 'muted small',
+              textContent:
+                'Apps on the left, your machines on the right. A line is a way an app reaches a machine: on its own Mac, over SSH, or directly. Solid: connected now. Dashed: set up, not connected. Apps from before Cotta reported this show no lines.',
+            }),
+            apps.length || machines.length ? picture : element('p', { className: 'muted', textContent: 'No apps or machines yet.' }),
+          ),
+        )
+      }
+
       async function signOut() {
         await json('POST', '/v1/auth/logout')
         await start()
@@ -417,6 +520,7 @@
         for (const link of document.querySelectorAll('nav a[aria-current]')) link.setAttribute('aria-current', 'page')
         try {
           if (sectionName === 'account') await renderAccount(account.githubLogin)
+          else if (sectionName === 'topology') await renderTopology()
           else if (id) await renderMachine(decodeURIComponent(id))
           else await renderMachines()
         } catch (error) {

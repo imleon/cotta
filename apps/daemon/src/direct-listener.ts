@@ -184,7 +184,7 @@ export function directGuard(clientAuthenticator: Pick<ClientAuthenticator, 'chec
  */
 export class DirectListener {
   private server: Server | null = null
-  private listening: { host: string; port: number } | null = null
+  private listening: { host: string; port: number; interface: string } | null = null
   private timer: NodeJS.Timeout | null = null
   private reconciling: Promise<void> = Promise.resolve()
 
@@ -211,8 +211,8 @@ export class DirectListener {
   }
 
   /** Where it listens now, with the certificate clients pin; null when off or the interface has no address. */
-  current(): { url: string; certificateFingerprint: string } | null {
-    return this.listening ? { url: directUrl(this.listening.host, this.listening.port), certificateFingerprint: this.options.certificate().fingerprint } : null
+  current(): { url: string; certificateFingerprint: string; interface: string } | null {
+    return this.listening ? { url: directUrl(this.listening.host, this.listening.port), certificateFingerprint: this.options.certificate().fingerprint, interface: this.listening.interface } : null
   }
 
   /** Runs one check now (serialized with any running one); resolves when the listener matches the configuration. */
@@ -265,7 +265,7 @@ export class DirectListener {
       this.report(null, 'interface_has_no_address')
       return
     }
-    if (this.listening?.host === host && this.listening.port === config.port) return
+    if (this.listening?.host === host && this.listening.port === config.port && this.listening.interface === config.interface) return
     await this.stop()
     const certificate = this.options.certificate()
     const app = this.options.app
@@ -290,7 +290,7 @@ export class DirectListener {
       return
     }
     this.server = server
-    this.listening = { host, port: config.port }
+    this.listening = { host, port: config.port, interface: config.interface }
     this.log(`Direct connections on ${directUrl(host, config.port)} (${config.interface})`)
     this.report(directUrl(host, config.port), null)
   }

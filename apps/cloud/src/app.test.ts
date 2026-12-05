@@ -151,6 +151,7 @@ describe('machine registration', () => {
         lastSeenAtMs: null,
         online: false,
         addresses: [],
+        directInterface: null,
         updateAvailable: false,
       },
     ])
@@ -307,9 +308,11 @@ describe('heartbeat and directory', () => {
 
     expect(await list()).toMatchObject({ addresses: [] })
     expect((await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'linux', addresses: [address] }))).status).toBe(200)
-    expect(await list()).toMatchObject({ addresses: [address] })
+    expect(await list()).toMatchObject({ addresses: [address], directInterface: null })
+    expect((await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'linux', addresses: [address], directInterface: 'tailscale0' }))).status).toBe(200)
+    expect(await list()).toMatchObject({ addresses: [address], directInterface: 'tailscale0' })
     expect((await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'linux' }))).status).toBe(200)
-    expect(await list()).toMatchObject({ addresses: [] })
+    expect(await list()).toMatchObject({ addresses: [], directInterface: null })
 
     const plain = JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'linux', addresses: [{ ...address, url: 'http://100.84.24.84:3443' }] })
     expect((await heartbeat(plain)).status).toBe(400)
@@ -482,6 +485,45 @@ describe('app sign-in', () => {
     expect((await context.app.request('https://cloud.test/v1/machines', bearer(again))).status).toBe(401)
     expect((await context.app.request('https://cloud.test/v1/machines', bearer(keyless))).status).toBe(200)
     expect((await beat()).revokeClients).toEqual([clientId])
+  })
+
+  it('keeps how each app reaches the machines, as it reports them, and shows it with the apps', async () => {
+    const context = setup()
+    const clientId = 'c'.repeat(43)
+    const login = async (extra: Record<string, string> = {}) =>
+      ((await (await exchange(context, (await appLogin(context)).location?.searchParams.get('code') ?? '', verifier, extra)).json()) as { token: string }).token
+    const token = await login({ clientId })
+    const keyless = await login()
+    const cookie = await signIn(context)
+    const { response } = await register(context)
+    const { userCode } = (await response.json()) as { userCode: string }
+    const { machineId } = (await (await context.json('/v1/machines/registrations/approve', { userCode }, { Cookie: cookie })).json()) as { machineId: string }
+    const report = (bearerToken: string, connections: unknown[]) =>
+      context.app.request('https://cloud.test/v1/auth/apps/current/connections', {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${bearerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ connections }),
+      })
+    const listed = async () =>
+      ((await (await context.app.request('https://cloud.test/v1/auth/apps', { headers: { Cookie: cookie } })).json()) as { apps: Array<{ clientId: string | null; connections: unknown[] }> }).apps
+
+    // A machine not on the account is skipped; a bad via is refused; an app without a key can't report.
+    expect(await (await report(token, [{ machineId, via: 'direct', connected: true }, { machineId: 'm_other', via: 'ssh', connected: true }])).json()).toEqual({ ok: true, accepted: 1 })
+    expect((await report(token, [{ machineId, via: 'carrier-pigeon', connected: true }])).status).toBe(400)
+    expect((await report(keyless, [])).status).toBe(403)
+    expect((await listed()).map((app) => app.connections)).toEqual([[{ machineId, via: 'direct', connected: true, lastConnectedAtMs: context.now(), reportedAtMs: context.now() }], []])
+
+    // Disconnected, it keeps when it last was; an app that stops reporting is no longer shown connected.
+    const connectedAt = context.now()
+    context.advance(60_000)
+    await report(token, [{ machineId, via: 'ssh', connected: false }])
+    expect((await listed())[0]?.connections).toEqual([{ machineId, via: 'ssh', connected: false, lastConnectedAtMs: connectedAt, reportedAtMs: context.now() }])
+    await report(token, [{ machineId, via: 'ssh', connected: true }])
+    context.advance(4 * 60_000)
+    expect((await listed())[0]?.connections).toMatchObject([{ connected: false }])
+    // A machine left out is no longer reached that way.
+    await report(token, [])
+    expect((await listed())[0]?.connections).toEqual([])
   })
 })
 

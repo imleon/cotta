@@ -22,6 +22,10 @@ pub fn sidebar_row(s: &App, m: usize, k: &Kit) -> El {
         && machine.state.ready()
     {
         subtitle = error.clone();
+    } else if machine.state.ready()
+        && let Some(address) = &machine.address
+    {
+        subtitle = format!("{subtitle} · {address}");
     }
     let mut r = SidebarRow::new(format!("{} {}", if open { "▾" } else { "▸" }, machine.label))
         .subtitle(subtitle)
@@ -62,7 +66,8 @@ pub fn account_view(s: &App, machine_id: &str, k: &Kit) -> El {
     let (body, action) = match &machine.address {
         Some(address) => (
             format!(
-                "It accepts direct connections at {address}. Pairing shows a command to run on it once, so it trusts this app. Or connect to it over SSH."
+                "It accepts direct connections at {}. Pairing shows a command to run on it once, so it trusts this app. Or connect to it over SSH.",
+                crate::state::with_interface(address, machine.interface.as_deref())
             ),
             Some(address.clone()),
         ),

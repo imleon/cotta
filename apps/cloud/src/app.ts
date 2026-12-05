@@ -1,5 +1,7 @@
 import {
+  type AppConnection,
   type AppSession,
+  appConnectionsRequestSchema,
   appLoginExchangeRequestSchema,
   appLoginQuerySchema,
   type BrowserSession,
@@ -49,6 +51,8 @@ const APP_SESSION_TTL_MS = 90 * 24 * 60 * 60 * 1000
 /** How often an app session's last use (and expiry) is written, at most. */
 const SESSION_TOUCH_MS = 60 * 60 * 1000
 const APP_LOGIN_CODE_TTL_MS = 2 * 60 * 1000
+/** An app reports its connections every minute while it runs: older than this, it is taken to be gone. */
+const APP_CONNECTIONS_FRESH_MS = 3 * 60 * 1000
 
 /** What the sign-in started with, kept in a cookie bound to this browser until GitHub sends it back. */
 const oauthStateSchema = z.object({
@@ -364,6 +368,21 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       )
       .bind(account.accountId, now())
       .all<{ session_id: string; client_name: string | null; client_id: string | null; created_at_ms: number; last_used_at_ms: number | null; token_hash: string }>()
+    const current = now()
+    const { results: rows } = await db
+      .prepare('SELECT client_id, machine_id, via, connected, reported_at_ms, last_connected_at_ms FROM app_connections WHERE account_id = ? ORDER BY machine_id')
+      .bind(account.accountId)
+      .all<{ client_id: string; machine_id: string; via: AppConnection['via']; connected: number; reported_at_ms: number; last_connected_at_ms: number | null }>()
+    const connections = (clientId: string | null): AppConnection[] =>
+      rows
+        .filter((row) => clientId !== null && row.client_id === clientId)
+        .map((row) => ({
+          machineId: row.machine_id,
+          via: row.via,
+          connected: row.connected === 1 && current - row.reported_at_ms < APP_CONNECTIONS_FRESH_MS,
+          lastConnectedAtMs: row.last_connected_at_ms,
+          reportedAtMs: row.reported_at_ms,
+        }))
     const apps: AppSession[] = results.map((row) => ({
       id: row.session_id,
       name: row.client_name ?? 'App',
@@ -371,8 +390,41 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       createdAtMs: row.created_at_ms,
       lastUsedAtMs: row.last_used_at_ms,
       current: row.token_hash === account.tokenHash,
+      connections: connections(row.client_id),
     }))
     return c.json({ apps })
+  })
+
+  // The signed-in app reports how it reaches the account's machines (the cloud can't see that: the daemon serves
+  // local and SSH alike on its loopback port). The list replaces the last one; machines not on the account are skipped.
+  app.put('/v1/auth/apps/current/connections', requireAccount, async (c) => {
+    const parsed = appConnectionsRequestSchema.safeParse(await c.req.json().catch(() => null))
+    if (!parsed.success) return c.json({ error: 'invalid_connections' }, 400)
+    const account = c.get('account')
+    const session = await db
+      .prepare("SELECT client_id FROM account_sessions WHERE token_hash = ? AND kind = 'app'")
+      .bind(account.tokenHash)
+      .first<{ client_id: string | null }>()
+    if (!session?.client_id) return c.json({ error: 'app_session_required' }, 403)
+    const clientId = session.client_id
+    const { results: owned } = await db.prepare('SELECT machine_id FROM machines WHERE account_id = ?').bind(account.accountId).all<{ machine_id: string }>()
+    const machineIds = new Set(owned.map((row) => row.machine_id))
+    const connections = parsed.data.connections.filter((connection) => machineIds.has(connection.machineId))
+    const current = now()
+    await db
+      .prepare(`DELETE FROM app_connections WHERE account_id = ? AND client_id = ?${connections.length ? ` AND machine_id NOT IN (${connections.map(() => '?').join(', ')})` : ''}`)
+      .bind(account.accountId, clientId, ...connections.map((connection) => connection.machineId))
+      .run()
+    for (const connection of connections)
+      await db
+        .prepare(
+          `INSERT INTO app_connections (account_id, client_id, machine_id, via, connected, reported_at_ms, last_connected_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (account_id, client_id, machine_id) DO UPDATE SET via = excluded.via, connected = excluded.connected, reported_at_ms = excluded.reported_at_ms,
+             last_connected_at_ms = COALESCE(excluded.last_connected_at_ms, app_connections.last_connected_at_ms)`,
+        )
+        .bind(account.accountId, clientId, connection.machineId, connection.via, connection.connected ? 1 : 0, current, connection.connected ? current : null)
+        .run()
+    return c.json({ ok: true, accepted: connections.length })
   })
 
   // Signs the app out of the account; machines keep trusting its key (a separate authorization, see /revoke).
@@ -549,8 +601,15 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     if (Math.abs(current - parsed.data.timestampMs) > CLOUD_SIGNATURE_MAX_SKEW_MS) return c.json({ error: 'stale_signature' }, 400)
     // A heartbeat without addresses means the machine has no direct listener (now): its old addresses are cleared.
     await db
-      .prepare('UPDATE machines SET last_seen_at_ms = ?, version = ?, platform = ?, addresses_json = ? WHERE machine_id = ?')
-      .bind(current, parsed.data.version, parsed.data.platform, parsed.data.addresses?.length ? JSON.stringify(parsed.data.addresses) : null, machineId)
+      .prepare('UPDATE machines SET last_seen_at_ms = ?, version = ?, platform = ?, addresses_json = ?, direct_interface = ? WHERE machine_id = ?')
+      .bind(
+        current,
+        parsed.data.version,
+        parsed.data.platform,
+        parsed.data.addresses?.length ? JSON.stringify(parsed.data.addresses) : null,
+        parsed.data.addresses?.length ? (parsed.data.directInterface ?? null) : null,
+        machineId,
+      )
       .run()
     // A daemon from before Cloud P1 reports no clients, and could not act on revocations: it gets none.
     const clients = parsed.data.clients
@@ -568,7 +627,9 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     // The hint is best effort: GitHub unreachable leaves every machine without one.
     const latest = (await options.latestVersion?.().catch(() => null)) ?? null
     const { results } = await db
-      .prepare('SELECT machine_id, name, platform, public_key, version, registered_at_ms, last_seen_at_ms, addresses_json FROM machines WHERE account_id = ? ORDER BY registered_at_ms')
+      .prepare(
+        'SELECT machine_id, name, platform, public_key, version, registered_at_ms, last_seen_at_ms, addresses_json, direct_interface FROM machines WHERE account_id = ? ORDER BY registered_at_ms',
+      )
       .bind(c.get('account').accountId)
       .all<{
         machine_id: string
@@ -579,6 +640,7 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
         registered_at_ms: number
         last_seen_at_ms: number | null
         addresses_json: string | null
+        direct_interface: string | null
       }>()
     const machines: CloudMachine[] = await Promise.all(
       results.map(async (row) => ({
@@ -591,6 +653,7 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
         lastSeenAtMs: row.last_seen_at_ms,
         online: row.last_seen_at_ms !== null && current - row.last_seen_at_ms < MACHINE_ONLINE_WINDOW_MS,
         addresses: row.addresses_json ? z.array(machineAddressSchema).catch([]).parse(JSON.parse(row.addresses_json)) : [],
+        directInterface: row.direct_interface,
         updateAvailable: Boolean(latest && row.version && compareVersions(row.version, latest) < 0),
       })),
     )

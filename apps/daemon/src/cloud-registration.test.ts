@@ -134,6 +134,28 @@ describe('cloud heartbeat', () => {
     expect(revoked).toEqual([[client.clientId]])
   })
 
+  it('names the direct listener interface, and leaves it out for a cloud that refuses it', async () => {
+    const { identity } = await identityFixture()
+    const record = { machineId: 'm_1', cloudUrl: 'http://cloud.test', registeredAtMs: 0 }
+    const address = { url: 'https://100.64.0.5:3443', certificateFingerprint: `sha256:${'a'.repeat(64)}`, interface: 'tailscale0' }
+    const bodies: Record<string, unknown>[] = []
+    const cloud = (strict: boolean) =>
+      (async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        bodies.push(body)
+        return new Response('{}', { status: strict && 'directInterface' in body ? 400 : 200 })
+      }) as unknown as typeof fetch
+
+    expect(await sendHeartbeat({ identity, record, version: '0.2.0', addresses: () => [address], fetch: cloud(false) })).toBe(200)
+    expect(bodies[0]).toMatchObject({ addresses: [{ url: address.url, certificateFingerprint: address.certificateFingerprint }], directInterface: 'tailscale0' })
+    expect((bodies[0]?.addresses as object[] | undefined)?.[0]).not.toHaveProperty('interface')
+
+    bodies.length = 0
+    expect(await sendHeartbeat({ identity, record, version: '0.2.0', addresses: () => [address], fetch: cloud(true) })).toBe(200)
+    expect(bodies).toHaveLength(2)
+    expect(bodies[1]).not.toHaveProperty('directInterface')
+  })
+
   it('starts once registered and logs only transitions between reachable and unreachable', async () => {
     const { identity } = await identityFixture()
     let record: { machineId: string; cloudUrl: string; registeredAtMs: number } | null = null

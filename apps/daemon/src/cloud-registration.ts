@@ -125,7 +125,7 @@ export async function registerMachine(input: {
 }
 
 /** Where clients can reach this daemon directly, with the certificate they pin (see direct-listener). */
-export type DirectAddress = { url: string; certificateFingerprint: string }
+export type DirectAddress = { url: string; certificateFingerprint: string; interface?: string }
 
 /** What the heartbeat says about this machine's trusted clients, and does with the revocations the cloud sends back. */
 export type HeartbeatClients = {
@@ -145,7 +145,9 @@ export async function sendHeartbeat(input: {
   fetch?: typeof fetch
   now?: () => number
 }): Promise<number> {
-  const addresses = input.addresses?.() ?? []
+  const reported = input.addresses?.() ?? []
+  const addresses = reported.map(({ url, certificateFingerprint }) => ({ url, certificateFingerprint }))
+  const directInterface = reported.find((address) => address.interface)?.interface
   const clients = input.clients?.list().slice(-MAX_REPORTED_CLIENTS)
   // Sent only when there are some, so a machine without direct connections sends what any cloud version accepts.
   const body: MachineHeartbeatRequest = {
@@ -153,8 +155,19 @@ export async function sendHeartbeat(input: {
     version: input.version,
     platform: machinePlatform(),
     ...(addresses.length ? { addresses } : {}),
+    ...(addresses.length && directInterface ? { directInterface } : {}),
     ...(clients ? { clients } : {}),
   }
+  const status = await postHeartbeat(input, body)
+  // A cloud from before directInterface refuses the whole heartbeat: sent again without it.
+  if (status === 400 && body.directInterface) {
+    const { directInterface: _, ...older } = body
+    return postHeartbeat(input, older)
+  }
+  return status
+}
+
+async function postHeartbeat(input: { identity: MachineIdentity; record: MachineRecord; clients?: HeartbeatClients; fetch?: typeof fetch }, body: MachineHeartbeatRequest): Promise<number> {
   const text = JSON.stringify(body)
   const signature = input.identity.sign(Buffer.from(machineHeartbeatMessage(input.record.machineId, createHash('sha256').update(text).digest('hex')))).toString('base64url')
   try {

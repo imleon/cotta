@@ -277,7 +277,7 @@ describe('DirectListener', () => {
     writeDirectConfig(settings, { enabled: true, address: '127.0.0.1', interface: 'lo0', family: 'IPv4', port })
 
     await listener.reconcile()
-    expect(listener.current()).toEqual({ url: `https://127.0.0.1:${port}`, certificateFingerprint: certificate.fingerprint })
+    expect(listener.current()).toEqual({ url: `https://127.0.0.1:${port}`, certificateFingerprint: certificate.fingerprint, interface: 'lo0' })
     expect(readDirectStatus(settings)).toMatchObject({ url: `https://127.0.0.1:${port}`, error: null })
     expect(await getOverTls(port, '/where')).toEqual({ status: 200, fingerprint: certificate.fingerprint })
     const body = await new Promise<string>((resolve, reject) => {

@@ -88,6 +88,8 @@ export const machineHeartbeatRequestSchema = z.strictObject({
   platform,
   /** Absent when the machine has no direct listener. */
   addresses: z.array(machineAddressSchema).max(8).optional(),
+  /** The network interface the direct listener is on (`en0`, `tailscale0`); with `addresses` only. */
+  directInterface: z.string().min(1).max(64).optional(),
   /** The clients this machine trusts or has revoked; absent from daemons before Cloud P1. */
   clients: z.array(reportedClientSchema).max(MAX_REPORTED_CLIENTS).optional(),
 })
@@ -115,6 +117,8 @@ export const cloudMachineSchema = z.object({
   online: z.boolean(),
   /** From the machine's latest heartbeat; empty when it has no direct listener. */
   addresses: z.array(machineAddressSchema).default([]),
+  /** The network interface those addresses are on; null when unknown (no listener, or a daemon that doesn't say). */
+  directInterface: z.string().nullable().default(null),
   /** Its daemon is older than the newest Cotta release (a hint: updating is done from a client, never by the cloud). */
   updateAvailable: z.boolean().default(false),
 })
@@ -177,6 +181,28 @@ export const appLoginQuerySchema = z.object({ state: appLoginToken, challenge: z
 
 export const accountSessionResponseSchema = z.object({ account: z.object({ githubLogin: z.string() }) })
 
+/** How an app reaches a machine: on the Mac it runs on, over SSH, or directly. */
+export const connectionViaSchema = z.enum(['local', 'ssh', 'direct'])
+export type ConnectionVia = z.infer<typeof connectionViaSchema>
+
+/** What an app reports: every machine of the account it is set up to reach, and whether it is connected now. */
+export const appConnectionsRequestSchema = z.strictObject({
+  connections: z
+    .array(z.strictObject({ machineId: z.string().min(1).max(64), via: connectionViaSchema, connected: z.boolean() }))
+    .max(100),
+})
+export type AppConnectionsRequest = z.infer<typeof appConnectionsRequestSchema>
+
+/** One of an app's connections, as listed. `connected` is false once the app stops reporting (it quit, or went away). */
+export const appConnectionSchema = z.object({
+  machineId: z.string(),
+  via: connectionViaSchema,
+  connected: z.boolean(),
+  lastConnectedAtMs: z.number().nullable(),
+  reportedAtMs: z.number(),
+})
+export type AppConnection = z.infer<typeof appConnectionSchema>
+
 export const appSessionSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -185,6 +211,8 @@ export const appSessionSchema = z.object({
   createdAtMs: z.number(),
   lastUsedAtMs: z.number().nullable(),
   current: z.boolean(),
+  /** How it reaches the account's machines; empty for an app that doesn't report them. */
+  connections: z.array(appConnectionSchema).default([]),
 })
 export type AppSession = z.infer<typeof appSessionSchema>
 

@@ -43,6 +43,16 @@ pub struct CloudAddress {
     pub certificate_fingerprint: String,
 }
 
+/// How this app reaches one of the account's machines, as reported to the account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Connection {
+    pub machine_id: String,
+    /// `local`, `ssh` or `direct`.
+    pub via: &'static str,
+    pub connected: bool,
+}
+
 /// A machine on the account (`cloudMachineSchema`; only what this app reads).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +64,9 @@ pub struct CloudMachine {
     pub online: bool,
     #[serde(default)]
     pub addresses: Vec<CloudAddress>,
+    /// The network interface those addresses are on, when the machine says.
+    #[serde(default)]
+    pub direct_interface: Option<String>,
 }
 
 impl CloudMachine {
@@ -319,6 +332,21 @@ impl Cloud {
         Some(self.machines().await?.iter().any(|m| m.machine_id == machine_id))
     }
 
+    /// Tells the account how this app reaches its machines (shown in the console's topology); best effort.
+    pub async fn report_connections(&self, connections: &[Connection]) {
+        let Some(token) = self.stored.lock().unwrap().as_ref().map(|s| s.token.clone()) else {
+            return;
+        };
+        let _ = self
+            .http
+            .put(format!("{}/v1/auth/apps/current/connections", self.url))
+            .bearer_auth(token)
+            .json(&json!({ "connections": connections }))
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await;
+    }
+
     /// Whether the machine with this key is one of the signed-in account's machines; None when that can't be told now.
     pub async fn owns_key(&self, fingerprint: &str) -> Option<bool> {
         Some(self.machines().await?.iter().any(|m| m.fingerprint == fingerprint))
@@ -470,6 +498,14 @@ mod tests {
                     let body: serde_json::Value = serde_json::from_str(body).unwrap();
                     assert_eq!(body["userCode"], "ABCD-EFGH");
                     r#"{"machineId":"m2"}"#.to_owned()
+                } else if head.starts_with("PUT /v1/auth/apps/current/connections") {
+                    assert!(head.contains("Bearer tok") || head.contains("bearer tok"));
+                    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                    assert_eq!(
+                        body,
+                        json!({ "connections": [{ "machineId": "m1", "via": "ssh", "connected": true }] })
+                    );
+                    r#"{"ok":true,"accepted":1}"#.to_owned()
                 } else if head.starts_with("DELETE /v1/machines/m1") {
                     assert!(head.contains("Bearer tok") || head.contains("bearer tok"));
                     r#"{"ok":true}"#.to_owned()
@@ -531,6 +567,13 @@ mod tests {
         assert_eq!(cloud.owns("m1").await, Some(true));
         assert_eq!(cloud.owns("m9").await, Some(false));
         assert_eq!(cloud.owns_key("SHA256:x").await, Some(true));
+        cloud
+            .report_connections(&[Connection {
+                machine_id: "m1".into(),
+                via: "ssh",
+                connected: true,
+            }])
+            .await;
         assert_eq!(cloud.remove_machine("m1").await, Ok(()));
     }
 }

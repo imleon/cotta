@@ -33,6 +33,8 @@ pub struct Machine {
     pub id: String,
     pub kind: MachineKind,
     pub label: String,
+    /// A direct machine's address, with the network interface it listens on when known.
+    pub address: Option<String>,
     pub handle: MachineHandle,
     pub state: MachineState,
     pub projects: Vec<Project>,
@@ -45,8 +47,21 @@ pub struct Machine {
     pub open: bool,
 }
 
+/// `host:port (interface)`, or the address alone.
+pub fn with_interface(address: &str, interface: Option<&str>) -> String {
+    match interface {
+        Some(interface) => format!("{address} ({interface})"),
+        None => address.to_owned(),
+    }
+}
+
+fn shown_address(entry: &MachineEntry) -> Option<String> {
+    entry.address.as_deref().map(|a| with_interface(a, entry.interface.as_deref()))
+}
+
 impl Machine {
     fn new(entry: MachineEntry) -> Machine {
+        let address = shown_address(&entry);
         Machine {
             // Not its current state: the first update from `follow_machine` then finds it connecting (or connected,
             // which in a release build is often the case by now) and loads what a connected machine shows.
@@ -54,6 +69,7 @@ impl Machine {
             id: entry.id,
             kind: entry.kind,
             label: entry.label,
+            address,
             handle: entry.handle,
             projects: Vec::new(),
             projects_error: None,
@@ -320,6 +336,7 @@ impl App {
         self.machines.retain(|m| entries.iter().any(|e| e.id == m.id));
         for entry in entries {
             if let Some(machine) = self.machine_mut(&entry.id) {
+                machine.address = shown_address(&entry);
                 machine.label = entry.label;
             } else {
                 let machine = Machine::new(entry);

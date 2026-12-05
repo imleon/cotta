@@ -318,6 +318,12 @@ impl MachineClient {
         self.get("/api/v2/machine/info").await
     }
 
+    /// Checks again whether Claude Code is installed on the machine (after installing it there).
+    pub async fn recheck_claude(&self) -> Result<api::ClaudeCliStatusV2, ClientError> {
+        self.call(Method::POST, "/api/v2/machine/cli/recheck", Some(serde_json::json!({})))
+            .await
+    }
+
     pub async fn settings(&self) -> Result<api::SettingsV2, ClientError> {
         self.get("/api/v2/machine/settings").await
     }

@@ -110,6 +110,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let open = s.draft.is_some() || s.selected.is_some();
     let main = if let Some(id) = &s.account_view {
         machines::account_view(s, id, &k)
+    } else if !open && here.without_claude() {
+        setup::claude_view(here, &k)
     } else if !open && s.hidden(here) {
         machines::no_machine_view(s, &k)
     } else if !open && !here.state.ready() {
@@ -149,7 +151,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .label("New session in a folder")
         .help("New session in a folder…")
         .control_size(ControlSize::Small)
-        .disabled(!s.machines.iter().any(|m| m.state.ready()))
+        .disabled(!s.machines.iter().any(|m| m.state.ready() && !m.without_claude()))
         .on_press(|s: &mut App| s.open_folder_picker())
         .build(&k)
         .key("new-in-folder");

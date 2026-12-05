@@ -151,6 +151,11 @@ impl Directory {
         directory
     }
 
+    /// Opens a link in the browser.
+    pub fn open_url(&self, url: &str) {
+        (self.0.shared.open_url)(url.to_owned());
+    }
+
     pub fn cloud(&self) -> &Arc<Cloud> {
         &self.0.cloud
     }

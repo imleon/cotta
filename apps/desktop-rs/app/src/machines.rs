@@ -22,6 +22,8 @@ pub fn sidebar_row(s: &App, m: usize, k: &Kit) -> El {
         && machine.state.ready()
     {
         subtitle = error.clone();
+    } else if machine.without_claude() {
+        subtitle = format!("{subtitle} · Claude Code missing");
     } else if machine.state.ready()
         && let Some(address) = &machine.address
     {

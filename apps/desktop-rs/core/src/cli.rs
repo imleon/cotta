@@ -173,3 +173,26 @@ impl DaemonCli {
         serde_json::from_str(last).map_err(|_| "cotta status --json printed something unexpected; is the daemon up to date?".to_owned())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An install that hangs (downloading through a missing proxy): its lines arrive as it goes, and giving up on it
+    /// stops the process.
+    #[tokio::test]
+    async fn streams_lines_and_stops_a_command_given_up_on() {
+        let marker = std::env::temp_dir().join(format!("cotta-stream-{}", uuid::Uuid::new_v4()));
+        let script = format!("echo Downloading; sleep 2; touch {}", marker.display());
+        let mut lines = Vec::new();
+        let cli = DaemonCli::local("/bin/sh".into());
+        let args = ["-c", script.as_str()];
+        let started = std::time::Instant::now();
+        let run = cli.stream(&args, |line| lines.push(line.to_owned()));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(500), run).await.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(lines, ["Downloading"]);
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert!(!marker.exists(), "the command kept running after it was given up on");
+    }
+}

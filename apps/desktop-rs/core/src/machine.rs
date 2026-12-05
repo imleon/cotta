@@ -16,6 +16,8 @@ use crate::ssh::{DIAGNOSE, HostCheck, Ssh, Tunnel};
 use crate::state::{MachineAction, MachineState, compare_versions};
 
 const START_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long an install may take (downloading the daemon) before it is given up.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(300);
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -278,29 +280,52 @@ impl Machine {
                 let Some(release) = self.options.release.clone() else {
                     return Next::Wait;
                 };
-                self.set(MachineState::Installing);
-                let output = match &self.options.via {
-                    // The service is started by the Start step on this Mac; over SSH the install starts it.
-                    Via::Local => match install_script(&release, false) {
-                        Ok(script) => DaemonCli::local("/bin/sh".into()).run(&["-c", &script]).await,
-                        Err(error) => {
-                            self.set(MachineState::Error {
-                                message: error,
-                                details: None,
-                            });
-                            return Next::Wait;
-                        }
-                    },
-                    Via::Ssh(ssh) => ssh.install(&release).await,
+                // The service is started by the Start step on this Mac; over SSH the install starts it.
+                let script = match install_script(&release, matches!(self.options.via, Via::Ssh(_))) {
+                    Ok(script) => script,
+                    Err(error) => {
+                        self.set(MachineState::Error {
+                            message: error,
+                            details: None,
+                        });
+                        return Next::Wait;
+                    }
                 };
-                if !output.ok() {
-                    self.set(MachineState::Error {
-                        message: format!("Installing the Cotta daemon failed: {}", output.last_line()),
-                        details: output.tail(30),
-                    });
-                    return Next::Wait;
-                }
-                Next::Advance
+                self.set(MachineState::Installing { step: None });
+                let state = self.state.clone();
+                let mut lines: Vec<String> = Vec::new();
+                let on_line = |line: &str| {
+                    lines.push(line.to_owned());
+                    let step = line.trim();
+                    if !step.is_empty() {
+                        state.send_replace(MachineState::Installing {
+                            step: Some(step.chars().take(160).collect()),
+                        });
+                    }
+                };
+                let run = async {
+                    match &self.options.via {
+                        Via::Local => DaemonCli::local("/bin/sh".into()).stream(&["-c", &script], on_line).await,
+                        Via::Ssh(ssh) => ssh.stream(&format!("sh -c {}", crate::ssh::shell_quote(&script)), on_line).await,
+                    }
+                };
+                // Downloading can hang (a machine that reaches GitHub only through a proxy its SSH commands don't get).
+                let code = tokio::time::timeout(INSTALL_TIMEOUT, run).await;
+                let tail = lines[lines.len().saturating_sub(30)..].join("\n");
+                let details = (!tail.trim().is_empty()).then_some(tail);
+                let last = lines.iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_default();
+                let message = match code {
+                    Ok(Some(0)) => return Next::Advance,
+                    Err(_) => format!(
+                        "Installing Cotta on {} didn't finish within {} minutes. If it reaches GitHub only through a proxy, note that commands over SSH don't load your shell profile: set the proxy in ~/.ssh/environment or install Cotta there by hand.",
+                        self.options.label,
+                        INSTALL_TIMEOUT.as_secs() / 60
+                    ),
+                    Ok(Some(255)) if let Via::Ssh(ssh) = &self.options.via => ssh.explain(&lines.join("\n")),
+                    Ok(_) => format!("Installing the Cotta daemon failed: {last}"),
+                };
+                self.set(MachineState::Error { message, details });
+                Next::Wait
             }
             MachineAction::Start => self.start().await,
             MachineAction::Register => {

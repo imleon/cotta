@@ -59,7 +59,7 @@ fn step(machine: &Machine, k: &Kit) -> (String, Option<String>, Vec<El>) {
                 vec![b("Check again", MachineAction::Retry, false)]
             },
         ),
-        MachineState::Installing => (format!("Installing Cotta on {name}…"), None, vec![]),
+        MachineState::Installing { step } => (format!("Installing Cotta on {name}…"), step.clone(), vec![]),
         MachineState::Updating { from, to } => (
             format!("Updating Cotta from {from} to {to}…"),
             Some("Running turns carry on through the restart.".into()),
@@ -133,13 +133,91 @@ pub fn status(state: &MachineState) -> &'static str {
         MachineState::Ready { .. } => "Connected",
         MachineState::Checking | MachineState::Pairing => "Connecting…",
         MachineState::Reconnecting { .. } => "Reconnecting…",
-        MachineState::Installing | MachineState::Updating { .. } | MachineState::Starting => "Setting up…",
+        MachineState::Installing { .. } | MachineState::Updating { .. } | MachineState::Starting => "Setting up…",
         MachineState::Error { .. } => "Can't connect",
         MachineState::SignedOut => "Signed out",
         MachineState::NotOnAccount { .. } => "Not on your account",
         MachineState::AwaitingConnect { .. } => "Waiting for it to connect…",
         _ => "Needs setup",
     }
+}
+
+/// The main pane for a connected machine without a usable Claude Code: what to do there, and checking again.
+pub fn claude_view(machine: &Machine, k: &Kit) -> El {
+    use cotta_core::api::ClaudeCliStatusV2 as Claude;
+    let name = if machine.kind == MachineKind::Local {
+        "this Mac".to_owned()
+    } else {
+        machine.label.clone()
+    };
+    let (title, body, docs) = match &machine.claude {
+        Some(Claude::Unsupported {
+            version,
+            minimum_version,
+            install_docs_url,
+            ..
+        }) => (
+            format!("Claude Code {version} on {name} is too old"),
+            format!("Cotta needs Claude Code {minimum_version} or newer. Update it there (`claude update`), then check again."),
+            install_docs_url.clone(),
+        ),
+        Some(Claude::Unrecognized {
+            path, install_docs_url, ..
+        }) => (
+            format!("Cotta can't tell which Claude Code is on {name}"),
+            format!("{path} didn't report a version Cotta recognizes. Reinstall Claude Code there, then check again."),
+            install_docs_url.clone(),
+        ),
+        Some(Claude::NotFound { install_docs_url, .. }) => (
+            format!("Claude Code isn't installed on {name}"),
+            "Cotta runs your sessions there with Claude Code. Install it there, sign in by running `claude` once, then check again."
+                .to_owned(),
+            install_docs_url.clone(),
+        ),
+        _ => return col().grow(1.0),
+    };
+    let id = machine.id.clone();
+    let actions = row()
+        .gap(8.0)
+        .child(
+            Button::new("Open the install guide")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut App| s.core.directory.open_url(&docs))
+                .build(k)
+                .key(format!("{}:claude-docs", machine.id)),
+        )
+        .child(
+            Button::new("Check again")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut App| crate::bridge::load_claude(s, &id, true))
+                .build(k)
+                .key(format!("{}:claude-recheck", machine.id)),
+        );
+    col()
+        .key("claude-missing")
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .gap(12.0)
+        .px(48.0)
+        .child(
+            text(title)
+                .font(k.ty.body_medium)
+                .color(k.c.text_base)
+                .wrap()
+                .align(rune::Align::Center),
+        )
+        .child(
+            text(body)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .align(rune::Align::Center)
+                .max_w(560.0),
+        )
+        .child(actions)
 }
 
 /// The main pane while the current machine isn't connected and no session is open.

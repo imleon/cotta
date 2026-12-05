@@ -35,6 +35,8 @@ pub struct Machine {
     pub label: String,
     /// A direct machine's address, with the network interface it listens on when known.
     pub address: Option<String>,
+    /// Whether Claude Code is installed there, once the connected machine said (None: not known yet).
+    pub claude: Option<cotta_core::api::ClaudeCliStatusV2>,
     pub handle: MachineHandle,
     pub state: MachineState,
     pub projects: Vec<Project>,
@@ -60,6 +62,15 @@ fn shown_address(entry: &MachineEntry) -> Option<String> {
 }
 
 impl Machine {
+    /// Claude Code is known to be missing there (or unusable): sessions can't run on it.
+    pub fn without_claude(&self) -> bool {
+        self.state.ready()
+            && self
+                .claude
+                .as_ref()
+                .is_some_and(|c| !matches!(c, cotta_core::api::ClaudeCliStatusV2::Ready { .. }))
+    }
+
     fn new(entry: MachineEntry) -> Machine {
         let address = shown_address(&entry);
         Machine {
@@ -70,6 +81,7 @@ impl Machine {
             kind: entry.kind,
             label: entry.label,
             address,
+            claude: None,
             handle: entry.handle,
             projects: Vec::new(),
             projects_error: None,
@@ -370,6 +382,7 @@ impl App {
             crate::bridge::watch_machine(self, id, generation);
             crate::bridge::load_projects(self, id);
             crate::bridge::load_settings(self, id);
+            crate::bridge::load_claude(self, id, false);
             if current && let Some(session) = self.selected.clone() {
                 self.watch(session);
             }
@@ -1004,10 +1017,12 @@ impl App {
 
     /// The folder picker, for the current machine (or the first connected one).
     pub fn open_folder_picker(&mut self) {
-        let machine = if self.here().state.ready() {
+        // Sessions start only where Claude Code is installed.
+        let usable = |m: &Machine| m.state.ready() && !m.without_claude();
+        let machine = if usable(self.here()) {
             self.current.clone()
         } else {
-            match self.machines.iter().find(|m| m.state.ready()) {
+            match self.machines.iter().find(|m| usable(m)) {
                 Some(m) => m.id.clone(),
                 None => return,
             }

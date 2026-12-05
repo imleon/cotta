@@ -146,6 +146,20 @@ impl Ssh {
         program.run(&args.iter().map(String::as_str).collect::<Vec<_>>()).await
     }
 
+    /// Runs `command` (a remote shell command line) on the host, calling `on_line` for each line it prints; its exit
+    /// code (255: ssh itself failed, see `explain`).
+    pub async fn stream(&self, command: &str, on_line: impl FnMut(&str)) -> Option<i32> {
+        let args = self.command_args(command);
+        DaemonCli::local(self.ssh.clone())
+            .stream(&args.iter().map(String::as_str).collect::<Vec<_>>(), on_line)
+            .await
+    }
+
+    /// What a failure of `ssh` itself (exit 255) printing `stderr` means.
+    pub fn explain(&self, stderr: &str) -> String {
+        ssh_failure(stderr, &self.destination).1
+    }
+
     /// `run`, with a failure of `ssh` itself (exit 255) explained.
     async fn run_explained(&self, command: &str) -> CliOutput {
         let mut output = self.run(&self.command_args(command)).await;
@@ -237,18 +251,6 @@ impl Ssh {
     /// The daemon's service status and last log lines on the host.
     pub async fn diagnose(&self) -> CliOutput {
         self.run_explained(&format!("sh -c {}", shell_quote(DIAGNOSE))).await
-    }
-
-    /// Installs `version` of the daemon on the host and starts its service.
-    pub async fn install(&self, version: &str) -> CliOutput {
-        match crate::machine::install_script(version, true) {
-            Ok(script) => self.run_explained(&format!("sh -c {}", shell_quote(&script))).await,
-            Err(error) => CliOutput {
-                code: None,
-                stdout: String::new(),
-                stderr: error,
-            },
-        }
     }
 
     /// A local port forwarded to the daemon's `remote_port` on the host (`ssh -N -L`), once it listens.

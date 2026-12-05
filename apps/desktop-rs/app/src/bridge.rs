@@ -452,6 +452,28 @@ pub fn load_settings(s: &App, machine_id: &str) {
     });
 }
 
+/// Whether Claude Code is installed on the machine (`recheck`: looked for again, after installing it there).
+pub fn load_claude(s: &App, machine_id: &str, recheck: bool) {
+    let Some(client) = s.machine(machine_id).and_then(Machine::client) else {
+        return;
+    };
+    let (handle, id) = (s.handle.clone(), machine_id.to_owned());
+    s.core.runtime.spawn(async move {
+        let status = if recheck {
+            client.recheck_claude().await.ok()
+        } else {
+            client.info().await.ok().map(|info| info.claude_cli)
+        };
+        if let Some(status) = status {
+            handle.update(move |s, _| {
+                if let Some(machine) = s.machine_mut(&id) {
+                    machine.claude = Some(status);
+                }
+            });
+        }
+    });
+}
+
 /// The models a project's sessions can use (the current machine's), once per project.
 pub fn load_models(s: &mut App, project_id: String) {
     let id = s.current.clone();

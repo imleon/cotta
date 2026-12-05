@@ -24,7 +24,10 @@ pub enum MachineState {
         can_install: bool,
         command: Option<String>,
     },
-    Installing,
+    Installing {
+        /// The install's latest line of output, as it goes.
+        step: Option<String>,
+    },
     /// The daemon runs an older release than this app's: it is updated and restarts (This Mac).
     Updating {
         from: String,
@@ -98,7 +101,7 @@ impl std::fmt::Debug for MachineState {
                     MachineState::NotOnAccount { .. } => "NotOnAccount",
                     MachineState::HostUnknown { .. } => "HostUnknown",
                     MachineState::NotInstalled { .. } => "NotInstalled",
-                    MachineState::Installing => "Installing",
+                    MachineState::Installing { .. } => "Installing",
                     MachineState::Updating { .. } => "Updating",
                     MachineState::NotRunning => "NotRunning",
                     MachineState::Starting => "Starting",

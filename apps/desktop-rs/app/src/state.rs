@@ -174,6 +174,15 @@ pub enum FullResult {
 }
 
 /// The Add machine dialog: over SSH, or directly by address.
+/// A machine waiting for its removal from the account to be confirmed, and then done.
+pub struct Removing {
+    /// A machine here (its id), or with `account`, one on the account not connected here (its machine id).
+    pub id: String,
+    pub account: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
 pub struct AddMachine {
     pub direct: bool,
     pub destination: TextEdit,
@@ -213,7 +222,12 @@ pub struct App {
     pub spare: TextEdit,
     pub adding: Option<AddMachine>,
     /// The machine whose removal waits for confirmation.
-    pub removing: Option<String>,
+    pub removing: Option<Removing>,
+    /// The SSH host typed for the account machine shown, to connect to it.
+    pub account_ssh: TextEdit,
+    /// Chosen to set up Cotta on this Mac, which shows This Mac though its daemon isn't installed.
+    pub use_this_mac: bool,
+    pub account_error: Option<String>,
     /// The account's machines this app hasn't paired.
     pub account: Vec<AccountMachine>,
     /// The account machine the main pane shows, instead of the current machine.
@@ -259,6 +273,9 @@ impl App {
             spare: TextEdit::new(""),
             adding: None,
             removing: None,
+            account_ssh: TextEdit::new(""),
+            use_this_mac: false,
+            account_error: None,
             account: Vec::new(),
             account_view: None,
             cloud: core_cloud.state.borrow().clone(),
@@ -348,9 +365,27 @@ impl App {
         self.here().session(id)
     }
 
+    /// This Mac without Cotta installed is not one of the account's machines: the app is only a way in to others,
+    /// until the user chooses to use this Mac too.
+    pub fn hidden(&self, machine: &Machine) -> bool {
+        machine.kind == MachineKind::Local && matches!(machine.state, MachineState::NotInstalled { .. }) && !self.use_this_mac
+    }
+
+    /// Shows This Mac's setup, to install Cotta on it.
+    pub fn use_this_mac(&mut self) {
+        self.use_this_mac = true;
+        self.adding = None;
+        self.focus(cotta_core::directory::LOCAL_ID.to_owned());
+        self.close_session();
+        self.rebuild_side_rows();
+    }
+
     pub fn rebuild_side_rows(&mut self) {
         let mut rows = Vec::new();
         for (m, machine) in self.machines.iter().enumerate() {
+            if self.hidden(machine) {
+                continue;
+            }
             rows.push(SideRow::Machine(m));
             if !machine.open {
                 continue;
@@ -385,6 +420,8 @@ impl App {
     pub fn show_account_machine(&mut self, machine_id: String) {
         self.close_session();
         self.account_view = Some(machine_id);
+        self.account_ssh = TextEdit::new("");
+        self.account_error = None;
     }
 
     /// Pairs an account machine directly at the address it reported.
@@ -1079,9 +1116,57 @@ impl App {
         }
     }
 
+    pub fn ask_remove(&mut self, id: String, account: bool) {
+        self.removing = Some(Removing {
+            id,
+            account,
+            busy: false,
+            error: None,
+        });
+    }
+
+    /// Removes the machine from the account (and forgets it here); the dialog stays open with what went wrong.
     pub fn remove_machine(&mut self) {
-        if let Some(id) = self.removing.take() {
-            self.core.directory.remove(&id);
+        let Some(removing) = &mut self.removing else { return };
+        if removing.busy {
+            return;
+        }
+        removing.busy = true;
+        removing.error = None;
+        let (handle, id) = (self.handle.clone(), removing.id.clone());
+        let done = move |result: Result<(), String>| {
+            handle.update(move |s, _| match result {
+                Ok(()) => {
+                    if s.account_view.as_deref() == Some(id.as_str()) {
+                        s.account_view = None;
+                    }
+                    s.removing = None;
+                }
+                Err(error) => {
+                    if let Some(removing) = &mut s.removing {
+                        removing.busy = false;
+                        removing.error = Some(error);
+                    }
+                }
+            });
+        };
+        if removing.account {
+            self.core.directory.remove_account_machine(&removing.id, done);
+        } else {
+            self.core.directory.remove(&removing.id, done);
+        }
+    }
+
+    /// Connects to the account machine shown over SSH: it is added, and matched to the account once it connects.
+    pub fn connect_account_machine(&mut self) {
+        match self.core.directory.add_ssh(&self.account_ssh.text) {
+            Ok(id) => {
+                let entries = self.core.directory.entries();
+                self.machines_listed(entries);
+                self.focus(id);
+                self.close_session();
+            }
+            Err(error) => self.account_error = Some(error),
         }
     }
 }

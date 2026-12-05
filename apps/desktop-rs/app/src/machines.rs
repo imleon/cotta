@@ -14,6 +14,10 @@ pub fn sidebar_row(s: &App, m: usize, k: &Kit) -> El {
     let id = machine.id.clone();
     let open = machine.open;
     let mut subtitle = crate::setup::status(&machine.state).to_owned();
+    // Every machine is on the account: one that isn't yet is being added.
+    if machine.kind != MachineKind::Local && !machine.state.ready() && !s.core.directory.on_account(&machine.id) {
+        subtitle = format!("Adding · {subtitle}");
+    }
     if let Some(error) = &machine.projects_error
         && machine.state.ready()
     {
@@ -29,7 +33,7 @@ pub fn sidebar_row(s: &App, m: usize, k: &Kit) -> El {
     }
     if machine.kind != MachineKind::Local {
         let remove = id.clone();
-        r = r.on_close(move |s: &mut App, _| s.removing = Some(remove.clone()));
+        r = r.on_close(move |s: &mut App, _| s.ask_remove(remove.clone(), false));
     }
     r.on_select(move |s: &mut App, _| s.machine_pressed(id.clone())).build(k)
 }
@@ -38,12 +42,10 @@ pub fn sidebar_row(s: &App, m: usize, k: &Kit) -> El {
 pub fn account_row(s: &App, i: usize, k: &Kit) -> El {
     let machine = &s.account[i];
     let id = machine.machine_id.clone();
+    let remove = id.clone();
     SidebarRow::new(machine.name.clone())
-        .subtitle(if machine.online {
-            "On your account · not paired"
-        } else {
-            "On your account · offline"
-        })
+        .subtitle(if machine.online { "Not connected here" } else { "Offline" })
+        .on_close(move |s: &mut App, _| s.ask_remove(remove.clone(), true))
         .height(40.0)
         .title_style(k.ty.small_medium)
         .subtitle_color(k.c.text_faint)
@@ -60,12 +62,12 @@ pub fn account_view(s: &App, machine_id: &str, k: &Kit) -> El {
     let (body, action) = match &machine.address {
         Some(address) => (
             format!(
-                "It's on your Cotta account and accepts direct connections at {address}. Pairing shows a command to run on it once, so it trusts this app."
+                "It accepts direct connections at {address}. Pairing shows a command to run on it once, so it trusts this app. Or connect to it over SSH."
             ),
             Some(address.clone()),
         ),
         None => (
-            "It's on your Cotta account. Add it over SSH with the + button, or run `cotta connect --listen <its address>` on it to accept direct connections.".to_owned(),
+            "Connect to it over SSH, or run `cotta connect --listen <its address>` on it to accept direct connections.".to_owned(),
             None,
         ),
     };
@@ -80,7 +82,41 @@ pub fn account_view(s: &App, machine_id: &str, k: &Kit) -> El {
                 .key("pair-account"),
         );
     }
-    col()
+    let ssh = row()
+        .w_full()
+        .max_w(560.0)
+        .gap(8.0)
+        .items_center()
+        .child(
+            TextInput::new(&s.account_ssh)
+                .placeholder("SSH host: an ~/.ssh/config alias, user@host, or ssh://user@host:port")
+                .width(None)
+                .text_style(k.ty.mono)
+                .on_edit(|s: &mut App| &mut s.account_ssh)
+                .on_submit(|s: &mut App, _| s.connect_account_machine())
+                .build(k)
+                .key("account-ssh")
+                .grow(1.0),
+        )
+        .child(
+            Button::new("Connect over SSH")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .disabled(s.account_ssh.text.trim().is_empty())
+                .on_press(|s: &mut App| s.connect_account_machine())
+                .build(k)
+                .key("account-ssh-connect"),
+        );
+    let id = machine.machine_id.clone();
+    actions = actions.child(
+        Button::new("Remove from account…")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut App| s.ask_remove(id.clone(), true))
+            .build(k)
+            .key("remove-account"),
+    );
+    let mut view = col()
         .key("account-machine")
         .grow(1.0)
         .min_h(0.0)
@@ -88,7 +124,7 @@ pub fn account_view(s: &App, machine_id: &str, k: &Kit) -> El {
         .gap(12.0)
         .px(48.0)
         .child(
-            text(format!("{} isn't paired with this app", machine.name))
+            text(format!("{} isn't connected from this app", machine.name))
                 .font(k.ty.body_medium)
                 .color(k.c.text_base)
                 .wrap()
@@ -102,7 +138,57 @@ pub fn account_view(s: &App, machine_id: &str, k: &Kit) -> El {
                 .align(rune::Align::Center)
                 .max_w(560.0),
         )
-        .child(actions)
+        .child(ssh)
+        .child(actions);
+    if let Some(error) = &s.account_error {
+        view = view.child(text(error.clone()).font(k.ty.small).color(k.c.text_muted).wrap().max_w(560.0));
+    }
+    view
+}
+
+/// The main pane when no machine is chosen and This Mac has no Cotta: the ways to a machine.
+pub fn no_machine_view(s: &App, k: &Kit) -> El {
+    let body = if s.account.is_empty() {
+        "Your Cotta account has no machines yet. Add one over SSH or directly, or use this Mac too."
+    } else {
+        "Choose one of your machines in the sidebar, add another, or use this Mac too."
+    };
+    col()
+        .key("no-machine")
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .gap(12.0)
+        .px(48.0)
+        .child(text("Your machines").font(k.ty.body_medium).color(k.c.text_base))
+        .child(
+            text(body)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .align(rune::Align::Center)
+                .max_w(560.0),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new("Add a machine")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut App| s.open_add_machine())
+                        .build(k)
+                        .key("no-machine-add"),
+                )
+                .child(
+                    Button::new("Use this Mac too")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut App| s.use_this_mac())
+                        .build(k)
+                        .key("no-machine-local"),
+                ),
+        )
 }
 
 /// The whole window while signed out: Cotta is used only through a Cotta account, This Mac included.
@@ -233,6 +319,17 @@ pub fn build(s: &App, k: &Kit, layer: &mut Vec<El>) {
             body = body.child(text(error.clone()).font(k.ty.small).color(k.c.text_muted).wrap());
         }
         body = body.child(text(note).font(k.ty.small).color(k.c.text_faint).wrap());
+        let local_hidden = s.machines.iter().any(|m| s.hidden(m));
+        if local_hidden {
+            body = body.child(
+                Button::new("Use this Mac too")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut App| s.use_this_mac())
+                    .build(k)
+                    .key("machine-local"),
+            );
+        }
         body = body.child(
             row()
                 .w_full()
@@ -265,8 +362,18 @@ pub fn build(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .child(body)
             .build(k, layer);
     }
-    if let Some(machine) = s.removing.as_deref().and_then(|id| s.machine(id)) {
-        let body = col().w_full().gap(8.0).px(16.0).pb(16.0).child(
+    if let Some(removing) = &s.removing {
+        let name = if removing.account {
+            s.account.iter().find(|m| m.machine_id == removing.id).map(|m| m.name.clone())
+        } else {
+            s.machine(&removing.id).map(|m| m.label.clone())
+        };
+        let Some(name) = name else { return };
+        let mut body = col().w_full().gap(8.0).px(16.0).pb(16.0);
+        if let Some(error) = &removing.error {
+            body = body.child(text(error.clone()).font(k.ty.small).color(k.c.text_muted).wrap());
+        }
+        let body = body.child(
             row()
                 .w_full()
                 .gap(8.0)
@@ -280,17 +387,18 @@ pub fn build(s: &App, k: &Kit, layer: &mut Vec<El>) {
                         .key("remove-cancel"),
                 )
                 .child(
-                    Button::new("Remove")
+                    Button::new(if removing.busy { "Removing…" } else { "Remove" })
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Small)
+                        .disabled(removing.busy)
                         .on_press(|s: &mut App| s.remove_machine())
                         .build(k)
                         .key("remove-confirm"),
                 ),
         );
-        Dialog::new("remove-machine", format!("Remove {}?", machine.label))
+        Dialog::new("remove-machine", format!("Remove {name} from your account?"))
             .description(
-                "Cotta stops connecting to it here. Cotta keeps running there, and still trusts this app until you revoke it there.",
+                "It goes from your Cotta account, so from Cotta on all your Macs. Cotta keeps running there; to use it again, add it again.",
             )
             .open(true)
             .width(420.0)

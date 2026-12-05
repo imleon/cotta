@@ -318,6 +318,36 @@ impl Cloud {
     pub async fn owns(&self, machine_id: &str) -> Option<bool> {
         Some(self.machines().await?.iter().any(|m| m.machine_id == machine_id))
     }
+
+    /// Whether the machine with this key is one of the signed-in account's machines; None when that can't be told now.
+    pub async fn owns_key(&self, fingerprint: &str) -> Option<bool> {
+        Some(self.machines().await?.iter().any(|m| m.fingerprint == fingerprint))
+    }
+
+    /// Removes a machine from the account (for every app of it); one already gone is fine.
+    pub async fn remove_machine(&self, machine_id: &str) -> Result<(), String> {
+        let token = self
+            .stored
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.token.clone())
+            .ok_or("Sign in to remove machines.")?;
+        let response = self
+            .http
+            .delete(format!("{}/v1/machines/{machine_id}", self.url))
+            .bearer_auth(token)
+            .json(&json!({}))
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| format!("Could not reach your Cotta account: {e}"))?;
+        match response.status() {
+            status if status.is_success() || status == reqwest::StatusCode::NOT_FOUND => Ok(()),
+            reqwest::StatusCode::UNAUTHORIZED => Err("Your sign-in expired. Sign in again.".to_owned()),
+            status => Err(format!("Your Cotta account refused to remove it ({status}).")),
+        }
+    }
 }
 
 /// Waits for the browser's callback for this sign-in (anything else on the port is turned away); its code, or the
@@ -440,6 +470,9 @@ mod tests {
                     let body: serde_json::Value = serde_json::from_str(body).unwrap();
                     assert_eq!(body["userCode"], "ABCD-EFGH");
                     r#"{"machineId":"m2"}"#.to_owned()
+                } else if head.starts_with("DELETE /v1/machines/m1") {
+                    assert!(head.contains("Bearer tok") || head.contains("bearer tok"));
+                    r#"{"ok":true}"#.to_owned()
                 } else if head.starts_with("GET /v1/machines") {
                     assert!(head.contains("Bearer tok") || head.contains("bearer tok"));
                     r#"{"machines":[{"machineId":"m1","name":"tw","fingerprint":"SHA256:x","online":true,"addresses":[{"url":"https://10.0.0.5:3443","certificateFingerprint":"sha256:ab"}],"platform":"linux"}]}"#.to_owned()
@@ -497,5 +530,7 @@ mod tests {
         assert_eq!(cloud.approve_registration("ABCD-EFGH").await, Ok("m2".to_owned()));
         assert_eq!(cloud.owns("m1").await, Some(true));
         assert_eq!(cloud.owns("m9").await, Some(false));
+        assert_eq!(cloud.owns_key("SHA256:x").await, Some(true));
+        assert_eq!(cloud.remove_machine("m1").await, Ok(()));
     }
 }

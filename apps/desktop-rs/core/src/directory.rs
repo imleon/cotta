@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -63,6 +63,9 @@ struct Saved {
     ssh: Vec<SavedSsh>,
     #[serde(default)]
     direct: Vec<SavedDirect>,
+    /// The SSH and direct machines seen on the account: one the account no longer has is forgotten here.
+    #[serde(default)]
+    on_account: Vec<String>,
 }
 
 /// What every machine's connection shares.
@@ -84,6 +87,11 @@ struct Inner {
     direct: Mutex<HashMap<String, SavedDirect>>,
     /// The account's machines as last read (empty when signed out).
     account_machines: Mutex<Vec<CloudMachine>>,
+    /// SSH and direct machines seen on the account, with when the reading that saw them started (those loaded from
+    /// disk: when the app started). One missing from a later reading was removed from the account.
+    on_account: Mutex<HashMap<String, Instant>>,
+    /// Asks for the account's machines to be read now (a machine connected, maybe newly registered).
+    refresh: tokio::sync::Notify,
     list: watch::Sender<Vec<MachineEntry>>,
     account: watch::Sender<Vec<AccountMachine>>,
 }
@@ -111,6 +119,8 @@ impl Directory {
                     .collect(),
             ),
             account_machines: Mutex::new(Vec::new()),
+            on_account: Mutex::new(saved.on_account.iter().map(|id| (id.clone(), Instant::now())).collect()),
+            refresh: tokio::sync::Notify::new(),
             list: watch::channel(Vec::new()).0,
             account: watch::channel(Vec::new()).0,
         });
@@ -126,6 +136,9 @@ impl Directory {
         let mut direct = direct;
         direct.sort_by(|a, b| a.id.cmp(&b.id));
         entries.extend(direct.iter().map(|d| direct_entry(&inner, d)));
+        for entry in &entries {
+            watch_entry(&inner, entry);
+        }
         *inner.entries.lock().unwrap() = entries.clone();
         inner.list.send_replace(entries);
         let directory = Directory(inner);
@@ -135,6 +148,11 @@ impl Directory {
 
     pub fn cloud(&self) -> &Arc<Cloud> {
         &self.0.cloud
+    }
+
+    /// Whether an SSH or direct machine has been seen on the account (not one still being added).
+    pub fn on_account(&self, id: &str) -> bool {
+        self.0.on_account.lock().unwrap().contains_key(id)
     }
 
     pub fn entries(&self) -> Vec<MachineEntry> {
@@ -168,6 +186,7 @@ impl Directory {
             },
         )
         .ok_or_else(|| "Cotta could not set up that machine.".to_owned())?;
+        watch_entry(&self.0, &entry);
         entries.push(entry);
         self.0.publish(&entries);
         Ok(id)
@@ -191,24 +210,60 @@ impl Directory {
         };
         self.0.direct.lock().unwrap().insert(id.clone(), saved.clone());
         let entry = direct_entry(&self.0, &saved);
+        watch_entry(&self.0, &entry);
         let mut entries = self.0.entries.lock().unwrap();
         entries.push(entry);
         self.0.publish(&entries);
         Ok(id)
     }
 
-    /// Forgets an SSH or direct machine: ends its connection and drops what this app remembered for it. The daemon
-    /// there keeps running, and keeps trusting this app until revoked there.
-    pub fn remove(&self, id: &str) {
-        let mut entries = self.0.entries.lock().unwrap();
-        let Some(at) = entries.iter().position(|e| e.id == id && e.kind != MachineKind::Local) else {
-            return;
+    /// Removes an SSH or direct machine from the account (so from every app of it), then forgets it here: its
+    /// connection ends and what this app remembered for it goes. One not on the account yet (being added) is only
+    /// forgotten. The daemon there keeps running. `done` gets what went wrong.
+    pub fn remove(&self, id: &str, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+        let fingerprint = {
+            let entries = self.0.entries.lock().unwrap();
+            match entries.iter().find(|e| e.id == id && e.kind != MachineKind::Local) {
+                Some(entry) => self.0.fingerprint(entry),
+                None => return,
+            }
         };
-        let entry = entries.remove(at);
-        entry.handle.act(MachineAction::Close);
-        self.0.direct.lock().unwrap().remove(id);
-        let _ = std::fs::remove_file(self.0.shared.data_dir.join("machines").join(format!("{id}.json")));
-        self.0.publish(&entries);
+        let machine_id = fingerprint.and_then(|f| {
+            self.0
+                .account_machines
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|m| m.fingerprint == f)
+                .map(|m| m.machine_id.clone())
+        });
+        let (inner, id) = (self.0.clone(), id.to_owned());
+        self.0.shared.runtime.spawn(async move {
+            if let Some(machine_id) = machine_id
+                && let Err(error) = inner.cloud.remove_machine(&machine_id).await
+            {
+                return done(Err(error));
+            }
+            inner.forget(&id);
+            inner.refresh.notify_one();
+            done(Ok(()));
+        });
+    }
+
+    /// Removes a machine this app hasn't paired from the account.
+    pub fn remove_account_machine(&self, machine_id: &str, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+        let (inner, machine_id) = (self.0.clone(), machine_id.to_owned());
+        self.0.shared.runtime.spawn(async move {
+            let result = inner.cloud.remove_machine(&machine_id).await;
+            if result.is_ok() {
+                inner.account_machines.lock().unwrap().retain(|m| m.machine_id != machine_id);
+                let entries = inner.entries.lock().unwrap();
+                inner.publish_account(&entries);
+                drop(entries);
+                inner.refresh.notify_one();
+            }
+            done(result);
+        });
     }
 
     pub fn sign_in(&self) {
@@ -239,8 +294,9 @@ impl Directory {
                         }
                     }
                     if signed_in {
+                        let started = Instant::now();
                         if let Some(machines) = inner.cloud.machines().await {
-                            inner.sync(machines);
+                            inner.sync(machines, started);
                         }
                     } else {
                         inner.account_machines.lock().unwrap().clear();
@@ -248,9 +304,11 @@ impl Directory {
                         inner.publish_account(&entries);
                     }
                 }
+                let Some(refresh) = weak.upgrade() else { return };
                 tokio::select! {
                     changed = state.changed() => if changed.is_err() { return },
                     _ = tokio::time::sleep(ACCOUNT_INTERVAL), if signed_in => {}
+                    _ = refresh.refresh.notified(), if signed_in => {}
                 }
             }
         });
@@ -271,6 +329,11 @@ impl Inner {
                 })
                 .collect(),
             direct,
+            on_account: {
+                let mut ids: Vec<String> = self.on_account.lock().unwrap().keys().cloned().collect();
+                ids.sort();
+                ids
+            },
         };
         if let Err(error) = write_private(
             &self.shared.data_dir.join("machines.json"),
@@ -298,28 +361,44 @@ impl Inner {
         self.publish(&entries);
     }
 
-    /// Machine keys this app knows: This Mac's and the SSH machines' as first seen, direct machines' pins.
-    fn known_fingerprints(&self, entries: &[MachineEntry]) -> Vec<String> {
+    /// A machine's key, once known: This Mac's and an SSH machine's as first seen, a direct machine's pin.
+    fn fingerprint(&self, entry: &MachineEntry) -> Option<String> {
         #[derive(Deserialize)]
         struct Known {
             fingerprint: String,
         }
-        let mut known: Vec<String> = entries
-            .iter()
-            .filter(|e| e.kind != MachineKind::Direct)
-            .filter_map(|e| std::fs::read(self.shared.data_dir.join("machines").join(format!("{}.json", e.id))).ok())
-            .filter_map(|bytes| serde_json::from_slice::<Known>(&bytes).ok())
-            .map(|k| k.fingerprint)
-            .collect();
-        known.extend(
-            self.direct
+        match entry.kind {
+            MachineKind::Direct => self
+                .direct
                 .lock()
                 .unwrap()
-                .values()
-                .filter_map(|d| d.pin.as_ref())
+                .get(&entry.id)
+                .and_then(|d| d.pin.as_ref())
                 .map(|p| p.machine_fingerprint.clone()),
-        );
-        known
+            _ => std::fs::read(self.shared.data_dir.join("machines").join(format!("{}.json", entry.id)))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Known>(&bytes).ok())
+                .map(|k| k.fingerprint),
+        }
+    }
+
+    /// Machine keys this app knows.
+    fn known_fingerprints(&self, entries: &[MachineEntry]) -> Vec<String> {
+        entries.iter().filter_map(|e| self.fingerprint(e)).collect()
+    }
+
+    /// Ends an SSH or direct machine's connection and drops what this app remembered for it.
+    fn forget(&self, id: &str) {
+        let mut entries = self.entries.lock().unwrap();
+        let Some(at) = entries.iter().position(|e| e.id == id && e.kind != MachineKind::Local) else {
+            return;
+        };
+        let entry = entries.remove(at);
+        entry.handle.act(MachineAction::Close);
+        self.direct.lock().unwrap().remove(id);
+        self.on_account.lock().unwrap().remove(id);
+        let _ = std::fs::remove_file(self.shared.data_dir.join("machines").join(format!("{id}.json")));
+        self.publish(&entries);
     }
 
     /// The account's machines this app hasn't added: not one it knows by key, nor one being paired at its address.
@@ -356,7 +435,25 @@ impl Inner {
 
     /// Takes the account's names for paired direct machines, and their addresses for ones not connected now (a
     /// connected machine moves only when it stops answering where it is).
-    fn sync(&self, machines: Vec<CloudMachine>) {
+    fn sync(&self, machines: Vec<CloudMachine>, started: Instant) {
+        // The machines here the account has are confirmed; those confirmed before this reading began and missing
+        // from it were removed from the account (by this app or another) and are forgotten.
+        let mut gone = Vec::new();
+        {
+            let entries = self.entries.lock().unwrap();
+            let mut on_account = self.on_account.lock().unwrap();
+            for entry in entries.iter().filter(|e| e.kind != MachineKind::Local) {
+                let Some(fingerprint) = self.fingerprint(entry) else { continue };
+                if machines.iter().any(|m| m.fingerprint == fingerprint) {
+                    on_account.insert(entry.id.clone(), started);
+                } else if on_account.get(&entry.id).is_some_and(|seen| *seen < started) {
+                    gone.push(entry.id.clone());
+                }
+            }
+        }
+        for id in gone {
+            self.forget(&id);
+        }
         let connected: Vec<String> = self
             .entries
             .lock()
@@ -404,6 +501,29 @@ impl Inner {
         }
         self.publish(&entries);
     }
+}
+
+/// Reads the account again when the machine connects: it may have just been registered to it.
+fn watch_entry(inner: &Arc<Inner>, entry: &MachineEntry) {
+    if entry.kind == MachineKind::Local {
+        return;
+    }
+    let weak = Arc::downgrade(inner);
+    let mut state = entry.handle.state.clone();
+    inner.shared.runtime.spawn(async move {
+        let mut ready = false;
+        loop {
+            let now = state.borrow_and_update().ready();
+            if now && !ready {
+                let Some(inner) = weak.upgrade() else { return };
+                inner.refresh.notify_one();
+            }
+            ready = now;
+            if state.changed().await.is_err() {
+                return;
+            }
+        }
+    });
 }
 
 fn new_id(prefix: &str) -> String {

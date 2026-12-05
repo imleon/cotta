@@ -472,6 +472,19 @@ impl Direct {
         let client = Arc::new(MachineClient::new(origin, http, self.identity.clone(), machine));
         let error = match client.sign_in().await {
             Ok(()) => {
+                // Every machine is on the account; one that isn't is registered there first (not known while the
+                // account can't be reached: then it's used as before).
+                if let Some(account) = &self.options.account
+                    && account.owns_key(&pin.machine_fingerprint).await == Some(false)
+                {
+                    return self.set(MachineState::Error {
+                        message: format!(
+                            "{label} isn't on your Cotta account. On it, run `cotta register` and approve it in your browser, then Retry. If it says it's already registered (to an account that no longer has it), first run:\n{}",
+                            crate::machine::RESET_RECORD
+                        ),
+                        details: None,
+                    });
+                }
                 self.reconnect_attempt = None;
                 self.set(MachineState::Ready {
                     client,

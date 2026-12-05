@@ -110,6 +110,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let open = s.draft.is_some() || s.selected.is_some();
     let main = if let Some(id) = &s.account_view {
         machines::account_view(s, id, &k)
+    } else if !open && s.hidden(here) {
+        machines::no_machine_view(s, &k)
     } else if !open && !here.state.ready() {
         setup::view(here, &k)
     } else {

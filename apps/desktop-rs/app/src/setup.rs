@@ -151,7 +151,7 @@ pub fn view(machine: &Machine, k: &Kit) -> El {
             Button::new("Remove machine…")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press(move |s: &mut App| s.removing = Some(id.clone()))
+                .on_press(move |s: &mut App| s.ask_remove(id.clone(), false))
                 .build(k)
                 .key("remove-machine"),
         );

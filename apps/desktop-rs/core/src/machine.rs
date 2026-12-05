@@ -21,6 +21,10 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const RECONNECT_DELAYS: [u64; 5] = [1, 2, 5, 10, 30];
 const REPOSITORY: &str = "imleon/cotta";
+/// The first daemon with `cotta register --replace`.
+const REPLACE_SINCE: &str = "0.2.0-alpha.23";
+/// Sets a machine's registration aside, for daemons before `--replace`.
+pub(crate) const RESET_RECORD: &str = "mv ~/.cotta/identity/machine.json ~/.cotta/identity/machine.json.old";
 
 /// How the app reaches the machine.
 pub enum Via {
@@ -119,6 +123,8 @@ struct Machine {
     tunnel: Option<(Tunnel, u16)>,
     /// SSH: the local port last used, kept across reconnects when free.
     tunnel_port: Option<u16>,
+    /// The daemon's version, as `cotta status` last reported it.
+    daemon_version: Option<String>,
 }
 
 pub fn spawn_machine(runtime: &tokio::runtime::Handle, identity: Arc<ClientIdentity>, options: MachineOptions) -> MachineHandle {
@@ -139,6 +145,7 @@ pub fn spawn_machine(runtime: &tokio::runtime::Handle, identity: Arc<ClientIdent
         pending_hosts: None,
         tunnel: None,
         tunnel_port: None,
+        daemon_version: None,
     };
     runtime.spawn(machine.run());
     MachineHandle {
@@ -363,6 +370,22 @@ impl Machine {
         if self.registration.is_some() {
             return;
         }
+        // An older daemon registers only while it has no record: moved aside, the machine is registered as new.
+        if replace
+            && self
+                .daemon_version
+                .as_deref()
+                .is_some_and(|v| compare_versions(v, REPLACE_SINCE).is_lt())
+        {
+            self.set(MachineState::Error {
+                message: format!(
+                    "Cotta on {} is too old to register again from here. On {0}, set its old registration aside:\n{RESET_RECORD}\nthen Retry: the app registers it to your account.",
+                    self.options.label
+                ),
+                details: None,
+            });
+            return;
+        }
         let account = self.options.account.clone();
         if account.as_ref().is_some_and(|a| !a.signed_in()) {
             return;
@@ -534,6 +557,7 @@ impl Machine {
             self.update_tried = true;
             status = self.update(status, &release).await?;
         }
+        self.daemon_version = Some(status.version.clone());
         let Some(machine_id) = status.machine.machine_id.clone() else {
             return Ok(MachineState::Unregistered {
                 fingerprint: status.machine.fingerprint,

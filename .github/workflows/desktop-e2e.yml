@@ -58,8 +58,12 @@ jobs:
           path: ${{ runner.temp }}/app
       - name: Install the daemon
         run: sh apps/daemon/install.sh --archive "$(ls "$RUNNER_TEMP"/daemon/*.tar.gz | head -1)"
+      # The daemon finds new transcript files when it starts (and every half hour), so it restarts after.
       - name: Put the fixture session in place
-        run: apps/desktop-rs/e2e/fixture.sh && sleep 5
+        run: |
+          apps/desktop-rs/e2e/fixture.sh
+          "$HOME/.cotta/current/bin/cotta" restart
+          sleep 5
       - name: Install the app
         run: |
           osascript -e 'tell application id "io.github.imleon.cotta.desktop" to quit' 2>/dev/null || true

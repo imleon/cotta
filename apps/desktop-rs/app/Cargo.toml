@@ -16,5 +16,6 @@ cotta-core = { workspace = true }
 rune = { workspace = true }
 rune-kit = { workspace = true, features = ["markdown", "syntax"] }
 serde_json = { workspace = true }
+uuid = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 futures-util = "0.3"

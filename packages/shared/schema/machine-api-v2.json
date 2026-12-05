@@ -1995,6 +1995,29 @@
         "userMessageUuid"
       ]
     },
+    "TurnCreatedV2": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "userMessageUuid": {
+          "type": "string"
+        },
+        "replayed": {
+          "type": "boolean",
+          "const": true
+        }
+      },
+      "required": [
+        "projectId",
+        "sessionId",
+        "userMessageUuid"
+      ]
+    },
     "TurnSubmissionV2": {
       "type": "object",
       "properties": {

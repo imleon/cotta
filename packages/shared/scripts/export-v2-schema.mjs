@@ -44,6 +44,7 @@ const named = {
   SessionListV2: v2.sessionListV2Schema,
   SessionDetailV2: v2.sessionDetailV2Schema,
   CreateTurnRequestV2: v2.createTurnRequestV2Schema,
+  TurnCreatedV2: v2.turnCreatedV2Schema,
   TurnSubmissionV2: v2.turnSubmissionV2Schema,
   SessionPatchV2: v2.sessionPatchV2Schema,
   PermissionDecisionV2: v2.permissionDecisionV2Schema,

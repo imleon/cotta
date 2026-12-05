@@ -121,6 +121,7 @@ pub fn load_projects(s: &mut App) {
                 .collect();
             s.projects_error = None;
             s.rebuild_side_rows();
+            s.session_models();
             if s.selected.is_none()
                 && let Some(first) = s.projects.iter().find_map(|p| p.sessions.first()).map(|s| s.id.clone())
             {
@@ -163,10 +164,22 @@ pub fn watch_session(s: &mut App, session_id: String, attempt: u64) {
     let (handle, watching) = (s.handle.clone(), s.watching.clone());
     let current = move || watching.load(Ordering::Relaxed) == attempt;
     s.core.runtime.spawn(async move {
-        let raw: Result<serde_json::Value, ClientError> = client
-            .get(&format!("/api/v2/sessions/{}/timeline?limit=30", encode(&session_id)))
-            .await;
-        let page = match raw.and_then(|raw| decode_timeline(raw).map_err(|e| ClientError::Decode(e.to_string()))) {
+        // A session that was just created is not found until its transcript is written: asked again for a while.
+        let mut tries = 0;
+        let first = loop {
+            let raw: Result<serde_json::Value, ClientError> = client
+                .get(&format!("/api/v2/sessions/{}/timeline?limit=30", encode(&session_id)))
+                .await;
+            let page = raw.and_then(|raw| decode_timeline(raw).map_err(|e| ClientError::Decode(e.to_string())));
+            match page {
+                Err(ClientError::Api { status: 404, .. }) if tries < 20 && current() => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                other => break other,
+            }
+        };
+        let page = match first {
             Ok(page) => page,
             Err(error) => {
                 handle.update_if(move |s, _| {
@@ -284,5 +297,112 @@ pub fn interrupt(s: &App, client: Arc<MachineClient>, session: String) {
         if let Err(error) = client.interrupt(&session).await {
             handle.update(move |s, _| s.notice = Some(failed(s, &error)));
         }
+    });
+}
+
+/// The machine's settings (its defaults for new turns).
+pub fn load_settings(s: &App) {
+    let Some(client) = s.machine_state.client().cloned() else { return };
+    let handle = s.handle.clone();
+    s.core.runtime.spawn(async move {
+        if let Ok(settings) = client.settings().await {
+            handle.update(move |s, _| s.settings = Some(settings));
+        }
+    });
+}
+
+/// The models a project's sessions can use, once per project.
+pub fn load_models(s: &mut App, project_id: String) {
+    let Some(client) = s.machine_state.client().cloned() else { return };
+    if s.models.contains_key(&project_id) {
+        return;
+    }
+    s.models.insert(project_id.clone(), Vec::new());
+    let handle = s.handle.clone();
+    s.core.runtime.spawn(async move {
+        let result = client.models(Some(&project_id)).await;
+        handle.update(move |s, _| match result {
+            Ok(catalog) => {
+                s.models.insert(project_id, catalog.models);
+            }
+            Err(_) => {
+                // Asked again next time the project's session opens.
+                s.models.remove(&project_id);
+            }
+        });
+    });
+}
+
+/// Changes the session's title, mode, model or effort; the answer carries its new state.
+pub fn patch_session(s: &App, session: String, patch: serde_json::Value) {
+    let Some(client) = s.machine_state.client().cloned() else { return };
+    let handle = s.handle.clone();
+    s.core.runtime.spawn(async move {
+        let result = client.patch_session(&session, patch).await;
+        handle.update(move |s, _| match result {
+            Ok(detail) => s.session_updated(detail),
+            Err(error) => s.notice = Some(failed(s, &error)),
+        });
+    });
+}
+
+/// Answers a permission request or a question; the request leaves the session's state once the daemon has it.
+pub fn answer(s: &App, session: String, request_id: String, question: bool, body: serde_json::Value) {
+    let Some(client) = s.machine_state.client().cloned() else { return };
+    let handle = s.handle.clone();
+    s.core.runtime.spawn(async move {
+        let result = if question {
+            client.answer_question(&session, &request_id, body).await
+        } else {
+            client.answer_permission(&session, &request_id, body).await
+        };
+        handle.update(move |s, _| {
+            s.answering.remove(&request_id);
+            if let Err(error) = result {
+                s.notice = Some(failed(s, &error));
+            }
+        });
+    });
+}
+
+/// Lists a folder on the machine for the folder picker (its home when `path` is None).
+pub fn list_directory(s: &App, path: Option<String>) {
+    let Some(client) = s.machine_state.client().cloned() else { return };
+    let handle = s.handle.clone();
+    s.core.runtime.spawn(async move {
+        let result = client.directories(path.as_deref()).await;
+        handle.update(move |s, _| {
+            let Some(picker) = s.folder.as_mut() else { return };
+            picker.loading = false;
+            match result {
+                Ok(listing) => {
+                    picker.path = rune::TextEdit::new(&listing.path);
+                    picker.listing = Some(listing);
+                    picker.error = None;
+                }
+                Err(error) => picker.error = Some(error.to_string()),
+            }
+        });
+    });
+}
+
+/// Starts a new session in a project with its first message.
+pub fn create_session(s: &App, client: Arc<MachineClient>, project_id: String, text: String) {
+    let handle = s.handle.clone();
+    let session = uuid::Uuid::new_v4().to_string();
+    s.core.runtime.spawn(async move {
+        let result = client.send_turn(&session, &text, Some(&project_id)).await;
+        handle.update(move |s, _| {
+            s.sending = false;
+            match result {
+                Ok(submission) => {
+                    s.composer = rune::TextEdit::new("");
+                    s.draft = None;
+                    s.select(submission.session_id);
+                    load_projects(s);
+                }
+                Err(error) => s.notice = Some(failed(s, &error)),
+            }
+        });
     });
 }

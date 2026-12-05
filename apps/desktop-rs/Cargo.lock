@@ -776,6 +776,7 @@ dependencies = [
  "rune-kit",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

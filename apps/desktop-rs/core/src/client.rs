@@ -365,12 +365,7 @@ impl MachineClient {
     }
 
     /// Starts a turn in a session; `new_in_project` starts a new session there instead.
-    pub async fn send_turn(
-        &self,
-        session_id: &str,
-        text: &str,
-        new_in_project: Option<&str>,
-    ) -> Result<api::TurnSubmissionV2, ClientError> {
+    pub async fn send_turn(&self, session_id: &str, text: &str, new_in_project: Option<&str>) -> Result<api::TurnCreatedV2, ClientError> {
         let turn_id = uuid::Uuid::new_v4().to_string();
         match new_in_project {
             Some(project_id) => {

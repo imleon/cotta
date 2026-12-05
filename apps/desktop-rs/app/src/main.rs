@@ -1,6 +1,8 @@
 //! Cotta for macOS, on Rune (docs/next-generation/desktop.md). The core (connections, the API, event streams) runs
 //! on its own runtime; this crate is the interface.
 mod bridge;
+mod composer;
+mod folder;
 mod setup;
 mod state;
 mod theme;
@@ -10,9 +12,9 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use cotta_core::api::SessionSummaryOccupiedStatus as Occupied;
-use rune::{AppSpec, Chrome, Cx, El, KeyEvent, Tx, Waker, col, row, text};
+use rune::{AppSpec, Chrome, Cx, El, KeyEvent, Tx, Waker, col, text};
 use rune_kit::shell::{self, RowStatus, Sidebar, SidebarRow, SidebarToggle, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextArea};
+use rune_kit::{ControlSize, IconButton, Kit};
 
 use crate::state::{App, SideRow, Timeline};
 
@@ -36,6 +38,7 @@ fn sidebar(s: &App, k: &Kit) -> El {
             |s: &App, i| {
                 Cow::Owned(match &s.side_rows[i] {
                     SideRow::Project(p) => format!("p:{}", s.projects[*p].summary.id),
+                    SideRow::New(p) => format!("n:{}", s.projects[*p].summary.id),
                     SideRow::Session(p, j) => format!("s:{}", s.projects[*p].sessions[*j].id),
                     SideRow::More(p) => format!("m:{}", s.projects[*p].summary.id),
                 })
@@ -74,6 +77,19 @@ fn side_row(s: &App, i: usize, k: &Kit) -> El {
             };
             r.on_select(move |s: &mut App, _| s.select(id.clone())).build(k)
         }
+        SideRow::New(p) => {
+            let project = &s.projects[p];
+            let (id, name) = (project.summary.id.clone(), project.summary.name.clone());
+            let selected = s.draft.as_ref().is_some_and(|d| d.project_id == id);
+            SidebarRow::new("New session")
+                .icon(&rune_kit::glyphs::PLUS)
+                .height(30.0)
+                .depth(1)
+                .selected(selected)
+                .subtitle_color(k.c.text_faint)
+                .on_select(move |s: &mut App, _| s.new_session(id.clone(), name.clone()))
+                .build(k)
+        }
         SideRow::More(p) => SidebarRow::new("More…")
             .height(30.0)
             .depth(1)
@@ -83,57 +99,11 @@ fn side_row(s: &App, i: usize, k: &Kit) -> El {
     }
 }
 
-fn composer(s: &App, k: &Kit) -> El {
-    let busy = s.busy();
-    let action = if busy {
-        Button::new("Stop")
-            .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut App| s.interrupt())
-            .build(k)
-            .key("stop")
-    } else {
-        Button::new(if s.sending { "Sending…" } else { "Send" })
-            .variant(ButtonVariant::Contrast)
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut App| s.send())
-            .build(k)
-            .key("send")
-    };
-    let mut footer = row().w_full().gap(8.0).items_center();
-    if let Some(notice) = &s.notice {
-        footer = footer.child(text(notice.clone()).font(k.ty.small).color(k.c.text_muted).truncate().shrink());
-    }
-    footer = footer.child(col().grow(1.0)).child(action);
-    row().w_full().px(24.0).pb(16.0).justify_center().child(
-        col()
-            .w_full()
-            .max_w(820.0)
-            .padding(10.0)
-            .gap(8.0)
-            .radius(k.radius.lg)
-            .fill(k.c.surface_raised)
-            .border(1.0, k.c.border_base)
-            .child(
-                TextArea::new(&s.composer)
-                    .plain()
-                    .width(None)
-                    .auto_grow(1, 10)
-                    .placeholder("Ask Claude…")
-                    .label("Message")
-                    .on_edit(|s: &mut App| &mut s.composer)
-                    .on_submit(|s: &mut App, _| s.send())
-                    .build(k)
-                    .key("composer"),
-            )
-            .child(footer),
-    )
-}
-
 fn view(s: &App, cx: &mut Cx<App>) -> El {
     let dark = cx.system_dark();
     let k = theme::kit(dark);
     let x = theme::extra(dark);
+    let mut layer = Vec::new();
     let main = if !s.machine_state.ready() && s.projects.is_empty() {
         setup::view(s, &k)
     } else {
@@ -141,24 +111,40 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         if !s.machine_state.ready() {
             main = main.child(setup::banner(s, &k));
         }
-        main = main.child(timeline::view(s, &k, &x));
-        if s.selected.is_some() && matches!(s.timeline, Timeline::Ready(_)) {
-            main = main.child(composer(s, &k));
+        main = match &s.draft {
+            Some(draft) => main.child(timeline::placeholder(&k, &format!("New session in {}", draft.name))),
+            None => main.child(timeline::view(s, &k, &x)),
+        };
+        if s.draft.is_some() || (s.selected.is_some() && matches!(s.timeline, Timeline::Ready(_))) {
+            main = main.child(composer::view(s, &k, &mut layer));
         }
         main
     };
-    let title = s
-        .selected
-        .as_deref()
-        .and_then(|id| s.session(id))
-        .map_or("Cotta".to_owned(), |session| session.title.clone());
-    SplitView::new(main)
+    let title = match &s.draft {
+        Some(draft) => format!("New session · {}", draft.name),
+        None => s
+            .selected
+            .as_deref()
+            .and_then(|id| s.session(id))
+            .map_or("Cotta".to_owned(), |session| session.title.clone()),
+    };
+    folder::build(s, &k, &mut layer);
+    let new = IconButton::new(&rune_kit::glyphs::FOLDER)
+        .label("New session in a folder")
+        .help("New session in a folder…")
+        .control_size(ControlSize::Small)
+        .disabled(!s.machine_state.ready())
+        .on_press(|s: &mut App| s.open_folder_picker())
+        .build(&k)
+        .key("new-in-folder");
+    let base = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, sidebar(s, &k))
-        .toolbar(Toolbar::new().title(title))
+        .toolbar(Toolbar::new().title(title).trailing(new))
         .titlebar_inset(cx.titlebar_inset())
         .toolbar_in_panel()
         .sidebar_toggle(SidebarToggle::new().in_header())
-        .build(&k)
+        .build(&k);
+    rune_kit::root(base, layer)
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {

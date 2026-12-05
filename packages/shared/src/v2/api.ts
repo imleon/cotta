@@ -4,6 +4,7 @@ import {
   authClientSchema,
   claudeCliStatusSchema,
   createTurnRequestSchema,
+  createTurnResponseSchema,
   directoryListingSchema,
   effortLevelSchema,
   modelCatalogResponseSchema,
@@ -70,6 +71,9 @@ export const sessionDetailV2Schema = z.object({ session: sessionSummarySchema, s
 
 export const createSessionRequestV2Schema = createTurnRequestSchema
 export const createTurnRequestV2Schema = createTurnRequestSchema
+/** What `POST …/sessions` and `POST …/turns` answer: the turn was taken (`replayed` when it was a retry). */
+export const turnCreatedV2Schema = createTurnResponseSchema
+/** `GET …/turns/:turnId`: what became of a submission whose answer was lost. */
 export const turnSubmissionV2Schema = turnSubmissionStatusResponseSchema
 
 export const sessionPatchV2Schema = z

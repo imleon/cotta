@@ -45,6 +45,21 @@ fn main() {
                 _ => state.changed().await.unwrap(),
             }
         };
+        // PROBE_SESSION=<id>: print that session's state; with PROBE_DENY=1, deny what it waits on.
+        if let Ok(id) = std::env::var("PROBE_SESSION") {
+            let detail: serde_json::Value = client.get(&format!("/api/v2/sessions/{id}")).await.unwrap();
+            println!("{}", serde_json::to_string_pretty(&detail["state"]).unwrap());
+            if std::env::var("PROBE_DENY").is_ok() {
+                for request in detail["state"]["pendingApprovals"].as_array().into_iter().flatten() {
+                    let request_id = request["requestId"].as_str().unwrap();
+                    let answer = client
+                        .answer_permission(&id, request_id, serde_json::json!({ "decision": "deny", "message": "test only" }))
+                        .await;
+                    println!("deny {request_id}: {answer:?}");
+                }
+            }
+            return;
+        }
         let info = client.info().await.unwrap();
         println!("daemon {} api {:?}", info.version, info.api_versions);
         let projects = client.projects(None).await.unwrap();

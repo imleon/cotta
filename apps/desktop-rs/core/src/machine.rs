@@ -499,6 +499,10 @@ impl Machine {
             Some(_) => {}
             None => self.remember(&status),
         }
+        // Older daemons don't have Machine API v2, and answer its paths 401 (not 404) before any sign-in.
+        if compare_versions(&status.version, MIN_DAEMON).is_lt() {
+            return Err(too_old(&self.options.label, &status.version));
+        }
         let url = self.address(&status).await?;
         let machine = KnownMachine {
             fingerprint: status.machine.fingerprint.clone(),
@@ -516,10 +520,7 @@ impl Machine {
                     .map_err(|e| format!("Signing in to the daemon failed: {e}"))?;
             }
             Err(ClientError::Api { status: 404, .. }) => {
-                return Err(format!(
-                    "The Cotta daemon on {} ({}) is too old for this app. Update it to {} or later.",
-                    self.options.label, status.version, MIN_DAEMON
-                ));
+                return Err(too_old(&self.options.label, &status.version));
             }
             Err(error) => return Err(format!("Signing in to the daemon failed: {error}")),
         }
@@ -603,4 +604,8 @@ impl Machine {
 }
 
 /// The oldest daemon this app talks to (the first with Machine API v2).
+fn too_old(label: &str, version: &str) -> String {
+    format!("The Cotta daemon on {label} ({version}) is too old for this app. Update it to {MIN_DAEMON} or later.")
+}
+
 pub const MIN_DAEMON: &str = "0.2.0-alpha.22";

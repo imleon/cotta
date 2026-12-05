@@ -406,3 +406,138 @@ pub fn create_session(s: &App, client: Arc<MachineClient>, project_id: String, t
         });
     });
 }
+
+/// What a burst of machine events asks to re-read.
+#[derive(Default)]
+struct Changes {
+    all: bool,
+    projects: std::collections::HashSet<String>,
+    sessions: std::collections::HashMap<String, String>,
+    removed: Vec<(String, String)>,
+}
+
+impl Changes {
+    fn add(&mut self, event: cotta_core::api::MachineEventV2) {
+        use cotta_core::api::MachineEventV2 as E;
+        match event {
+            E::Connected { .. } | E::ProjectsChanged => self.all = true,
+            E::ProjectChanged { project_id } => {
+                self.projects.insert(project_id);
+            }
+            E::SessionChanged { project_id, session_id } => {
+                self.sessions.insert(session_id, project_id);
+            }
+            E::SessionRemoved { project_id, session_id } => self.removed.push((project_id, session_id)),
+            E::SubagentsChanged { .. } => {}
+        }
+    }
+}
+
+fn gather_event(data: &str, changes: &mut Changes, connected_before: &mut bool) {
+    // An event this app doesn't know (from a newer daemon) is passed over.
+    let Ok(event) = serde_json::from_str::<cotta_core::api::MachineEventV2>(data) else {
+        return;
+    };
+    // The first stream's hello needs nothing: the lists were just read.
+    if matches!(event, cotta_core::api::MachineEventV2::Connected { .. }) && !std::mem::replace(connected_before, true) {
+        return;
+    }
+    changes.add(event);
+}
+
+/// Sessions re-read one by one in a burst; past this their projects' first pages are re-read instead.
+const SESSION_READS: usize = 12;
+
+/// Follows the machine's changes (`/api/v2/events`) while `generation` is current, keeping the sidebar's lists and
+/// states fresh. Events come in bursts while a turn runs: each burst is gathered for a moment and read once. A
+/// reconnect re-reads everything, since what happened while away is unknown.
+pub fn watch_machine(s: &App, generation: u64) {
+    let Some(client) = s.machine_state.client().cloned() else { return };
+    let (handle, current) = (s.handle.clone(), s.machine_watch.clone());
+    let live = move || current.load(Ordering::Relaxed) == generation;
+    s.core.runtime.spawn(async move {
+        let mut connected_before = false;
+        while live() {
+            let Ok(events) = client.events("/api/v2/events", None).await else {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            };
+            let mut events = Box::pin(events);
+            loop {
+                // A quiet stream is checked now and then, so one for a client that is gone doesn't stay open.
+                let next = tokio::select! {
+                    next = events.next() => next,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                        if !live() {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+                let Some(Ok(first)) = next else { break };
+                let mut changes = Changes::default();
+                gather_event(&first.data, &mut changes, &mut connected_before);
+                let gather = tokio::time::sleep(Duration::from_millis(300));
+                tokio::pin!(gather);
+                let ended = loop {
+                    tokio::select! {
+                        _ = &mut gather => break false,
+                        next = events.next() => match next {
+                            Some(Ok(event)) => gather_event(&event.data, &mut changes, &mut connected_before),
+                            _ => break true,
+                        },
+                    }
+                };
+                if !live() {
+                    return;
+                }
+                apply_changes(&client, &handle, changes).await;
+                if ended {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+}
+
+async fn apply_changes(client: &Arc<MachineClient>, handle: &AppHandle<App>, mut changes: Changes) {
+    if !changes.all && changes.projects.is_empty() && changes.sessions.is_empty() && changes.removed.is_empty() {
+        return;
+    }
+    if changes.all {
+        handle.update(|s, _| load_projects(s));
+        return;
+    }
+    if changes.sessions.len() > SESSION_READS {
+        changes.projects.extend(changes.sessions.drain().map(|(_, project)| project));
+    }
+    changes.sessions.retain(|_, project| !changes.projects.contains(project));
+    let projects: Vec<String> = changes.projects.into_iter().collect();
+    let pages = futures_util::future::join_all(projects.iter().map(|p| client.sessions(p, 15, None))).await;
+    let sessions: Vec<String> = changes.sessions.into_keys().collect();
+    let details = futures_util::future::join_all(sessions.iter().map(|id| client.session(id))).await;
+    let removed = changes.removed;
+    handle.update(move |s, _| {
+        let mut unknown = false;
+        for (project_id, page) in projects.into_iter().zip(pages) {
+            match page {
+                Ok(list) => unknown |= !s.project_page(&project_id, list),
+                Err(error) if error.unreachable() => s.act(MachineAction::Lost(error.to_string())),
+                Err(_) => {}
+            }
+        }
+        for detail in details.into_iter().flatten() {
+            unknown |= !s.session_seen(detail);
+        }
+        for (project_id, session_id) in removed {
+            s.session_removed(&project_id, &session_id);
+        }
+        if unknown {
+            // A project this list hasn't got yet: the whole list is read again.
+            load_projects(s);
+        } else {
+            s.rebuild_side_rows();
+        }
+    });
+}

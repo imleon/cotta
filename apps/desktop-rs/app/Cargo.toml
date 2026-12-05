@@ -17,5 +17,5 @@ rune = { workspace = true }
 rune-kit = { workspace = true, features = ["markdown", "syntax"] }
 serde_json = { workspace = true }
 uuid = { workspace = true }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 futures-util = "0.3"

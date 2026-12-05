@@ -2,7 +2,7 @@
 //! session's mode, model and effort.
 use cotta_core::api::{EffortLevel, PendingApproval};
 use rune::{El, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, RadioGroup, RadioItem, Select, TextArea, TextInput};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, Markdown, RadioGroup, RadioItem, Select, TextArea, TextInput};
 
 use crate::state::{App, MODES, Menu, OTHER};
 
@@ -53,15 +53,34 @@ fn approval_detail(request: &PendingApproval) -> Option<String> {
 fn approval_card(s: &App, request: &PendingApproval, k: &Kit) -> El {
     let id = request.request_id.clone();
     let busy = s.answering.contains(&id);
+    let plan = request
+        .input
+        .get("plan")
+        .and_then(|p| p.as_str())
+        .filter(|_| request.tool_name == "ExitPlanMode");
     let title = request
         .title
         .clone()
+        .or_else(|| plan.map(|_| "Start on this plan?".to_owned()))
         .unwrap_or_else(|| format!("Allow {}?", request.display_name.as_deref().unwrap_or(&request.tool_name)));
     let mut c = card(k, format!("approval:{id}")).child(text(title).font(k.ty.body_medium).color(k.c.text_base).wrap());
     if let Some(description) = &request.description {
         c = c.child(text(description.clone()).font(k.ty.small).color(k.c.text_muted).wrap());
     }
-    if let Some(detail) = approval_detail(request) {
+    if let Some(plan) = plan {
+        // The plan Claude asks to start on, as it reads; long ones scroll.
+        c = c.child(
+            col()
+                .key(format!("plan:{id}"))
+                .w_full()
+                .max_h(320.0)
+                .scroll(rune::ScrollSpec::default())
+                .padding(8.0)
+                .radius(k.radius.md)
+                .fill(k.c.surface_base)
+                .child(Markdown::new(plan.to_owned()).selectable(true).build(k).w_full()),
+        );
+    } else if let Some(detail) = approval_detail(request) {
         c = c.child(
             text(detail)
                 .font(k.ty.mono)

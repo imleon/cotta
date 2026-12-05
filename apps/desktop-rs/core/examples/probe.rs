@@ -49,12 +49,21 @@ fn main() {
         if let Ok(id) = std::env::var("PROBE_SESSION") {
             let detail: serde_json::Value = client.get(&format!("/api/v2/sessions/{id}")).await.unwrap();
             println!("{}", serde_json::to_string_pretty(&detail["state"]).unwrap());
+            // PROBE_SEND=<text>: send it as the session's next turn.
+            if let Ok(text) = std::env::var("PROBE_SEND") {
+                println!("send {:?}", client.send_turn(&id, &text, None).await);
+                return;
+            }
             if std::env::var("PROBE_DENY").is_ok() {
                 for request in detail["state"]["pendingApprovals"].as_array().into_iter().flatten() {
                     let request_id = request["requestId"].as_str().unwrap();
-                    let answer = client
-                        .answer_permission(&id, request_id, serde_json::json!({ "decision": "deny", "message": "test only" }))
-                        .await;
+                    let answer = if request["toolName"] == "AskUserQuestion" {
+                        let body = serde_json::json!({ "behavior": "cancelled", "toolUseID": request["toolUseID"] });
+                        client.answer_question(&id, request_id, body).await
+                    } else {
+                        let body = serde_json::json!({ "decision": "deny", "message": "test only" });
+                        client.answer_permission(&id, request_id, body).await
+                    };
                     println!("deny {request_id}: {answer:?}");
                 }
             }

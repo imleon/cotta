@@ -138,6 +138,8 @@ pub struct App {
     pub folder: Option<FolderPicker>,
     /// Takes edits meant for a field that is gone.
     pub spare: TextEdit,
+    /// The machine events stream follows this generation; a stream for an older one stops.
+    pub machine_watch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl App {
@@ -173,6 +175,7 @@ impl App {
             draft: None,
             folder: None,
             spare: TextEdit::new(""),
+            machine_watch: Arc::default(),
         }
     }
 
@@ -188,7 +191,13 @@ impl App {
             _ => false,
         };
         self.machine_state = state;
+        if !self.machine_state.ready() {
+            // Its stream ends with the connection; a new one starts once ready again.
+            self.machine_watch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if self.machine_state.ready() && (!was_ready || client_changed) {
+            let generation = self.machine_watch.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            crate::bridge::watch_machine(self, generation);
             crate::bridge::load_projects(self);
             crate::bridge::load_settings(self);
             self.models.clear();
@@ -684,5 +693,55 @@ impl App {
         let project_id = listing.project_id.clone();
         self.folder = None;
         self.new_session(project_id, name);
+    }
+}
+
+impl App {
+    /// A project's newest sessions, re-read: they replace the ones at the top, and sessions loaded further down stay.
+    /// False when the project isn't in the list.
+    pub fn project_page(&mut self, project_id: &str, list: cotta_core::api::SessionListV2) -> bool {
+        let Some(project) = self.projects.iter_mut().find(|p| p.summary.id == project_id) else {
+            return false;
+        };
+        if let Some(summary) = list.project {
+            project.summary = summary;
+        }
+        let fresh: HashSet<String> = list.items.iter().map(|s| s.id.clone()).collect();
+        let older: Vec<SessionSummary> = project.sessions.drain(..).filter(|s| !fresh.contains(&s.id)).collect();
+        let had_more = project.more.is_some() || !older.is_empty();
+        project.sessions = list.items;
+        if had_more && list.next_cursor.is_some() {
+            project.sessions.extend(older);
+        } else {
+            project.more = list.next_cursor;
+        }
+        true
+    }
+
+    /// A session's new summary from the machine. A session new to the list goes to the top of its project; false when
+    /// that project isn't in the list.
+    pub fn session_seen(&mut self, detail: SessionDetailV2) -> bool {
+        let known = self.session(&detail.session.id).is_some();
+        if !known {
+            let Some(project) = self.projects.iter_mut().find(|p| p.summary.id == detail.session.project_id) else {
+                return false;
+            };
+            project.sessions.insert(0, detail.session.clone());
+        }
+        self.session_updated(detail);
+        true
+    }
+
+    pub fn session_removed(&mut self, project_id: &str, session_id: &str) {
+        if let Some(project) = self.projects.iter_mut().find(|p| p.summary.id == project_id) {
+            project.sessions.retain(|s| s.id != session_id);
+        }
+        if self.selected.as_deref() == Some(session_id) {
+            self.selected = None;
+            self.attempt += 1;
+            self.watching.store(self.attempt, std::sync::atomic::Ordering::Relaxed);
+            self.timeline = Timeline::Empty;
+            self.rows.clear();
+        }
     }
 }

@@ -1,6 +1,6 @@
 {
   "name": "cotta-v2",
-  "version": "0.2.0-alpha.22",
+  "version": "0.2.0-alpha.23",
   "private": true,
   "type": "module",
   "packageManager": "npm@11.12.1",

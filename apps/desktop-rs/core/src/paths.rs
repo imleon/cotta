@@ -32,3 +32,16 @@ pub fn data_dir() -> PathBuf {
 pub fn installed_cli() -> PathBuf {
     home().join(".cotta/current/bin/cotta")
 }
+
+/// This app's version: the Cotta release it was built as (`COTTA_VERSION` at build time), or the crate's.
+pub fn app_version() -> &'static str {
+    option_env!("COTTA_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// The app bundle this process runs from (`…/Cotta.app`), if it runs from one.
+pub fn bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    exe.ancestors()
+        .find(|p| p.extension().is_some_and(|e| e == "app"))
+        .map(PathBuf::from)
+}

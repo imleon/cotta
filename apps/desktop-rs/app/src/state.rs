@@ -200,6 +200,7 @@ pub struct App {
     /// The account machine the main pane shows, instead of the current machine.
     pub account_view: Option<String>,
     pub cloud: CloudState,
+    pub update: cotta_core::update::UpdateState,
 }
 
 impl App {
@@ -236,6 +237,7 @@ impl App {
             account: Vec::new(),
             account_view: None,
             cloud: CloudState::SignedOut { error: None },
+            update: cotta_core::update::UpdateState::Idle,
         };
         for machine in &app.machines {
             crate::bridge::follow_machine(&app, machine);

@@ -13,5 +13,6 @@ pub mod sse;
 pub mod ssh;
 pub mod state;
 pub mod timeline;
+pub mod update;
 
 pub use cotta_api as api;

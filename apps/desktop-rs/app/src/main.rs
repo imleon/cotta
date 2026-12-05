@@ -148,14 +148,41 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .on_press(|s: &mut App| s.open_add_machine())
         .build(&k)
         .key("add-machine");
+    let mut toolbar = Toolbar::new().title(title);
+    if let Some(update) = update_button(s, &k) {
+        toolbar = toolbar.trailing(update);
+    }
     let base = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, sidebar(s, &k))
-        .toolbar(Toolbar::new().title(title).trailing(add).trailing(new))
+        .toolbar(toolbar.trailing(add).trailing(new))
         .titlebar_inset(cx.titlebar_inset())
         .toolbar_in_panel()
         .sidebar_toggle(SidebarToggle::new().in_header())
         .build(&k);
     rune_kit::root(base, layer)
+}
+
+/// "Restart to update" once a new version is downloaded and checked.
+fn update_button(s: &App, k: &Kit) -> Option<El> {
+    use cotta_core::update::UpdateState;
+    let (label, enabled, help) = match &s.update {
+        UpdateState::Ready { version } => ("Restart to update", true, format!("Cotta {version} is ready")),
+        UpdateState::Installing { version } => ("Updating…", false, format!("Starting Cotta {version}")),
+        UpdateState::Failed { message } if message.contains("Move Cotta") || message.contains("didn't start") => {
+            ("Update failed", false, message.clone())
+        }
+        _ => return None,
+    };
+    Some(
+        rune_kit::Button::new(label)
+            .variant(rune_kit::ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .disabled(!enabled)
+            .help(help)
+            .on_press(|s: &mut App| bridge::restart_to_update(s))
+            .build(k)
+            .key("restart-update"),
+    )
 }
 
 fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {

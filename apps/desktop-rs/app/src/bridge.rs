@@ -19,6 +19,8 @@ use crate::state::{App, Machine, Project, Timeline};
 pub struct Core {
     pub runtime: tokio::runtime::Runtime,
     pub directory: Directory,
+    /// None when this copy doesn't update itself (development, not in a bundle).
+    pub updater: Option<Arc<cotta_core::update::Updater>>,
 }
 
 impl Core {
@@ -33,7 +35,7 @@ impl Core {
         let development = cotta_core::paths::development();
         // A development build talks to this checkout's dev daemon when COTTA_DESKTOP_CLI names its command.
         let custom = std::env::var_os("COTTA_DESKTOP_CLI").map(std::path::PathBuf::from);
-        let release = (!development && custom.is_none()).then(|| env!("CARGO_PKG_VERSION").to_owned());
+        let release = (!development && custom.is_none()).then(|| cotta_core::paths::app_version().to_owned());
         let host = hostname();
         let local = spawn_machine(
             runtime.handle(),
@@ -67,14 +69,19 @@ impl Core {
                 identity,
                 data_dir: cotta_core::paths::data_dir(),
                 // Machines elsewhere get the app's release; a development build has none to give.
-                release: (!development).then(|| env!("CARGO_PKG_VERSION").to_owned()),
+                release: (!development).then(|| cotta_core::paths::app_version().to_owned()),
                 client_name: format!("Cotta on {host}"),
                 open_url,
             },
             cloud,
             local,
         );
-        Ok(Core { runtime, directory })
+        let updater = cotta_core::update::Updater::new(&cotta_core::paths::data_dir());
+        Ok(Core {
+            runtime,
+            directory,
+            updater,
+        })
     }
 }
 
@@ -114,6 +121,20 @@ pub fn follow_directory(core: &Core, handle: AppHandle<App>) {
             }
         }
     });
+    if let Some(updater) = &core.updater {
+        updater.start(core.runtime.handle());
+        let mut state = updater.state.subscribe();
+        let h = handle.clone();
+        core.runtime.spawn(async move {
+            loop {
+                let update = state.borrow_and_update().clone();
+                h.update(move |s, _| s.update = update);
+                if state.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
     let mut cloud = core.directory.cloud().state.subscribe();
     core.runtime.spawn(async move {
         loop {
@@ -636,6 +657,17 @@ async fn apply_changes(client: &Arc<MachineClient>, handle: &AppHandle<App>, mac
             load_projects(s, &id);
         } else {
             s.rebuild_side_rows();
+        }
+    });
+}
+
+/// Installs the staged update: the new version starts, and this one quits once it is up.
+pub fn restart_to_update(s: &App) {
+    let Some(updater) = s.core.updater.clone() else { return };
+    let handle = s.handle.clone();
+    s.core.runtime.spawn(async move {
+        if updater.install().await.is_ok() {
+            handle.quit();
         }
     });
 }

@@ -1,6 +1,8 @@
 import {
+  ACCESS_GRANT_TTL_MS,
   type AppConnection,
   type AppSession,
+  accessGrantRequestSchema,
   appConnectionsRequestSchema,
   appLoginExchangeRequestSchema,
   appLoginQuerySchema,
@@ -9,9 +11,11 @@ import {
   type CloudMachine,
   clientIdSchema,
   compareVersions,
+  type GrantRevocation,
   isLoopbackCallback,
   MACHINE_HEARTBEAT_SIGNATURE_HEADER,
   MACHINE_ONLINE_WINDOW_MS,
+  MAX_GRANT_REVOCATIONS,
   type MachineClient,
   machineAddressSchema,
   machineHeartbeatMessage,
@@ -24,8 +28,9 @@ import {
 import { type Context, Hono, type Next } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import { z } from 'zod'
-import { formatUserCode, keyFingerprint, newUserCode, normalizeUserCode, randomToken, sha256Base64Url, sha256Hex, verifyEd25519 } from './crypto.js'
+import { formatUserCode, keyFingerprint, keyId, newUserCode, normalizeUserCode, randomToken, sha256Base64Url, sha256Hex, verifyEd25519 } from './crypto.js'
 import type { GitHubClient } from './github.js'
+import type { GrantSigner } from './grants.js'
 
 /** The slice of the D1 API the backend uses; satisfied by a real D1 binding and by the test adapter. */
 export type Database = {
@@ -120,6 +125,8 @@ export type CloudAppOptions = {
   now?: () => number
   /** The newest Cotta release (without the `v`), for the directory's update hint; null when unknown. */
   latestVersion?: () => Promise<string | null>
+  /** Signs account access grants; without one the cloud issues none (`grants_unavailable`). */
+  grantSigner?: GrantSigner | null
 }
 
 const loginPollSchema = z.strictObject({ flowId: z.string().min(1).max(128) })
@@ -231,6 +238,25 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
         .run()
     }
     await db.prepare('UPDATE machines SET clients_digest = ? WHERE machine_id = ?').bind(digest, machineId).run()
+  }
+
+  /**
+   * What a machine of the account needs to admit the account's apps: the account it belongs to, the grant keys, and the
+   * apps revoked recently enough that grants issued before the revocation may not have expired yet.
+   */
+  async function machineTrust(accountId: string, machineId: string): Promise<{ accountId: string; grantKeys: ReturnType<GrantSigner['keys']>; grantRevocations: GrantRevocation[] }> {
+    const { results } = await db
+      .prepare(
+        `SELECT client_id, MAX(created_at_ms) AS revoked_at_ms FROM client_revocations
+         WHERE account_id = ? AND (machine_id IS NULL OR machine_id = ?) AND created_at_ms > ? GROUP BY client_id ORDER BY revoked_at_ms DESC LIMIT ?`,
+      )
+      .bind(accountId, machineId, now() - ACCESS_GRANT_TTL_MS, MAX_GRANT_REVOCATIONS)
+      .all<{ client_id: string; revoked_at_ms: number }>()
+    return {
+      accountId,
+      grantKeys: options.grantSigner?.keys() ?? [],
+      grantRevocations: results.map((row) => ({ clientId: row.client_id, revokedAtMs: row.revoked_at_ms })),
+    }
   }
 
   app.onError((error, c) => {
@@ -401,10 +427,7 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     const parsed = appConnectionsRequestSchema.safeParse(await c.req.json().catch(() => null))
     if (!parsed.success) return c.json({ error: 'invalid_connections' }, 400)
     const account = c.get('account')
-    const session = await db
-      .prepare("SELECT client_id FROM account_sessions WHERE token_hash = ? AND kind = 'app'")
-      .bind(account.tokenHash)
-      .first<{ client_id: string | null }>()
+    const session = await db.prepare("SELECT client_id FROM account_sessions WHERE token_hash = ? AND kind = 'app'").bind(account.tokenHash).first<{ client_id: string | null }>()
     if (!session?.client_id) return c.json({ error: 'app_session_required' }, 403)
     const clientId = session.client_id
     const { results: owned } = await db.prepare('SELECT machine_id FROM machines WHERE account_id = ?').bind(account.accountId).all<{ machine_id: string }>()
@@ -425,6 +448,24 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
         .bind(account.accountId, clientId, connection.machineId, connection.via, connection.connected ? 1 : 0, current, connection.connected ? current : null)
         .run()
     return c.json({ ok: true, accepted: connections.length })
+  })
+
+  // An account access grant for the signed-in app's client key: any machine of the account admits the app with it (and a
+  // signature by that key). Only the key the app signed in with: a stolen app token can't get a grant for another key.
+  app.post('/v1/auth/apps/grant', requireAccount, async (c) => {
+    const parsed = accessGrantRequestSchema.safeParse(await c.req.json().catch(() => null))
+    if (!parsed.success) return c.json({ error: 'invalid_grant_request' }, 400)
+    if (!options.grantSigner) return c.json({ error: 'grants_unavailable' }, 503)
+    const account = c.get('account')
+    const session = await db.prepare("SELECT client_id FROM account_sessions WHERE token_hash = ? AND kind = 'app'").bind(account.tokenHash).first<{ client_id: string | null }>()
+    if (!session) return c.json({ error: 'app_session_required' }, 403)
+    if (!session.client_id) return c.json({ error: 'app_client_key_required' }, 403)
+    const clientId = await keyId(parsed.data.clientPublicKey)
+    if (clientId !== session.client_id) return c.json({ error: 'client_key_mismatch' }, 403)
+    const issuedAtMs = now()
+    const expiresAtMs = issuedAtMs + ACCESS_GRANT_TTL_MS
+    const grant = await options.grantSigner.sign({ accountId: account.accountId, clientId, clientPublicKey: parsed.data.clientPublicKey, issuedAtMs, expiresAtMs })
+    return c.json({ grant, expiresAtMs })
   })
 
   // Signs the app out of the account; machines keep trusting its key (a separate authorization, see /revoke).
@@ -538,7 +579,13 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       .prepare('SELECT expires_at_ms, machine_id FROM machine_registrations WHERE registration_id = ?')
       .bind(c.req.param('registrationId'))
       .first<{ expires_at_ms: number; machine_id: string | null }>()
-    if (row?.machine_id) return c.json({ status: 'approved', machineId: row.machine_id })
+    if (row?.machine_id) {
+      const machine = await db.prepare('SELECT account_id FROM machines WHERE machine_id = ?').bind(row.machine_id).first<{ account_id: string }>()
+      // Removed from the account since: the registration no longer stands.
+      if (!machine) return c.json({ status: 'expired' })
+      const trust = await machineTrust(machine.account_id, row.machine_id)
+      return c.json({ status: 'approved', machineId: row.machine_id, accountId: trust.accountId, grantKeys: trust.grantKeys })
+    }
     if (!row || row.expires_at_ms <= now()) return c.json({ status: 'expired' })
     return c.json({ status: 'pending' })
   })
@@ -612,12 +659,13 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       )
       .run()
     // A daemon from before Cloud P1 reports no clients, and could not act on revocations: it gets none.
+    const trust = await machineTrust(machine.account_id, machineId)
     const clients = parsed.data.clients
-    if (!clients) return c.json({ ok: true, serverTimeMs: current })
+    if (!clients) return c.json({ ok: true, serverTimeMs: current, ...trust })
     await storeReportedClients(machineId, clients, machine.clients_digest)
     const revoked = await revokedClientIds(machine.account_id, machineId)
     const revokeClients = clients.filter((client) => client.revokedAtMs === null && revoked.has(client.clientId)).map((client) => client.clientId)
-    return c.json({ ok: true, serverTimeMs: current, ...(revokeClients.length ? { revokeClients } : {}) })
+    return c.json({ ok: true, serverTimeMs: current, ...(revokeClients.length ? { revokeClients } : {}), ...trust })
   })
 
   // ---- Machine directory (the account's view; the cloud can remove a machine, never grant access to one) ----

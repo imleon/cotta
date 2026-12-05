@@ -50,10 +50,62 @@ export const machineRegistrationResponseSchema = z.object({
 })
 export type MachineRegistrationResponse = z.infer<typeof machineRegistrationResponseSchema>
 
+/**
+ * Account access grants (docs/next-generation/machine-lifecycle.md): machines trust the account, not single apps. The
+ * cloud signs a short-lived grant saying a client key belongs to an account; a machine of that account verifies it
+ * against the cloud's grant keys (learned at registration, refreshed by heartbeats) and lets the client in once it also
+ * signs the machine's challenge with that key, so a grant is useless without the client's private key.
+ *
+ * A grant travels as `<payload>.<signature>`: the base64url JSON payload, and the cloud's Ed25519 signature over
+ * `accessGrantMessage(payload)`, both base64url.
+ */
+export const ACCESS_GRANT_TTL_MS = 12 * 60 * 60 * 1000
+
+export const grantKeySchema = z.strictObject({ kid: z.string().regex(/^[A-Za-z0-9_-]{1,32}$/), publicKey: base64UrlKey })
+/** One of the cloud's grant-signing public keys; machines accept a grant signed by any key in the current set. */
+export type GrantKey = z.infer<typeof grantKeySchema>
+
+export const accessGrantPayloadSchema = z.strictObject({
+  v: z.literal(1),
+  kid: z.string().regex(/^[A-Za-z0-9_-]{1,32}$/),
+  accountId: z.string().min(1).max(64),
+  clientId: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  clientPublicKey: base64UrlKey,
+  issuedAtMs: z.number().int().nonnegative(),
+  expiresAtMs: z.number().int().nonnegative(),
+})
+export type AccessGrantPayload = z.infer<typeof accessGrantPayloadSchema>
+
+/** The bytes the cloud signs: domain-separated, over the payload exactly as encoded. */
+export function accessGrantMessage(encodedPayload: string): string {
+  return `cotta-access-grant:v1\n${encodedPayload}`
+}
+
+/** Splits a grant into its encoded payload and signature; null when it isn't shaped like one. */
+export function splitAccessGrant(grant: string): { encodedPayload: string; signature: string } | null {
+  const match = /^([A-Za-z0-9_-]{1,2048})\.([A-Za-z0-9_-]{86})$/.exec(grant)
+  return match ? { encodedPayload: match[1] as string, signature: match[2] as string } : null
+}
+
+export const accessGrantRequestSchema = z.strictObject({ clientPublicKey: base64UrlKey })
+export const accessGrantResponseSchema = z.object({ grant: z.string(), expiresAtMs: z.number() })
+export type AccessGrantResponse = z.infer<typeof accessGrantResponseSchema>
+
+/** An app revoked from the account: its grants issued at or before `revokedAtMs` no longer open sessions. */
+export const grantRevocationSchema = z.strictObject({ clientId: z.string().regex(/^[A-Za-z0-9_-]{43}$/), revokedAtMs: z.number().int().nonnegative() })
+export type GrantRevocation = z.infer<typeof grantRevocationSchema>
+export const MAX_GRANT_REVOCATIONS = 100
+
 export const machineRegistrationPollResponseSchema = z.discriminatedUnion('status', [
   z.object({ status: z.literal('pending') }),
   z.object({ status: z.literal('expired') }),
-  z.object({ status: z.literal('approved'), machineId: z.string() }),
+  z.object({
+    status: z.literal('approved'),
+    machineId: z.string(),
+    /** The account the machine now belongs to, and the keys its grants are signed with (absent from older clouds). */
+    accountId: z.string().optional(),
+    grantKeys: z.array(grantKeySchema).max(8).optional(),
+  }),
 ])
 export type MachineRegistrationPollResponse = z.infer<typeof machineRegistrationPollResponseSchema>
 
@@ -103,6 +155,12 @@ export const machineHeartbeatResponseSchema = z.object({
    * ever narrows access; sent while the machine still reports the client as trusted.
    */
   revokeClients: z.array(clientIdSchema).max(MAX_REPORTED_CLIENTS).optional(),
+  /** The account this machine belongs to now (absent from older clouds). */
+  accountId: z.string().optional(),
+  /** The current grant-signing keys: a grant signed by any other key is refused. */
+  grantKeys: z.array(grantKeySchema).max(8).optional(),
+  /** Apps revoked from the account recently enough that grants issued before it may still be unexpired. */
+  grantRevocations: z.array(grantRevocationSchema).max(MAX_GRANT_REVOCATIONS).optional(),
 })
 export type MachineHeartbeatResponse = z.infer<typeof machineHeartbeatResponseSchema>
 
@@ -187,9 +245,7 @@ export type ConnectionVia = z.infer<typeof connectionViaSchema>
 
 /** What an app reports: every machine of the account it is set up to reach, and whether it is connected now. */
 export const appConnectionsRequestSchema = z.strictObject({
-  connections: z
-    .array(z.strictObject({ machineId: z.string().min(1).max(64), via: connectionViaSchema, connected: z.boolean() }))
-    .max(100),
+  connections: z.array(z.strictObject({ machineId: z.string().min(1).max(64), via: connectionViaSchema, connected: z.boolean() })).max(100),
 })
 export type AppConnectionsRequest = z.infer<typeof appConnectionsRequestSchema>
 

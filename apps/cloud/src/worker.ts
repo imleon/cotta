@@ -1,5 +1,6 @@
 import { createCloudApp, type Database } from './app.js'
 import { createGitHubClient, latestCottaRelease } from './github.js'
+import { createGrantSigner, type GrantSigner } from './grants.js'
 
 type WorkerEnv = {
   DB: D1Database
@@ -8,13 +9,22 @@ type WorkerEnv = {
   GITHUB_CLIENT_ID?: string
   /** Secret (`wrangler secret put GITHUB_CLIENT_SECRET`); without it only the device-code login is offered. */
   GITHUB_CLIENT_SECRET?: string
+  /** Secret: the grant-signing keys (`npm run grant-key`); without it no access grants are issued. */
+  ACCESS_GRANT_KEYS?: string
 }
 
+// Parsed once per isolate: the secret doesn't change while an isolate lives.
+let grantSigner: Promise<GrantSigner | null> | undefined
+
 export default {
-  fetch(request: Request, env: WorkerEnv, context: ExecutionContext): Response | Promise<Response> {
+  async fetch(request: Request, env: WorkerEnv, context: ExecutionContext): Promise<Response> {
     // Static pages (the interim activation page) are served by the assets binding before the Worker runs; everything
     // that reaches here is API.
     const github = createGitHubClient({ clientId: env.GITHUB_CLIENT_ID, clientSecret: env.GITHUB_CLIENT_SECRET })
-    return createCloudApp({ db: env.DB as unknown as Database, github, latestVersion: latestCottaRelease }).fetch(request, env, context)
+    grantSigner ??= createGrantSigner(env.ACCESS_GRANT_KEYS).catch((error) => {
+      console.error('cloud: ACCESS_GRANT_KEYS is not a valid key list', error)
+      return null
+    })
+    return createCloudApp({ db: env.DB as unknown as Database, github, latestVersion: latestCottaRelease, grantSigner: await grantSigner }).fetch(request, env, context)
   },
 } satisfies ExportedHandler<WorkerEnv>

@@ -1,8 +1,17 @@
-import { createHash, generateKeyPairSync, type KeyObject, sign } from 'node:crypto'
-import { MACHINE_HEARTBEAT_SIGNATURE_HEADER, machineHeartbeatMessage, machineRegistrationMessage } from '@cotta/shared/cloud-protocol'
+import { createHash, createPublicKey, generateKeyPairSync, type KeyObject, sign, verify } from 'node:crypto'
+import {
+  ACCESS_GRANT_TTL_MS,
+  accessGrantMessage,
+  accessGrantPayloadSchema,
+  MACHINE_HEARTBEAT_SIGNATURE_HEADER,
+  machineHeartbeatMessage,
+  machineRegistrationMessage,
+  splitAccessGrant,
+} from '@cotta/shared/cloud-protocol'
 import { describe, expect, it } from 'vitest'
 import { browserName, createCloudApp, safeReturnPath } from './app.js'
 import type { GitHubClient, GitHubTokenPoll } from './github.js'
+import { createGrantSigner, type GrantSigner } from './grants.js'
 import { testDatabase } from './test-database.js'
 
 function machineKey(): { privateKey: KeyObject; publicKey: string; fingerprint: string } {
@@ -29,11 +38,11 @@ function fakeGitHub(user = { id: 42, login: 'octo' }) {
   return { github, polls }
 }
 
-function setup(user?: { id: number; login: string }, latestVersion?: () => Promise<string | null>) {
+function setup(user?: { id: number; login: string }, latestVersion?: () => Promise<string | null>, grantSigner?: GrantSigner | null) {
   let now = 1_000_000
   const db = testDatabase()
   const { github, polls } = fakeGitHub(user)
-  const app = createCloudApp({ db, github, now: () => now, latestVersion })
+  const app = createCloudApp({ db, github, now: () => now, latestVersion, grantSigner })
   const json = (path: string, body: unknown, headers: Record<string, string> = {}) =>
     app.request(`https://cloud.test${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) })
   return {
@@ -138,7 +147,9 @@ describe('machine registration', () => {
     expect(approved.status).toBe(201)
     const { machineId } = (await approved.json()) as { machineId: string }
 
-    expect(await (await context.json(`/v1/machines/registrations/${registration.registrationId}/poll`, {})).json()).toEqual({ status: 'approved', machineId })
+    const accountId = (context.db.raw.prepare('SELECT account_id FROM accounts').get() as { account_id: string }).account_id
+    // Without grant keys configured the machine learns its account and an empty key set.
+    expect(await (await context.json(`/v1/machines/registrations/${registration.registrationId}/poll`, {})).json()).toEqual({ status: 'approved', machineId, accountId, grantKeys: [] })
     const machines = (await (await context.app.request('https://cloud.test/v1/machines', { headers: { Cookie: cookie } })).json()) as { machines: unknown[] }
     expect(machines.machines).toEqual([
       {
@@ -226,7 +237,7 @@ describe('heartbeat and directory', () => {
   it('marks a machine online from a signed heartbeat and offline once it goes quiet', async () => {
     const { context, cookie, heartbeat } = await registeredMachine()
     const response = await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'darwin' }))
-    expect(await response.json()).toEqual({ ok: true, serverTimeMs: context.now() })
+    expect(await response.json()).toMatchObject({ ok: true, serverTimeMs: context.now() })
 
     const list = async () =>
       ((await (await context.app.request('https://cloud.test/v1/machines', { headers: { Cookie: cookie } })).json()) as { machines: Array<{ online: boolean; version: string }> }).machines[0]
@@ -508,7 +519,14 @@ describe('app sign-in', () => {
       ((await (await context.app.request('https://cloud.test/v1/auth/apps', { headers: { Cookie: cookie } })).json()) as { apps: Array<{ clientId: string | null; connections: unknown[] }> }).apps
 
     // A machine not on the account is skipped; a bad via is refused; an app without a key can't report.
-    expect(await (await report(token, [{ machineId, via: 'direct', connected: true }, { machineId: 'm_other', via: 'ssh', connected: true }])).json()).toEqual({ ok: true, accepted: 1 })
+    expect(
+      await (
+        await report(token, [
+          { machineId, via: 'direct', connected: true },
+          { machineId: 'm_other', via: 'ssh', connected: true },
+        ])
+      ).json(),
+    ).toEqual({ ok: true, accepted: 1 })
     expect((await report(token, [{ machineId, via: 'carrier-pigeon', connected: true }])).status).toBe(400)
     expect((await report(keyless, [])).status).toBe(403)
     expect((await listed()).map((app) => app.connections)).toEqual([[{ machineId, via: 'direct', connected: true, lastConnectedAtMs: context.now(), reportedAtMs: context.now() }], []])
@@ -607,5 +625,122 @@ describe('browser sign-in', () => {
     const app = createCloudApp({ db, github: { ...github, web: undefined } })
     expect(await (await app.request('https://cloud.test/v1/auth/config')).json()).toEqual({ webLogin: false })
     expect((await app.request('https://cloud.test/v1/auth/github/login')).status).toBe(404)
+  })
+})
+
+/** A grant-signing key list as the `ACCESS_GRANT_KEYS` secret holds it. */
+function grantKeySecret(kids: string[]): string {
+  return JSON.stringify(
+    kids.map((kid) => {
+      const jwk = generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' }) as { x: string; d: string }
+      return { kty: 'OKP', crv: 'Ed25519', kid, x: jwk.x, d: jwk.d }
+    }),
+  )
+}
+
+describe('access grants', () => {
+  const redirect = 'http://127.0.0.1:53111/callback'
+  const verifier = 'v'.repeat(43)
+  const challenge = createHash('sha256').update(verifier).digest('base64url')
+
+  /** An app signed in with a client key, as Desktop does; returns its token and key. */
+  async function appWithKey(context: ReturnType<typeof setup>) {
+    const key = machineKey()
+    const clientId = createHash('sha256').update(Buffer.from(key.publicKey, 'base64url')).digest('base64url')
+    const params = new URLSearchParams({ client: 'app', redirect, state: 'app-state-0123456789', challenge })
+    const start = await context.app.request(`https://cloud.test/v1/auth/github/login?${params}`)
+    const state = new URL(start.headers.get('Location') ?? '').searchParams.get('state') ?? ''
+    const cookie = start.headers.get('Set-Cookie')?.split(';')[0] ?? ''
+    const callback = await context.app.request(`https://cloud.test/v1/auth/github/callback?code=good-code&state=${state}`, { headers: { Cookie: cookie } })
+    const code = new URL(callback.headers.get('Location') ?? '').searchParams.get('code') ?? ''
+    const { token } = (await (await context.json('/v1/auth/app/exchange', { code, codeVerifier: verifier, name: 'Cotta on mac', clientId })).json()) as { token: string }
+    return { token, key, clientId }
+  }
+
+  async function grantSetup(kids = ['g1']) {
+    const signer = await createGrantSigner(grantKeySecret(kids))
+    const context = setup(undefined, undefined, signer)
+    return { context, signer: signer as GrantSigner }
+  }
+
+  const requestGrant = (context: ReturnType<typeof setup>, token: string, clientPublicKey: string) => context.json('/v1/auth/apps/grant', { clientPublicKey }, { Authorization: `Bearer ${token}` })
+
+  it("signs a 12-hour grant for the signed-in app's own key, verifiable with the published key", async () => {
+    const { context, signer } = await grantSetup(['g2', 'g1'])
+    const { token, key, clientId } = await appWithKey(context)
+    const response = await requestGrant(context, token, key.publicKey)
+    expect(response.status).toBe(200)
+    const { grant, expiresAtMs } = (await response.json()) as { grant: string; expiresAtMs: number }
+    expect(expiresAtMs).toBe(context.now() + ACCESS_GRANT_TTL_MS)
+
+    const parts = splitAccessGrant(grant)
+    if (!parts) throw new Error('not a grant')
+    const payload = accessGrantPayloadSchema.parse(JSON.parse(Buffer.from(parts.encodedPayload, 'base64url').toString('utf8')))
+    const accountId = (context.db.raw.prepare('SELECT account_id FROM accounts').get() as { account_id: string }).account_id
+    expect(payload).toEqual({ v: 1, kid: 'g2', accountId, clientId, clientPublicKey: key.publicKey, issuedAtMs: context.now(), expiresAtMs })
+    // Both keys are published; the newest signs.
+    expect(signer.keys().map((k) => k.kid)).toEqual(['g2', 'g1'])
+    const published = signer.keys()[0]?.publicKey ?? ''
+    const publicKey = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: published }, format: 'jwk' })
+    expect(verify(null, Buffer.from(accessGrantMessage(parts.encodedPayload)), publicKey, Buffer.from(parts.signature, 'base64url'))).toBe(true)
+  })
+
+  it('refuses another key, a browser session, an app signed in without a key, and a cloud without grant keys', async () => {
+    const { context } = await grantSetup()
+    const { token } = await appWithKey(context)
+    expect(await (await requestGrant(context, token, machineKey().publicKey)).json()).toEqual({ error: 'client_key_mismatch' })
+
+    const cookie = await signIn(context)
+    const browser = await context.json('/v1/auth/apps/grant', { clientPublicKey: machineKey().publicKey }, { Cookie: cookie })
+    expect(await browser.json()).toEqual({ error: 'app_session_required' })
+
+    context.db.raw.prepare("UPDATE account_sessions SET client_id = NULL WHERE kind = 'app'").run()
+    expect(await (await requestGrant(context, token, machineKey().publicKey)).json()).toEqual({ error: 'app_client_key_required' })
+
+    const bare = setup()
+    const app = await appWithKey(bare)
+    expect((await requestGrant(bare, app.token, app.key.publicKey)).status).toBe(503)
+  })
+
+  it('gives machines their account, the grant keys and recent revocations, at registration and with heartbeats', async () => {
+    const { context } = await grantSetup()
+    const cookie = await signIn(context)
+    const { response, key } = await register(context)
+    const { registrationId, userCode } = (await response.json()) as { registrationId: string; userCode: string }
+    const { machineId } = (await (await context.json('/v1/machines/registrations/approve', { userCode }, { Cookie: cookie })).json()) as { machineId: string }
+    const accountId = (context.db.raw.prepare('SELECT account_id FROM accounts').get() as { account_id: string }).account_id
+    const poll = (await (await context.json(`/v1/machines/registrations/${registrationId}/poll`, {})).json()) as { accountId: string; grantKeys: Array<{ kid: string }> }
+    expect(poll.accountId).toBe(accountId)
+    expect(poll.grantKeys.map((k) => k.kid)).toEqual(['g1'])
+
+    const app = await appWithKey(context)
+    const apps = (await (await context.app.request('https://cloud.test/v1/auth/apps', { headers: { Cookie: cookie } })).json()) as { apps: Array<{ id: string }> }
+    const revokedAtMs = context.now()
+    await context.app.request(`https://cloud.test/v1/auth/apps/${apps.apps[0]?.id}/revoke`, { method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' } })
+
+    const beat = async () => {
+      const body = JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'darwin' })
+      const response = await context.app.request(`https://cloud.test/v1/machines/${machineId}/heartbeat`, {
+        method: 'POST',
+        headers: { [MACHINE_HEARTBEAT_SIGNATURE_HEADER]: signed(key.privateKey, machineHeartbeatMessage(machineId, createHash('sha256').update(body).digest('hex'))) },
+        body,
+      })
+      return (await response.json()) as { accountId: string; grantKeys: Array<{ kid: string }>; grantRevocations: unknown[] }
+    }
+    const reply = await beat()
+    expect(reply.accountId).toBe(accountId)
+    expect(reply.grantKeys.map((k) => k.kid)).toEqual(['g1'])
+    expect(reply.grantRevocations).toEqual([{ clientId: app.clientId, revokedAtMs }])
+    // Once every grant issued before it has expired, the revocation is no longer sent.
+    context.advance(ACCESS_GRANT_TTL_MS)
+    expect((await beat()).grantRevocations).toEqual([])
+    // A machine removed from the account no longer has a registration to poll.
+    expect((await context.app.request(`https://cloud.test/v1/machines/${machineId}`, { method: 'DELETE', headers: { Cookie: cookie, 'Content-Type': 'application/json' } })).status).toBe(200)
+    expect(await (await context.json(`/v1/machines/registrations/${registrationId}/poll`, {})).json()).toEqual({ status: 'expired' })
+  })
+
+  it('refuses a malformed key list', async () => {
+    await expect(createGrantSigner('[{"kid":"g1"}]')).rejects.toThrow()
+    expect(await createGrantSigner(undefined)).toBeNull()
   })
 })

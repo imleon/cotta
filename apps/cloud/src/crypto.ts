@@ -34,6 +34,11 @@ export async function sha256Hex(data: string | Uint8Array): Promise<string> {
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
+/** A client key's id: base64url(SHA-256(raw Ed25519 public key)), as daemons and apps compute it. */
+export async function keyId(publicKey: string): Promise<string> {
+  return base64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', fromBase64Url(publicKey))))
+}
+
 /** `SHA256:` + base64url digest of the raw key — the same fingerprint `cotta identity` prints. */
 export async function keyFingerprint(publicKey: string): Promise<string> {
   return `SHA256:${base64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', fromBase64Url(publicKey))))}`

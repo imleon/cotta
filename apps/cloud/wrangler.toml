@@ -1,7 +1,8 @@
 # Cotta cloud backend: accounts, machine registration, heartbeat, machine directory.
 # Local: `npm run dev --workspace @cotta/cloud` applies migrations to a local D1 and serves on :8787.
 # Deploy: `npm run deploy --workspace @cotta/cloud` (remote migrations, then the Worker). Browser sign-in needs the
-# OAuth app's secret: `npx wrangler secret put GITHUB_CLIENT_SECRET`.
+# OAuth app's secret: `npx wrangler secret put GITHUB_CLIENT_SECRET`. Access grants need the signing keys:
+# `npm run grant-key --workspace @cotta/cloud`, then `npx wrangler secret put ACCESS_GRANT_KEYS` with `[<that line>]`.
 name = "cotta-cloud"
 main = "src/worker.ts"
 compatibility_date = "2026-11-01"

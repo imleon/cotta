@@ -1,0 +1,12 @@
+//! Cotta desktop core (docs/next-generation/desktop.md §3): connections to machines, this app's client key, the
+//! Machine API v2 client and its event streams. No Rune dependency: everything here runs and is tested without a UI.
+pub mod cli;
+pub mod client;
+pub mod identity;
+pub mod local;
+pub mod paths;
+pub mod sse;
+pub mod state;
+pub mod timeline;
+
+pub use cotta_api as api;

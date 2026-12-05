@@ -1,0 +1,87 @@
+//! Connects to This Mac's daemon the way the app does and reads through the API: a check of the core without a UI.
+//! `COTTA_DESKTOP_CLI=<cotta command> cargo run -p cotta-core --example probe`
+use std::sync::Arc;
+use std::time::Duration;
+
+use cotta_core::cli::DaemonCli;
+use cotta_core::identity::{ClientIdentity, default_store};
+use cotta_core::local::{LocalOptions, spawn_local};
+use cotta_core::state::MachineState;
+use cotta_core::timeline::{SessionTimeline, decode_event, decode_timeline};
+use futures_util::StreamExt;
+
+fn main() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let identity = Arc::new(ClientIdentity::load_or_create(default_store().as_ref()).unwrap());
+    println!("client {}", identity.client_id);
+    let cli = std::env::var_os("COTTA_DESKTOP_CLI")
+        .map(Into::into)
+        .unwrap_or_else(cotta_core::paths::installed_cli);
+    let machine = spawn_local(
+        runtime.handle(),
+        identity,
+        LocalOptions {
+            cli: DaemonCli::local(cli),
+            label: "This Mac".into(),
+            known_file: cotta_core::paths::data_dir().join("machines/local.json"),
+            start_args: vec!["start".into()],
+            release: None,
+            register_name: None,
+            client_name: "Cotta (probe)".into(),
+            open_url: Arc::new(|url| println!("open {url}")),
+        },
+    );
+    runtime.block_on(async move {
+        let mut state = machine.state.clone();
+        let client = loop {
+            let current = state.borrow_and_update().clone();
+            println!("state {current:?}");
+            match current {
+                MachineState::Ready { client, .. } => break client,
+                MachineState::Error { .. }
+                | MachineState::NotRunning
+                | MachineState::NotInstalled { .. }
+                | MachineState::Unregistered { .. } => return,
+                _ => state.changed().await.unwrap(),
+            }
+        };
+        let info = client.info().await.unwrap();
+        println!("daemon {} api {:?}", info.version, info.api_versions);
+        let projects = client.projects(None).await.unwrap();
+        println!("{} projects", projects.items.len());
+        for project in projects.items.iter().take(5) {
+            let sessions = client.sessions(&project.id, 3, None).await.unwrap();
+            println!("  {} ({} sessions shown)", project.name, sessions.items.len());
+        }
+        let Some(project) = projects.items.first() else { return };
+        let sessions = client.sessions(&project.id, 1, None).await.unwrap();
+        let Some(session) = sessions.items.first() else { return };
+        let raw: serde_json::Value = client
+            .get(&format!("/api/v2/sessions/{}/timeline?limit=30", session.id))
+            .await
+            .unwrap();
+        let mut timeline = SessionTimeline::new(decode_timeline(raw).unwrap());
+        let blocks: usize = timeline.turns.iter().map(|t| t.blocks.len()).sum();
+        println!(
+            "session {} — {} turns, {} blocks, seq {}, phase {:?}, older page: {}",
+            session.title,
+            timeline.turns.len(),
+            blocks,
+            timeline.seq,
+            timeline.state.phase,
+            timeline.older.is_some()
+        );
+        let mut events = client
+            .events(&format!("/api/v2/sessions/{}/events", session.id), Some(timeline.seq.to_string()))
+            .await
+            .unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(event) = events.next().await {
+                let event = event.unwrap();
+                println!("event id={:?} → {:?}", event.id, timeline.apply(decode_event(&event.data).unwrap()));
+            }
+        });
+        let _ = read.await;
+        println!("stream open, quiet for 3 s (nothing running)");
+    });
+}

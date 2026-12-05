@@ -2,9 +2,18 @@
 // for generated client types (Rust: typify). `--check` fails when the committed file is out of date.
 import { readFileSync, writeFileSync } from 'node:fs'
 import { z } from 'zod'
+import * as shared from '../dist/index.js'
 import * as v2 from '../dist/v2/index.js'
 
 const named = {
+  // Shapes several bodies share get a name of their own, so generated clients have one type for each.
+  ProjectSummary: shared.projectSummarySchema,
+  SessionSummary: shared.sessionSummarySchema,
+  PermissionMode: shared.permissionModeSchema,
+  EffortLevel: shared.effortLevelSchema,
+  ModelCatalogItem: shared.modelCatalogItemSchema,
+  SubagentNode: shared.turnSubagentNodeSchema,
+  AuthClient: shared.authClientSchema,
   ImageRef: v2.imageRefSchema,
   FileMutation: v2.fileMutationSchema,
   TodoItem: v2.todoItemSchema,

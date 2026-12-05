@@ -1,0 +1,19 @@
+[package]
+name = "cotta-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Machine API v2 types, generated from packages/shared/schema/machine-api-v2.json."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+
+[build-dependencies]
+typify = "0.4"
+schemars = "0.8"
+serde_json = { workspace = true }
+syn = "2"
+prettyplease = "0.2"

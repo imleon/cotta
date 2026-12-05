@@ -3,6 +3,282 @@
   "$id": "https://cotta.dev/schema/machine-api-v2.json",
   "title": "Cotta Machine API v2",
   "$defs": {
+    "ProjectSummary": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "lastActivityAt": {
+          "type": "number"
+        },
+        "worktreeName": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
+      ]
+    },
+    "SessionSummary": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "lastActivityAt": {
+          "type": "number"
+        },
+        "occupiedBy": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "cotta",
+                "external"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "occupiedStatus": {
+          "type": "string",
+          "enum": [
+            "idle",
+            "busy",
+            "waiting",
+            "background"
+          ]
+        },
+        "lastTurnOutcome": {
+          "type": "string",
+          "enum": [
+            "success",
+            "error"
+          ]
+        },
+        "hasRunningShell": {
+          "type": "boolean"
+        },
+        "hasRuntime": {
+          "type": "boolean"
+        },
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "currentCwd": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lastPrompt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "projectId",
+        "occupiedBy",
+        "occupiedStatus",
+        "kind"
+      ]
+    },
+    "PermissionMode": {
+      "type": "string",
+      "enum": [
+        "default",
+        "acceptEdits",
+        "bypassPermissions",
+        "plan",
+        "dontAsk",
+        "auto"
+      ]
+    },
+    "EffortLevel": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    "ModelCatalogItem": {
+      "type": "object",
+      "properties": {
+        "value": {
+          "type": "string"
+        },
+        "resolvedModel": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "supportsEffort": {
+          "type": "boolean"
+        },
+        "supportedEffortLevels": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EffortLevel"
+          }
+        },
+        "supportsAdaptiveThinking": {
+          "type": "boolean"
+        },
+        "supportsFastMode": {
+          "type": "boolean"
+        },
+        "supportsAutoMode": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "value",
+        "displayName",
+        "description"
+      ],
+      "additionalProperties": {}
+    },
+    "SubagentNode": {
+      "type": "object",
+      "properties": {
+        "agentId": {
+          "type": "string"
+        },
+        "metadataReady": {
+          "type": "boolean"
+        },
+        "parentAgentId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agentType": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transcriptVersion": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "transcriptModifiedAtMs": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "agentId",
+        "metadataReady",
+        "parentAgentId",
+        "agentType",
+        "name",
+        "description",
+        "model",
+        "transcriptVersion",
+        "transcriptModifiedAtMs"
+      ]
+    },
+    "AuthClient": {
+      "type": "object",
+      "properties": {
+        "clientId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "approvalMethod": {
+          "type": "string",
+          "enum": [
+            "local"
+          ]
+        },
+        "approvedAtMs": {
+          "type": "number"
+        },
+        "revokedAtMs": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "current": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "clientId",
+        "name",
+        "fingerprint",
+        "approvalMethod",
+        "approvedAtMs",
+        "revokedAtMs",
+        "current"
+      ]
+    },
     "ImageRef": {
       "type": "object",
       "properties": {
@@ -1356,15 +1632,7 @@
           "type": "string"
         },
         "defaultPermissionMode": {
-          "type": "string",
-          "enum": [
-            "default",
-            "acceptEdits",
-            "bypassPermissions",
-            "plan",
-            "dontAsk",
-            "auto"
-          ]
+          "$ref": "#/$defs/PermissionMode"
         },
         "defaultModel": {
           "type": [
@@ -1375,14 +1643,7 @@
         "defaultEffort": {
           "anyOf": [
             {
-              "type": "string",
-              "enum": [
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "max"
-              ]
+              "$ref": "#/$defs/EffortLevel"
             },
             {
               "type": "null"
@@ -1420,15 +1681,7 @@
           "type": "string"
         },
         "defaultPermissionMode": {
-          "type": "string",
-          "enum": [
-            "default",
-            "acceptEdits",
-            "bypassPermissions",
-            "plan",
-            "dontAsk",
-            "auto"
-          ]
+          "$ref": "#/$defs/PermissionMode"
         },
         "defaultModel": {
           "type": [
@@ -1439,14 +1692,7 @@
         "defaultEffort": {
           "anyOf": [
             {
-              "type": "string",
-              "enum": [
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "max"
-              ]
+              "$ref": "#/$defs/EffortLevel"
             },
             {
               "type": "null"
@@ -1479,52 +1725,7 @@
         "models": {
           "type": "array",
           "items": {
-            "type": "object",
-            "properties": {
-              "value": {
-                "type": "string"
-              },
-              "resolvedModel": {
-                "type": "string"
-              },
-              "displayName": {
-                "type": "string"
-              },
-              "description": {
-                "type": "string"
-              },
-              "supportsEffort": {
-                "type": "boolean"
-              },
-              "supportedEffortLevels": {
-                "type": "array",
-                "items": {
-                  "type": "string",
-                  "enum": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                  ]
-                }
-              },
-              "supportsAdaptiveThinking": {
-                "type": "boolean"
-              },
-              "supportsFastMode": {
-                "type": "boolean"
-              },
-              "supportsAutoMode": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "value",
-              "displayName",
-              "description"
-            ],
-            "additionalProperties": {}
+            "$ref": "#/$defs/ModelCatalogItem"
           }
         }
       },
@@ -1700,28 +1901,7 @@
         "items": {
           "type": "array",
           "items": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "name": {
-                "type": "string"
-              },
-              "path": {
-                "type": "string"
-              },
-              "lastActivityAt": {
-                "type": "number"
-              },
-              "worktreeName": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "id",
-              "name"
-            ]
+            "$ref": "#/$defs/ProjectSummary"
           }
         },
         "nextCursor": {
@@ -1738,111 +1918,14 @@
         "items": {
           "type": "array",
           "items": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "title": {
-                "type": "string"
-              },
-              "projectId": {
-                "type": "string"
-              },
-              "lastActivityAt": {
-                "type": "number"
-              },
-              "occupiedBy": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "enum": [
-                      "cotta",
-                      "external"
-                    ]
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "occupiedStatus": {
-                "type": "string",
-                "enum": [
-                  "idle",
-                  "busy",
-                  "waiting",
-                  "background"
-                ]
-              },
-              "lastTurnOutcome": {
-                "type": "string",
-                "enum": [
-                  "success",
-                  "error"
-                ]
-              },
-              "hasRunningShell": {
-                "type": "boolean"
-              },
-              "hasRuntime": {
-                "type": "boolean"
-              },
-              "kind": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "currentCwd": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "lastPrompt": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "id",
-              "title",
-              "projectId",
-              "occupiedBy",
-              "occupiedStatus",
-              "kind"
-            ]
+            "$ref": "#/$defs/SessionSummary"
           }
         },
         "nextCursor": {
           "type": "string"
         },
         "project": {
-          "type": "object",
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "name": {
-              "type": "string"
-            },
-            "path": {
-              "type": "string"
-            },
-            "lastActivityAt": {
-              "type": "number"
-            },
-            "worktreeName": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "name"
-          ]
+          "$ref": "#/$defs/ProjectSummary"
         }
       },
       "required": [
@@ -1853,83 +1936,7 @@
       "type": "object",
       "properties": {
         "session": {
-          "type": "object",
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "title": {
-              "type": "string"
-            },
-            "projectId": {
-              "type": "string"
-            },
-            "lastActivityAt": {
-              "type": "number"
-            },
-            "occupiedBy": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "enum": [
-                    "cotta",
-                    "external"
-                  ]
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "occupiedStatus": {
-              "type": "string",
-              "enum": [
-                "idle",
-                "busy",
-                "waiting",
-                "background"
-              ]
-            },
-            "lastTurnOutcome": {
-              "type": "string",
-              "enum": [
-                "success",
-                "error"
-              ]
-            },
-            "hasRunningShell": {
-              "type": "boolean"
-            },
-            "hasRuntime": {
-              "type": "boolean"
-            },
-            "kind": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "currentCwd": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "lastPrompt": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "id",
-            "title",
-            "projectId",
-            "occupiedBy",
-            "occupiedStatus",
-            "kind"
-          ]
+          "$ref": "#/$defs/SessionSummary"
         },
         "state": {
           "$ref": "#/$defs/SessionStateV2"
@@ -2033,15 +2040,7 @@
           "type": "boolean"
         },
         "permissionMode": {
-          "type": "string",
-          "enum": [
-            "default",
-            "acceptEdits",
-            "bypassPermissions",
-            "plan",
-            "dontAsk",
-            "auto"
-          ]
+          "$ref": "#/$defs/PermissionMode"
         },
         "model": {
           "anyOf": [
@@ -2057,14 +2056,7 @@
         "effort": {
           "anyOf": [
             {
-              "type": "string",
-              "enum": [
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "max"
-              ]
+              "$ref": "#/$defs/EffortLevel"
             },
             {
               "type": "null"
@@ -2185,74 +2177,7 @@
         "items": {
           "type": "array",
           "items": {
-            "type": "object",
-            "properties": {
-              "agentId": {
-                "type": "string"
-              },
-              "metadataReady": {
-                "type": "boolean"
-              },
-              "parentAgentId": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "agentType": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "name": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "description": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "model": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "transcriptVersion": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "transcriptModifiedAtMs": {
-                "anyOf": [
-                  {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 9007199254740991
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            },
-            "required": [
-              "agentId",
-              "metadataReady",
-              "parentAgentId",
-              "agentType",
-              "name",
-              "description",
-              "model",
-              "transcriptVersion",
-              "transcriptModifiedAtMs"
-            ]
+            "$ref": "#/$defs/SubagentNode"
           }
         },
         "nextCursor": {
@@ -2301,45 +2226,7 @@
         "items": {
           "type": "array",
           "items": {
-            "type": "object",
-            "properties": {
-              "clientId": {
-                "type": "string"
-              },
-              "name": {
-                "type": "string"
-              },
-              "fingerprint": {
-                "type": "string"
-              },
-              "approvalMethod": {
-                "type": "string",
-                "enum": [
-                  "local"
-                ]
-              },
-              "approvedAtMs": {
-                "type": "number"
-              },
-              "revokedAtMs": {
-                "type": [
-                  "number",
-                  "null"
-                ]
-              },
-              "current": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "clientId",
-              "name",
-              "fingerprint",
-              "approvalMethod",
-              "approvedAtMs",
-              "revokedAtMs",
-              "current"
-            ]
+            "$ref": "#/$defs/AuthClient"
           }
         },
         "nextCursor": {

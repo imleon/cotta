@@ -649,13 +649,8 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
   })
 
   app.delete('/v1/machines/:machineId', requireAccount, async (c) => {
-    const accountId = c.get('account').accountId
-    const machineId = c.req.param('machineId') as string
-    const removed = await db.prepare('DELETE FROM machines WHERE machine_id = ? AND account_id = ?').bind(machineId, accountId).run()
-    if (!removed.meta.changes) return c.json({ error: 'machine_not_found' }, 404)
-    // Also delete client revocations for this machine
-    await db.prepare('DELETE FROM client_revocations WHERE machine_id = ?').bind(machineId).run()
-    return c.json({ ok: true })
+    const removed = await db.prepare('DELETE FROM machines WHERE machine_id = ? AND account_id = ?').bind(c.req.param('machineId'), c.get('account').accountId).run()
+    return removed.meta.changes ? c.json({ ok: true }) : c.json({ error: 'machine_not_found' }, 404)
   })
 
   return app

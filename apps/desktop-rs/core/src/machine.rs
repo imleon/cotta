@@ -11,16 +11,16 @@ use tokio::sync::{mpsc, watch};
 use crate::cli::{DaemonCli, DaemonStatus};
 use crate::client::{ClientError, KnownMachine, MachineClient};
 use crate::cloud::Cloud;
+use crate::compat::{Fit, MIN_DAEMON, fit, probe};
 use crate::identity::ClientIdentity;
 use crate::ssh::DIAGNOSE;
-use crate::state::{MachineAction, MachineState, compare_versions};
+use crate::state::{Incompatible, MachineAction, MachineState, Setup, Unreachable, compare_versions};
 
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long an install may take (downloading the daemon) before it is given up.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(300);
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const RECONNECT_DELAYS: [u64; 5] = [1, 2, 5, 10, 30];
 const REPOSITORY: &str = "imleon/cotta";
 /// The first daemon with `cotta register --replace`.
@@ -234,22 +234,15 @@ impl Machine {
                     match wake {
                         Wake::Action(Some(action)) => self.act(action).await,
                         Wake::Action(None) => return,
-                        Wake::Probe => {
-                            let health = client
-                                .http()
-                                .get(format!("{}/api/v2/machine/health", client.base()))
-                                .timeout(PROBE_TIMEOUT)
-                                .send()
-                                .await;
-                            match health {
-                                Ok(response) if response.status().is_success() => Next::Wait,
-                                Ok(response) => self.lost(format!("{} answered {}.", self.options.label, response.status())),
-                                Err(_) => self.lost(format!("{} stopped answering.", self.options.label)),
-                            }
-                        }
+                        Wake::Probe => match probe(client.base().to_owned(), client.http().clone()).await {
+                            Ok(_) => Next::Wait,
+                            Err(_) => self.lost(format!("{} stopped answering.", self.options.label)),
+                        },
                     }
                 }
-                MachineState::Reconnecting { retry_at, .. } => tokio::select! {
+                MachineState::Unreachable(Unreachable {
+                    retry_at: Some(retry_at), ..
+                }) => tokio::select! {
                     action = self.actions.recv() => match action { Some(action) => self.act(action).await, None => return },
                     _ = tokio::time::sleep_until(retry_at.into()) => Next::Advance,
                 },
@@ -263,18 +256,17 @@ impl Machine {
 
     fn lost(&mut self, message: String) -> Next {
         self.reconnect_attempt.get_or_insert(0);
-        self.schedule_reconnect(message);
+        self.retry_later(Unreachable::new(message));
         Next::Wait
     }
 
-    fn schedule_reconnect(&mut self, message: String) {
+    /// Unreachable after being connected: tried again by itself, backing off.
+    fn retry_later(&mut self, mut unreachable: Unreachable) {
         let attempt = self.reconnect_attempt.unwrap_or(0);
         let delay = RECONNECT_DELAYS[attempt.min(RECONNECT_DELAYS.len() - 1)];
         self.reconnect_attempt = Some(attempt + 1);
-        self.set(MachineState::Reconnecting {
-            message,
-            retry_at: Instant::now() + Duration::from_secs(delay),
-        });
+        unreachable.retry_at = Some(Instant::now() + Duration::from_secs(delay));
+        self.set(MachineState::Unreachable(unreachable));
     }
 
     async fn act(&mut self, action: MachineAction) -> Next {
@@ -286,10 +278,14 @@ impl Machine {
                 Next::Stop
             }
             MachineAction::Retry => Next::Advance,
-            MachineAction::Lost(message) => match self.current() {
-                MachineState::Ready { .. } | MachineState::Reconnecting { .. } => self.lost(message),
-                _ => Next::Wait,
-            },
+            MachineAction::Lost(message) => {
+                let current = self.current();
+                if current.ready() || current.reconnecting() {
+                    self.lost(message)
+                } else {
+                    Next::Wait
+                }
+            }
             MachineAction::Install => {
                 let Some(release) = self.options.release.clone() else {
                     return Next::Wait;
@@ -298,23 +294,20 @@ impl Machine {
                 let script = match install_script(&release, false) {
                     Ok(script) => script,
                     Err(error) => {
-                        self.set(MachineState::Error {
-                            message: error,
-                            details: None,
-                        });
+                        self.set(MachineState::failed(error, None));
                         return Next::Wait;
                     }
                 };
-                self.set(MachineState::Installing { step: None });
+                self.set(MachineState::Setup(Setup::Installing { step: None }));
                 let state = self.state.clone();
                 let mut lines: Vec<String> = Vec::new();
                 let on_line = |line: &str| {
                     lines.push(line.to_owned());
                     let step = line.trim();
                     if !step.is_empty() {
-                        state.send_replace(MachineState::Installing {
+                        state.send_replace(MachineState::Setup(Setup::Installing {
                             step: Some(step.chars().take(160).collect()),
-                        });
+                        }));
                     }
                 };
                 let shell = DaemonCli::local("/bin/sh".into());
@@ -334,7 +327,7 @@ impl Machine {
                     ),
                     Ok(_) => format!("Installing the Cotta daemon failed: {last}"),
                 };
-                self.set(MachineState::Error { message, details });
+                self.set(MachineState::failed(message, details));
                 Next::Wait
             }
             MachineAction::Start => self.start().await,
@@ -356,17 +349,26 @@ impl Machine {
     }
 
     async fn start(&mut self) -> Next {
-        if matches!(self.current(), MachineState::Starting) {
+        if matches!(self.current(), MachineState::Unreachable(Unreachable { starting: true, .. })) {
             return Next::Wait;
         }
-        self.set(MachineState::Starting);
+        let stopped = |message: String, details: Option<String>, starting: bool| {
+            MachineState::Unreachable(Unreachable {
+                details,
+                can_start: true,
+                starting,
+                ..Unreachable::new(message)
+            })
+        };
+        self.set(stopped(format!("Starting Cotta on {}…", self.options.label), None, true));
         let args: Vec<&str> = self.options.start_args.iter().map(String::as_str).collect();
         let output = self.options.cli.run(&args).await;
         if !output.ok() {
-            self.set(MachineState::Error {
-                message: format!("Starting the Cotta daemon failed: {}", output.last_line()),
-                details: output.tail(30),
-            });
+            self.set(stopped(
+                format!("Starting the Cotta daemon failed: {}", output.last_line()),
+                output.tail(30),
+                false,
+            ));
             return Next::Wait;
         }
         // The service returns at once; the daemon listens only after indexing transcripts, which can take a while.
@@ -381,14 +383,15 @@ impl Machine {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         let details = DaemonCli::local("/bin/sh".into()).run(&["-c", DIAGNOSE]).await;
-        self.set(MachineState::Error {
-            message: format!(
+        self.set(stopped(
+            format!(
                 "The Cotta daemon on {} did not start within {} seconds.",
                 self.options.label,
                 START_TIMEOUT.as_secs()
             ),
-            details: details.tail(40),
-        });
+            details.tail(40),
+            false,
+        ));
         Next::Wait
     }
 
@@ -396,7 +399,8 @@ impl Machine {
     /// account, or without one opens its approval link in the browser; the step ends when the command does.
     fn register(&mut self, replace: bool) {
         let fingerprint = match (self.current(), replace) {
-            (MachineState::Unregistered { fingerprint }, false) | (MachineState::NotOnAccount { fingerprint, .. }, true) => fingerprint,
+            (MachineState::Setup(Setup::Unregistered { fingerprint }), false)
+            | (MachineState::Setup(Setup::NotOnAccount { fingerprint, .. }), true) => fingerprint,
             _ => return,
         };
         if self.registration.is_some() {
@@ -409,24 +413,24 @@ impl Machine {
                 .as_deref()
                 .is_some_and(|v| compare_versions(v, REPLACE_SINCE).is_lt())
         {
-            self.set(MachineState::Error {
-                message: format!(
+            self.set(MachineState::failed(
+                format!(
                     "Cotta on {} is too old to register again from here. On {0}, set its old registration aside:\n{RESET_RECORD}\nthen Retry: the app registers it to your account.",
                     self.options.label
                 ),
-                details: None,
-            });
+                None,
+            ));
             return;
         }
         let account = self.options.account.clone();
         if !account.signed_in() {
             return;
         }
-        self.set(MachineState::Registering {
+        self.set(MachineState::Setup(Setup::Registering {
             fingerprint: fingerprint.clone(),
             user_code: None,
             verification_url: None,
-        });
+        }));
         let (cli, name, state, open, actions, label) = (
             self.options.cli.clone(),
             self.options.register_name.clone(),
@@ -437,11 +441,11 @@ impl Machine {
         );
         self.registration = Some(tokio::spawn(async move {
             let on_code = |user_code: Option<String>, url: &str| {
-                state.send_replace(MachineState::Registering {
+                state.send_replace(MachineState::Setup(Setup::Registering {
                     fingerprint: fingerprint.clone(),
                     user_code: user_code.clone(),
                     verification_url: Some(url.to_owned()),
-                });
+                }));
                 if user_code.is_none() {
                     open(url.to_owned());
                 }
@@ -451,7 +455,7 @@ impl Machine {
                     let _ = actions.send(MachineAction::Retry);
                 }
                 Err((message, details)) => {
-                    state.send_replace(MachineState::Error { message, details });
+                    state.send_replace(MachineState::failed(message, details));
                 }
             }
         }));
@@ -478,57 +482,72 @@ impl Machine {
         }
         self.registration = None;
         match self.connect().await {
-            Ok(state) => {
+            // Lost after being connected: tried again by itself.
+            MachineState::Unreachable(unreachable) if self.reconnect_attempt.is_some() && !unreachable.can_start => {
+                self.retry_later(unreachable)
+            }
+            state => {
                 if state.ready() {
                     self.reconnect_attempt = None;
                 }
-                let unregistered = matches!(state, MachineState::Unregistered { .. });
+                let unregistered = matches!(state, MachineState::Setup(Setup::Unregistered { .. }));
                 self.set(state);
                 // Signed in, registering needs nothing from the user.
                 if unregistered {
                     self.register(false);
                 }
             }
-            Err(message) if self.reconnect_attempt.is_some() => self.schedule_reconnect(message),
-            Err(message) => self.set(MachineState::Error { message, details: None }),
         }
     }
 
-    /// Works out the current step, taking the automatic ones (updating, signing in).
-    async fn connect(&mut self) -> Result<MachineState, String> {
+    /// The machine's place on the chain (`state`), taking the automatic steps (updating, signing in).
+    async fn connect(&mut self) -> MachineState {
         if !self.options.account.signed_in() {
-            return Ok(MachineState::SignedOut);
+            return MachineState::SignedOut;
         }
         let cli = &self.options.cli;
-        if !cli.available().await? {
+        let installed = match cli.available().await {
+            Ok(installed) => installed,
+            Err(error) => return MachineState::failed(error, None),
+        };
+        if !installed {
             let release = self.options.release.as_deref();
             let command = release.and_then(|r| install_script(r, true).ok());
-            return Ok(MachineState::NotInstalled {
+            return MachineState::Setup(Setup::NotInstalled {
                 can_install: release.is_some(),
                 command,
             });
         }
-        let mut status = cli.status().await?;
+        let mut status = match cli.status().await {
+            Ok(status) => status,
+            Err(error) => return MachineState::failed(error, None),
+        };
         if !status.running || status.url.is_none() {
-            return Ok(MachineState::NotRunning);
+            return MachineState::Unreachable(Unreachable {
+                can_start: true,
+                ..Unreachable::new(format!("Cotta isn't running on {}.", self.options.label))
+            });
         }
-        // This Mac's daemon follows the app.
+        // This Mac's daemon follows the app, whatever its version: installed again here, without a session.
         if let Some(release) = self.options.release.clone()
             && compare_versions(&status.version, &release).is_lt()
             && !self.update_tried
         {
             self.update_tried = true;
-            status = self.update(status, &release).await?;
+            status = match self.update(status, &release).await {
+                Ok(status) => status,
+                Err(error) => return MachineState::failed(error, None),
+            };
         }
         self.daemon_version = Some(status.version.clone());
         let Some(machine_id) = status.machine.machine_id.clone() else {
-            return Ok(MachineState::Unregistered {
+            return MachineState::Setup(Setup::Unregistered {
                 fingerprint: status.machine.fingerprint,
             });
         };
         // Not known while the account can't be reached: the machine is used as before.
         if self.options.account.owns(&machine_id).await == Some(false) {
-            return Ok(MachineState::NotOnAccount {
+            return MachineState::Setup(Setup::NotOnAccount {
                 machine_id,
                 fingerprint: status.machine.fingerprint,
             });
@@ -536,28 +555,53 @@ impl Machine {
         // `cotta status` ran on this Mac: the trusted source of the machine's key.
         match self.known() {
             Some(known) if known.public_key != status.machine.public_key => {
-                return Err(format!(
-                    "{}: the Cotta identity changed (now {}, was {}). If it was reset on purpose, remove {} and retry.",
-                    self.options.label,
-                    status.machine.fingerprint,
-                    known.fingerprint,
-                    self.options.known_file.display()
-                ));
+                return MachineState::failed(
+                    format!(
+                        "{}: the Cotta identity changed (now {}, was {}). If it was reset on purpose, remove {} and retry.",
+                        self.options.label,
+                        status.machine.fingerprint,
+                        known.fingerprint,
+                        self.options.known_file.display()
+                    ),
+                    None,
+                );
             }
             Some(_) => {}
             None => self.remember(&status),
         }
-        // Older daemons don't have Machine API v2, and answer its paths 401 (not 404) before any sign-in.
-        if compare_versions(&status.version, MIN_DAEMON).is_lt() {
-            return Err(too_old(&self.options.label, &status.version));
+        // A daemon before the account's grants has no direct listener, and none for this app.
+        if compare_versions(&status.version, MIN_DAEMON).is_lt() || status.direct.is_none() {
+            return self.too_old(Some(status.version));
         }
-        let (url, http) = self.address(&status)?;
+        let (url, http) = match self.address(&status) {
+            Ok(address) => address,
+            Err(message) => return MachineState::Unreachable(Unreachable::new(message)),
+        };
+        let reached = match probe(url, http).await {
+            Ok(reached) => reached,
+            Err(error) => {
+                return MachineState::Unreachable(Unreachable::new(format!(
+                    "The Cotta daemon on {} doesn't answer: {error}",
+                    self.options.label
+                )));
+            }
+        };
+        match fit(&reached.health, self.options.release.as_deref()) {
+            Fit::DaemonTooOld => return self.too_old(reached.health.version),
+            Fit::AppTooOld => {
+                return MachineState::Incompatible(Incompatible::AppTooOld {
+                    version: reached.health.version,
+                });
+            }
+            // Updated above, once a run.
+            Fit::Usable { .. } => {}
+        }
         let machine = KnownMachine {
             fingerprint: status.machine.fingerprint.clone(),
         };
         let client = Arc::new(MachineClient::new(
-            url,
-            http,
+            reached.url,
+            reached.http,
             self.identity.clone(),
             machine,
             self.options.account.clone(),
@@ -566,25 +610,42 @@ impl Machine {
             Ok(()) => {}
             // Its record went with the account's heartbeat answer (the machine was removed there) after `status` ran.
             Err(ClientError::Refused(code)) if code == "machine_not_registered" => {
-                return Ok(MachineState::Unregistered {
+                return MachineState::Setup(Setup::Unregistered {
                     fingerprint: status.machine.fingerprint,
                 });
             }
             Err(ClientError::Refused(code)) if code == "wrong_account" => {
-                return Ok(MachineState::NotOnAccount {
+                return MachineState::Setup(Setup::NotOnAccount {
                     machine_id,
                     fingerprint: status.machine.fingerprint,
                 });
             }
-            Err(ClientError::Api { status: 404, .. }) => {
-                return Err(too_old(&self.options.label, &status.version));
+            Err(ClientError::Api { status: 404, .. }) => return self.too_old(Some(status.version)),
+            Err(error @ (ClientError::Refused(_) | ClientError::Grant(_) | ClientError::WrongMachine)) => {
+                return MachineState::NoAccess {
+                    message: format!("Cotta could not sign in to the daemon on {}: {error}.", self.options.label),
+                };
             }
-            Err(error) => return Err(format!("Signing in to the daemon on {} failed: {error}", self.options.label)),
+            Err(error) => {
+                return MachineState::Unreachable(Unreachable::new(format!(
+                    "Signing in to the daemon on {} failed: {error}",
+                    self.options.label
+                )));
+            }
         }
-        Ok(MachineState::Ready {
+        MachineState::Ready {
             client,
             fingerprint: status.machine.fingerprint,
             machine_id: status.machine.machine_id,
+        }
+    }
+
+    /// The daemon is older than this app works with (and updating it here, if tried, didn't help).
+    fn too_old(&self, version: Option<String>) -> MachineState {
+        MachineState::Incompatible(Incompatible::DaemonTooOld {
+            version,
+            command: self.options.release.as_deref().map(manual_install_command),
+            details: None,
         })
     }
 
@@ -594,7 +655,7 @@ impl Machine {
         let direct = status
             .direct
             .as_ref()
-            .ok_or_else(|| too_old(&self.options.label, &status.version))?;
+            .ok_or_else(|| format!("The Cotta daemon on {} isn't listening for this app.", self.options.label))?;
         let loopback = direct.loopback_url.clone().ok_or_else(|| {
             format!(
                 "The Cotta daemon on {} isn't listening on its loopback address.",
@@ -615,10 +676,10 @@ impl Machine {
     /// Installs `release` and restarts the daemon on it, then waits for the new one to answer. A failure leaves the
     /// old daemon to connect to.
     async fn update(&self, status: DaemonStatus, release: &str) -> Result<DaemonStatus, String> {
-        self.set(MachineState::Updating {
+        self.set(MachineState::Incompatible(Incompatible::Updating {
             from: status.version.clone(),
             to: release.to_owned(),
-        });
+        }));
         let script = install_script(release, true)?;
         let output = DaemonCli::local("/bin/sh".into()).run(&["-c", &script]).await;
         if !output.ok() {
@@ -646,12 +707,3 @@ impl Machine {
         self.options.cli.status().await
     }
 }
-
-/// The daemon is older than this app talks to.
-fn too_old(label: &str, version: &str) -> String {
-    format!("The Cotta daemon on {label} ({version}) is too old for this app. Update it to this app's release.")
-}
-
-/// The first with Machine API v2; the account's access grants came after it, without a version of their own yet (a
-/// daemon without them doesn't report its loopback address).
-pub const MIN_DAEMON: &str = "0.2.0-alpha.22";

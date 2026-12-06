@@ -15,7 +15,7 @@ pub fn sidebar_row(s: &App, m: usize, k: &Kit) -> El {
     let machine = &s.machines[m];
     let id = machine.id.clone();
     let open = machine.open;
-    let mut subtitle = crate::setup::status(&machine.state).to_owned();
+    let mut subtitle = crate::setup::status(machine).to_owned();
     if let Some(error) = &machine.projects_error
         && machine.state.ready()
     {

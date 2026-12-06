@@ -441,6 +441,7 @@ fn direct_entry(inner: &Arc<Inner>, machine: &CloudMachine) -> MachineEntry {
             last_address,
             connected_at,
             account: inner.cloud.clone(),
+            release: inner.shared.release.clone(),
         },
     );
     let address = inner.addresses.lock().unwrap().get(&machine_id).map(|url| host_port(url));

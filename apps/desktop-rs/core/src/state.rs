@@ -1,4 +1,7 @@
-//! A machine's connection, one step at a time (the setup steps the app shows and their actions).
+//! How the app sees a machine (docs/next-generation/machine-lifecycle.md §5): a chain judged in order, stopping at the
+//! first link that fails: reachable, then compatible, then accessible, then usable. This Mac has setup steps before
+//! the chain (install, start, register), as it is the one machine the app joins to the account itself. Claude Code is
+//! not on the chain: a usable machine without it still shows its history.
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -9,54 +12,87 @@ pub enum MachineState {
     Checking,
     /// The app isn't signed in to a Cotta account: no machine is connected until it is.
     SignedOut,
-    /// The machine is registered (as `machine_id`), but not to the account the app is signed in to: the account
-    /// removed it, or it is another account's.
-    NotOnAccount {
-        machine_id: String,
-        fingerprint: String,
+    /// This Mac, before it is one of the account's machines.
+    Setup(Setup),
+    /// 1. Its daemon doesn't answer.
+    Unreachable(Unreachable),
+    /// 2. Its daemon is outside what this app works with (`compat`).
+    Incompatible(Incompatible),
+    /// 3. Its daemon refused this app (the app's access was revoked, or the machine just left the account).
+    NoAccess {
+        message: String,
     },
-    /// No daemon installed. `command`: the line to run on the machine to install it by hand.
-    NotInstalled {
-        can_install: bool,
-        command: Option<String>,
-    },
-    Installing {
-        /// The install's latest line of output, as it goes.
-        step: Option<String>,
-    },
-    /// The daemon runs an older release than this app's: it is updated and restarts (This Mac).
-    Updating {
-        from: String,
-        to: String,
-    },
-    /// Installed but not answering; starting runs it as a login service.
-    NotRunning,
-    Starting,
-    /// Running, not registered to the user's Cotta account yet.
-    Unregistered {
-        fingerprint: String,
-    },
-    /// `cotta register` waits for the user to approve the code in the browser.
-    Registering {
-        fingerprint: String,
-        user_code: Option<String>,
-        verification_url: Option<String>,
-    },
+    /// 4. Usable.
     Ready {
         client: Arc<MachineClient>,
         fingerprint: String,
         machine_id: Option<String>,
     },
-    /// Was connected and lost the connection; retried with backoff.
-    Reconnecting {
-        message: String,
-        retry_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub enum Setup {
+    /// No daemon installed. `command`: the line to run to install it by hand.
+    NotInstalled { can_install: bool, command: Option<String> },
+    Installing {
+        /// The install's latest line of output, as it goes.
+        step: Option<String>,
     },
-    /// `details`: what the machine said (service status, the daemon's last log lines).
-    Error {
-        message: String,
+    /// Running, not registered to the user's Cotta account yet.
+    Unregistered { fingerprint: String },
+    /// `cotta register` runs; the app approves its code for the account.
+    Registering {
+        fingerprint: String,
+        user_code: Option<String>,
+        verification_url: Option<String>,
+    },
+    /// Registered (as `machine_id`), but not to the account the app is signed in to: the account removed it, or it is
+    /// another account's.
+    NotOnAccount { machine_id: String, fingerprint: String },
+    /// `details`: what the machine said (the install's output, the daemon's last log lines).
+    Failed { message: String, details: Option<String> },
+}
+
+#[derive(Clone, Debug)]
+pub struct Unreachable {
+    pub message: String,
+    pub details: Option<String>,
+    /// When the account last heard from it (a machine other than This Mac).
+    pub last_seen_ms: Option<i64>,
+    /// This Mac's daemon, which the app can start (`MachineAction::Start`).
+    pub can_start: bool,
+    /// Being started.
+    pub starting: bool,
+    /// Tried again then by itself; none: when something changes (Retry, its addresses on the account).
+    pub retry_at: Option<Instant>,
+}
+
+impl Unreachable {
+    pub fn new(message: impl Into<String>) -> Unreachable {
+        Unreachable {
+            message: message.into(),
+            details: None,
+            last_seen_ms: None,
+            can_start: false,
+            starting: false,
+            retry_at: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Incompatible {
+    /// Older than this app's release: being updated to it, which running sessions outlive.
+    Updating { from: String, to: String },
+    /// Too old for this app to open a session with, so to ask it to update: reinstalled there. `command`: the line to
+    /// run there.
+    DaemonTooOld {
+        version: Option<String>,
+        command: Option<String>,
         details: Option<String>,
     },
+    /// Speaks only a newer Machine API than this app: the app is updated.
+    AppTooOld { version: Option<String> },
 }
 
 impl MachineState {
@@ -70,31 +106,30 @@ impl MachineState {
     pub fn ready(&self) -> bool {
         matches!(self, MachineState::Ready { .. })
     }
+
+    /// Lost after being connected, and tried again by itself.
+    pub fn reconnecting(&self) -> bool {
+        matches!(self, MachineState::Unreachable(u) if u.retry_at.is_some())
+    }
+
+    pub fn failed(message: impl Into<String>, details: Option<String>) -> MachineState {
+        MachineState::Setup(Setup::Failed {
+            message: message.into(),
+            details,
+        })
+    }
 }
 
 impl std::fmt::Debug for MachineState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            MachineState::Checking => write!(f, "Checking"),
+            MachineState::SignedOut => write!(f, "SignedOut"),
+            MachineState::Setup(setup) => write!(f, "Setup({setup:?})"),
+            MachineState::Unreachable(u) => write!(f, "Unreachable({})", u.message),
+            MachineState::Incompatible(i) => write!(f, "Incompatible({i:?})"),
+            MachineState::NoAccess { message } => write!(f, "NoAccess({message})"),
             MachineState::Ready { client, fingerprint, .. } => write!(f, "Ready({} {fingerprint})", client.base()),
-            MachineState::Error { message, .. } => write!(f, "Error({message})"),
-            MachineState::Reconnecting { message, .. } => write!(f, "Reconnecting({message})"),
-            other => write!(
-                f,
-                "{}",
-                match other {
-                    MachineState::Checking => "Checking",
-                    MachineState::SignedOut => "SignedOut",
-                    MachineState::NotOnAccount { .. } => "NotOnAccount",
-                    MachineState::NotInstalled { .. } => "NotInstalled",
-                    MachineState::Installing { .. } => "Installing",
-                    MachineState::Updating { .. } => "Updating",
-                    MachineState::NotRunning => "NotRunning",
-                    MachineState::Starting => "Starting",
-                    MachineState::Unregistered { .. } => "Unregistered",
-                    MachineState::Registering { .. } => "Registering",
-                    _ => "?",
-                }
-            ),
         }
     }
 }
@@ -105,7 +140,7 @@ pub enum MachineAction {
     Install,
     Start,
     Register,
-    /// Registers a machine that isn't on the account (`NotOnAccount`) to it, replacing its old registration.
+    /// Registers a machine that isn't on the account (`Setup::NotOnAccount`) to it, replacing its old registration.
     Reregister,
     CancelRegister,
     /// The app lost the machine (a request or event stream could not reach it).

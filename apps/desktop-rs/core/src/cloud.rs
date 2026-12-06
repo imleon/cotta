@@ -74,6 +74,9 @@ pub struct CloudMachine {
     pub addresses: Vec<CloudAddress>,
     #[serde(default)]
     pub version: Option<String>,
+    /// When the account last heard from it.
+    #[serde(default)]
+    pub last_seen_at_ms: Option<i64>,
 }
 
 impl CloudMachine {

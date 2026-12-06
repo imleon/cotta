@@ -6,7 +6,7 @@ use std::time::Duration;
 use cotta_core::cli::DaemonCli;
 use cotta_core::identity::{ClientIdentity, default_store};
 use cotta_core::machine::{MachineOptions, spawn_machine};
-use cotta_core::state::MachineState;
+use cotta_core::state::{Incompatible, MachineState, Setup};
 use cotta_core::timeline::{SessionTimeline, decode_event, decode_timeline};
 use futures_util::StreamExt;
 
@@ -47,11 +47,11 @@ fn main() {
             println!("state {current:?}");
             match current {
                 MachineState::Ready { client, .. } => break client,
-                MachineState::Error { .. }
-                | MachineState::NotRunning
-                | MachineState::NotInstalled { .. }
-                | MachineState::Unregistered { .. } => return,
-                _ => state.changed().await.unwrap(),
+                MachineState::Checking
+                | MachineState::Setup(Setup::Installing { .. } | Setup::Registering { .. })
+                | MachineState::Incompatible(Incompatible::Updating { .. }) => state.changed().await.unwrap(),
+                MachineState::Unreachable(u) if u.starting || u.retry_at.is_some() => state.changed().await.unwrap(),
+                _ => return,
             }
         };
         // PROBE_SESSION=<id>: print that session's state; with PROBE_DENY=1, deny what it waits on.

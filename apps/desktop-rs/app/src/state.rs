@@ -392,7 +392,9 @@ impl App {
     /// This Mac without Cotta installed is not one of the account's machines: the app is only a way in to others,
     /// until the user chooses to use this Mac too.
     pub fn hidden(&self, machine: &Machine) -> bool {
-        machine.kind == MachineKind::Local && matches!(machine.state, MachineState::NotInstalled { .. }) && !self.use_this_mac
+        machine.kind == MachineKind::Local
+            && matches!(machine.state, MachineState::Setup(cotta_core::state::Setup::NotInstalled { .. }))
+            && !self.use_this_mac
     }
 
     /// Shows This Mac's setup, to install Cotta on it.

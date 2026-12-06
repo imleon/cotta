@@ -358,6 +358,14 @@ impl MachineClient {
             .await
     }
 
+    /// Asks the daemon to install the `version` release and restart on it (a 409 `update_in_progress`: one already
+    /// runs). Running sessions outlive the restart.
+    pub async fn start_update(&self, version: &str) -> Result<(), ClientError> {
+        self.call::<Value>(Method::POST, "/api/v2/machine/update", Some(json!({ "version": version })))
+            .await
+            .map(drop)
+    }
+
     pub async fn settings(&self) -> Result<api::SettingsV2, ClientError> {
         self.get("/api/v2/machine/settings").await
     }
@@ -501,7 +509,7 @@ pub fn encode(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -509,10 +517,10 @@ mod tests {
     use super::*;
     use crate::cloud::tests::Memory;
 
-    type Handler = Arc<dyn Fn(&str, &str, Value) -> (u16, Value) + Send + Sync>;
+    pub(crate) type Handler = Arc<dyn Fn(&str, &str, Value) -> (u16, Value) + Send + Sync>;
 
     /// A stand-in server: each request (method and path, its headers, its JSON body) answered by `handler`.
-    async fn serve(handler: Handler) -> String {
+    pub(crate) async fn serve(handler: Handler) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -564,7 +572,7 @@ mod tests {
         url
     }
 
-    fn error(code: &str) -> Value {
+    pub(crate) fn error(code: &str) -> Value {
         json!({ "error": { "code": code, "message": code } })
     }
 

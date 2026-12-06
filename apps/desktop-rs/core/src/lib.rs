@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod client;
 pub mod cloud;
+pub mod compat;
 pub mod direct;
 pub mod directory;
 pub mod identity;

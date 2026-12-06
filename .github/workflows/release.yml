@@ -76,6 +76,8 @@ jobs:
   desktop-rs:
     if: github.repository == 'imleon/cotta'
     runs-on: [self-hosted, macOS, ARM64, cotta-build]
+    # A Keychain prompt on the runner's screen would otherwise hold the job for GitHub's 6 hours.
+    timeout-minutes: 30
     env:
       # Outside the checkout, which every job cleans: Rune builds incrementally from one run to the next.
       CARGO_TARGET_DIR: ${{ github.workspace }}/../desktop-rs-target

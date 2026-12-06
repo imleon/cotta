@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs the end-to-end scenarios (e2e/*.json) against an installed Cotta.app, on the test Mac (desktop-e2e.yml).
+# Runs the end-to-end scenarios (e2e/*.json) against an installed Cotta.app, on the build Mac (release.yml, e2e job).
 #   e2e/run.sh <Cotta.app> <output folder>
 # A scenario is a Rune script (`{"t": seconds, "type": "tap", "key": …}` events, often none); its `.expect` file lists
 # what must be in the app's element tree once it has run: one string per line, matched as is (`#` lines are notes;

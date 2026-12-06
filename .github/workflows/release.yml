@@ -1,13 +1,33 @@
 name: Release
 
+# Builds every platform. Linux runs on GitHub's runners; macOS runs on the build Mac: a `runner` user on the
+# maintainer's always-on Mac mini, logged in (fast user switching) so the app gets a window session and the Keychain,
+# with a self-hosted runner (labels self-hosted, macOS, ARM64, cotta-build) as its LaunchAgent. A tag publishes the
+# release; any other run tests the app end to end on the build Mac (e2e job) and leaves its builds as artifacts, for
+# the test Mac (test-mac.yml). A runner on this public repository must never run anything a stranger wrote: no
+# pull_request trigger here, only pushes (which need write access) and runs by hand.
 on:
   push:
     tags: ['v*']
-  # Builds every platform without publishing, to try the packaging on a branch.
+    branches: [main, 'feat/**']
+    # Not evaluated for tags: a tag always builds.
+    paths:
+      - apps/daemon/**
+      - apps/desktop-rs/**
+      - apps/shim/**
+      - packages/**
+      - package.json
+      - package-lock.json
+      - .github/workflows/release.yml
   workflow_dispatch:
 
 permissions:
   contents: write
+
+# A newer push to the same branch replaces a run still going; a tag's run always finishes.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   # Self-contained daemon builds (bundled Node + the native cotta-shim), one per platform on its own runner.
@@ -23,7 +43,7 @@ jobs:
           - runner: ubuntu-24.04-arm
             platform: linux-arm64
             rust_target: aarch64-unknown-linux-musl
-          - runner: macos-15
+          - runner: [self-hosted, macOS, ARM64, cotta-build]
             platform: darwin-arm64
             rust_target: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
@@ -49,41 +69,26 @@ jobs:
             dist-release/*.tar.gz
             dist-release/*.tar.gz.sha256
 
-  # Cotta.app for Apple Silicon (apps/desktop-rs), signed with the maintainer's self-signed certificate. The same
-  # certificate as local builds: the Keychain item holding the app's client key only opens for that signer.
-  # Secrets: MAC_SIGNING_P12 (base64 of the exported certificate and private key), MAC_SIGNING_PASSWORD.
-  # Its dmg is for a first install; its zip and sha256 are what the app downloads to update itself.
+  # Cotta.app for Apple Silicon (apps/desktop-rs), signed with the maintainer's self-signed certificate, which the
+  # build Mac's `runner` user holds in its login Keychain (trusted there): the Keychain item holding the app's client
+  # key only opens for that signer. Its dmg is for a first install; its zip and sha256 are what the app downloads to
+  # update itself.
   desktop-rs:
-    runs-on: macos-15
+    if: github.repository == 'imleon/cotta'
+    runs-on: [self-hosted, macOS, ARM64, cotta-build]
+    env:
+      # Outside the checkout, which every job cleans: Rune builds incrementally from one run to the next.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/../desktop-rs-target
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop-rs
-      - name: Import the signing certificate into a temporary keychain
-        env:
-          P12: ${{ secrets.MAC_SIGNING_P12 }}
-          P12_PASSWORD: ${{ secrets.MAC_SIGNING_PASSWORD }}
+      - name: Check the signing identity
         run: |
-          if [ -z "$P12" ]; then echo "::error::Set the MAC_SIGNING_P12 and MAC_SIGNING_PASSWORD secrets (see the comment on this job)."; exit 1; fi
-          keychain="$RUNNER_TEMP/signing.keychain-db"
-          keychain_password=$(openssl rand -hex 24)
-          security create-keychain -p "$keychain_password" "$keychain"
-          security set-keychain-settings -lut 3600 "$keychain"
-          security unlock-keychain -p "$keychain_password" "$keychain"
-          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/signing.p12"
-          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
-          rm -f "$RUNNER_TEMP/signing.p12"
-          # codesign may use the key without a prompt; the keychain is searched first.
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" > /dev/null
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-          # A self-signed certificate is not a valid signing identity until trusted for code signing.
-          security find-certificate -c "Cotta Local Signing" -p "$keychain" > "$RUNNER_TEMP/signing.pem"
-          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$RUNNER_TEMP/signing.pem"
+          security find-identity -v -p codesigning | grep -q '"Cotta Local Signing"' \
+            || { echo "::error::The runner user's login Keychain has no valid \"Cotta Local Signing\" identity."; exit 1; }
       - run: apps/desktop-rs/scripts/package.sh
         env:
-          # A run by hand is for trying and for the test Mac (desktop-e2e.yml), which drives the app with Rune's tooling.
+          # Any run but a tag's is tested end to end (e2e job), which drives the app with Rune's tooling.
           COTTA_TOOLING: ${{ startsWith(github.ref, 'refs/tags/') && '0' || '1' }}
       - name: Check the signature
         run: codesign -dvv apps/desktop-rs/target/package/Cotta.app 2>&1 | grep -E '^(Identifier|Authority)='
@@ -94,12 +99,52 @@ jobs:
             apps/desktop-rs/target/package/*.dmg
             apps/desktop-rs/target/package/*.app.zip
             apps/desktop-rs/target/package/*.app.zip.sha256
-      - name: Remove the temporary keychain
-        if: always()
-        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
 
-  # The release comes out as soon as the daemon builds are in: machines can update without waiting for the app,
-  # whose macOS runner may queue for a long time. The app is added by desktop-upload when it is ready.
+  # The end-to-end scenarios (apps/desktop-rs/e2e) against this run's daemon and app, installed for the build Mac's
+  # `runner` user over its own Cotta (registered and signed in to the account once; see docs). Each run also writes a
+  # made-up session (e2e/fixture.sh) into ~/.claude/projects/-Users-runner-cotta-e2e.
+  e2e:
+    if: github.repository == 'imleon/cotta' && !startsWith(github.ref, 'refs/tags/')
+    needs: [daemon, desktop-rs]
+    runs-on: [self-hosted, macOS, ARM64, cotta-build]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: daemon-darwin-arm64
+          path: ${{ runner.temp }}/daemon
+      - uses: actions/download-artifact@v8
+        with:
+          name: desktop-rs-darwin-arm64
+          path: ${{ runner.temp }}/app
+      - name: Install the daemon
+        run: sh apps/daemon/install.sh --archive "$(ls "$RUNNER_TEMP"/daemon/*.tar.gz | head -1)"
+      # The daemon finds new transcript files when it starts (and every half hour), so it restarts after.
+      - name: Put the fixture session in place
+        run: |
+          apps/desktop-rs/e2e/fixture.sh
+          "$HOME/.cotta/current/bin/cotta" restart
+          sleep 5
+      - name: Install the app
+        run: |
+          osascript -e 'tell application id "io.github.imleon.cotta.desktop" to quit' 2>/dev/null || true
+          mkdir -p "$HOME/Applications"
+          rm -rf "$RUNNER_TEMP/unzipped" && mkdir "$RUNNER_TEMP/unzipped"
+          ditto -x -k "$RUNNER_TEMP/app/Cotta-darwin-arm64.app.zip" "$RUNNER_TEMP/unzipped"
+          rm -rf "$HOME/Applications/Cotta.app"
+          mv "$RUNNER_TEMP/unzipped/Cotta.app" "$HOME/Applications/Cotta.app"
+          codesign -dvv "$HOME/Applications/Cotta.app" 2>&1 | grep -E '^(Identifier|Authority)='
+          "$HOME/.cotta/current/bin/cotta" status --json | tail -1
+      - run: apps/desktop-rs/e2e/run.sh "$HOME/Applications/Cotta.app" "$RUNNER_TEMP/e2e"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: desktop-e2e
+          path: ${{ runner.temp }}/e2e
+
+  # The release comes out as soon as the daemon builds are in: machines can update without waiting for the app.
+  # The app is added by desktop-upload when it is ready.
   release:
     if: startsWith(github.ref, 'refs/tags/')
     needs: [daemon]

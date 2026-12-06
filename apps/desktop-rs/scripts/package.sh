@@ -3,9 +3,10 @@
 #   Cotta-darwin-arm64.app.zip (+ .sha256)  what the app downloads to update itself (core/src/update.rs)
 #   Cotta-<version>-arm64.dmg               for a first install
 # The version is the repository's (package.json) unless COTTA_VERSION is set. The bundle is signed with
-# COTTA_SIGN_IDENTITY (default "Cotta Local Signing", the certificate CI imports); an update is only installed when it
-# is signed with the same certificate as the running app. COTTA_TOOLING=1 builds in Rune's tooling, for the
-# end-to-end tests (desktop-e2e.yml). Run by the Release workflow's desktop-rs job.
+# COTTA_SIGN_IDENTITY (default "Cotta Local Signing", in the build runner's login Keychain); an update is only
+# installed when it is signed with the same certificate as the running app. COTTA_TOOLING=1 builds in Rune's tooling,
+# for the end-to-end tests (the Release workflow's e2e job). CARGO_TARGET_DIR is honoured, so a self-hosted runner can
+# keep its build outside the checkout. Run by the Release workflow's desktop-rs job.
 set -eu
 
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -21,11 +22,12 @@ features=
 # shellcheck disable=SC2086
 COTTA_VERSION="$version" cargo build --release --locked -p cotta-desktop $features
 
+build=${CARGO_TARGET_DIR:-$here/target}
 out="$here/target/package"
 app="$out/Cotta.app"
 rm -rf "$out"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/cotta "$app/Contents/MacOS/cotta"
+cp "$build/release/cotta" "$app/Contents/MacOS/cotta"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

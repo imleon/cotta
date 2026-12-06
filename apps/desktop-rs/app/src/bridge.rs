@@ -42,6 +42,7 @@ impl Core {
             cotta_core::identity::store_for("cloud-token"),
             format!("Cotta on {host}"),
             identity.client_id.clone(),
+            identity.public_key.clone(),
             open_url.clone(),
         );
         let local = spawn_machine(
@@ -59,9 +60,8 @@ impl Core {
                 known_file: cotta_core::paths::data_dir().join("machines/local.json"),
                 release: release.clone(),
                 register_name: Some(host.clone()),
-                client_name: format!("Cotta on {host}"),
                 open_url: open_url.clone(),
-                account: Some(cloud.clone()),
+                account: cloud.clone(),
             },
         );
         let directory = Directory::start(
@@ -71,7 +71,6 @@ impl Core {
                 data_dir: cotta_core::paths::data_dir(),
                 // Machines elsewhere get the app's release; a development build has none to give.
                 release: (!development).then(|| cotta_core::paths::app_version().to_owned()),
-                client_name: format!("Cotta on {host}"),
                 open_url,
             },
             cloud,
@@ -97,8 +96,7 @@ fn hostname() -> String {
         .unwrap_or_else(|| "this Mac".into())
 }
 
-/// Follows the directory (machines added, removed or renamed), the account's unpaired machines and the sign-in into
-/// the app.
+/// Follows the directory (machines added, removed or renamed) and the sign-in into the app.
 pub fn follow_directory(core: &Core, handle: AppHandle<App>) {
     let mut list = core.directory.list();
     let h = handle.clone();
@@ -107,17 +105,6 @@ pub fn follow_directory(core: &Core, handle: AppHandle<App>) {
             let entries = list.borrow_and_update().clone();
             h.update(move |s, _| s.machines_listed(entries));
             if list.changed().await.is_err() {
-                return;
-            }
-        }
-    });
-    let mut account = core.directory.account();
-    let h = handle.clone();
-    core.runtime.spawn(async move {
-        loop {
-            let machines = account.borrow_and_update().clone();
-            h.update(move |s, _| s.account_listed(machines));
-            if account.changed().await.is_err() {
                 return;
             }
         }
@@ -173,6 +160,9 @@ fn failed(s: &mut App, error: &ClientError) -> String {
 fn failed_on(s: &mut App, machine: &str, error: &ClientError) -> String {
     if error.unreachable() {
         s.act_on(machine, MachineAction::Lost(error.to_string()));
+    } else if matches!(error, ClientError::Refused(_)) {
+        // The app lost access (revoked from the account, or the machine left it): its connection says so.
+        s.act_on(machine, MachineAction::Retry);
     }
     error.to_string()
 }

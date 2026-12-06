@@ -1,7 +1,7 @@
-//! This app's sign-in to the user's Cotta account: only to read the machine directory, so the app lists the account's
-//! machines it hasn't paired and follows direct machines to their new addresses. The cloud can tell an address, never
-//! grant access: every connection still checks its own trust. Sign-in goes through the system browser and back to a
-//! one-off loopback port (PKCE).
+//! This app's sign-in to the user's Cotta account, the root of its access to machines: the account lists its machines
+//! (and where each accepts direct connections), and signs the short-lived access grants a machine of the account admits
+//! this app's key with (docs/next-generation/machine-lifecycle.md). Sign-in goes through the system browser and back to
+//! a one-off loopback port (PKCE).
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +20,8 @@ pub const DEFAULT_CLOUD_URL: &str = "https://cotta-cloud.lostleon.workers.dev";
 const CALLBACK_PATH: &str = "/callback";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// A grant is renewed once less than this is left of it (they last 12 hours).
+const GRANT_MARGIN_MS: i64 = 60 * 60 * 1000;
 
 pub fn cloud_url() -> String {
     crate::paths::development()
@@ -36,11 +38,17 @@ pub enum CloudState {
 }
 
 /// An address a machine accepts direct connections at, from its latest heartbeat.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudAddress {
     pub url: String,
     pub certificate_fingerprint: String,
+    /// The network interface it is on, when the machine says.
+    #[serde(default)]
+    pub interface: Option<String>,
+    /// The account asked the machine to stop listening there: not used.
+    #[serde(default)]
+    pub removing: bool,
 }
 
 /// How this app reaches one of the account's machines, as reported to the account.
@@ -64,28 +72,36 @@ pub struct CloudMachine {
     pub online: bool,
     #[serde(default)]
     pub addresses: Vec<CloudAddress>,
-    /// The network interface those addresses are on, when the machine says.
     #[serde(default)]
-    pub direct_interface: Option<String>,
+    pub version: Option<String>,
 }
 
 impl CloudMachine {
-    /// Its first direct address as `(host, port)`.
-    pub fn address(&self) -> Option<(String, u16)> {
-        host_port(&self.addresses.first()?.url)
+    /// The addresses an app may connect at (not those being removed).
+    pub fn usable_addresses(&self) -> impl Iterator<Item = &CloudAddress> {
+        self.addresses.iter().filter(|a| !a.removing)
     }
 }
 
-fn host_port(url: &str) -> Option<(String, u16)> {
-    let url = url::Url::parse(url).ok()?;
-    let host = url.host_str()?.trim_start_matches('[').trim_end_matches(']').to_owned();
-    Some((host, url.port_or_known_default()?))
+/// `host:port` of an `https://` address, as shown.
+pub fn host_port(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| Some(format!("{}:{}", u.host_str()?, u.port_or_known_default()?)))
+        .unwrap_or_else(|| url.to_owned())
 }
 
-/// Where the account says a paired machine listens now: an address showing the certificate this app pinned.
-pub fn address_for(machines: &[CloudMachine], machine_fingerprint: &str, certificate: &str) -> Option<(String, u16)> {
-    let machine = machines.iter().find(|m| m.fingerprint == machine_fingerprint)?;
-    host_port(&machine.addresses.iter().find(|a| a.certificate_fingerprint == certificate)?.url)
+/// An access grant and when it expires.
+#[derive(Clone)]
+struct Grant {
+    grant: String,
+    expires_at_ms: i64,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -104,8 +120,11 @@ pub struct Cloud {
     pub state: watch::Sender<CloudState>,
     /// Shown on the web, where the user can revoke this app.
     client_name: String,
-    /// The key machines trust this app by, so revoking the app on the web revokes it on every machine too.
+    /// The key this app signs in to machines with: the account grants access to it, so revoking the app on the web
+    /// revokes it on every machine too.
     client_id: String,
+    client_public_key: String,
+    grant: Mutex<Option<Grant>>,
     open_url: Arc<dyn Fn(String) + Send + Sync>,
 }
 
@@ -115,6 +134,7 @@ impl Cloud {
         store: Box<dyn SecretStore>,
         client_name: String,
         client_id: String,
+        client_public_key: String,
         open_url: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Arc<Cloud> {
         let stored: Option<Stored> = store.load().ok().flatten().and_then(|bytes| serde_json::from_slice(&bytes).ok());
@@ -133,6 +153,8 @@ impl Cloud {
             state: watch::channel(state).0,
             client_name,
             client_id,
+            client_public_key,
+            grant: Mutex::new(None),
             open_url,
         })
     }
@@ -154,6 +176,15 @@ impl Cloud {
             eprintln!("Cotta could not keep its sign-in: {error}");
         }
         *self.stored.lock().unwrap() = stored;
+        *self.grant.lock().unwrap() = None;
+    }
+
+    /// Signs this app out here: the cloud no longer takes its token.
+    fn lost_sign_in(&self, message: &str) {
+        self.keep(None);
+        self.state.send_replace(CloudState::SignedOut {
+            error: Some(message.to_owned()),
+        });
     }
 
     /// Opens the browser to sign in and waits for it to come back: signed in, failed or cancelled.
@@ -271,10 +302,7 @@ impl Cloud {
             .await
             .ok()?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            self.keep(None);
-            self.state.send_replace(CloudState::SignedOut {
-                error: Some("Signed out: this app's access was revoked or expired.".to_owned()),
-            });
+            self.lost_sign_in("Signed out: this app's access was revoked or expired.");
             return None;
         }
         #[derive(Deserialize)]
@@ -286,6 +314,72 @@ impl Cloud {
 }
 
 impl Cloud {
+    /// The account's access grant for this app's key, which machines of the account open sessions with: the one held
+    /// while it has more than an hour left, unless `fresh` (a machine refused it), else a new one from the cloud.
+    pub async fn grant(&self, fresh: bool) -> Result<String, String> {
+        if !fresh
+            && let Some(grant) = self.grant.lock().unwrap().as_ref()
+            && grant.expires_at_ms - now_ms() > GRANT_MARGIN_MS
+        {
+            return Ok(grant.grant.clone());
+        }
+        let token = self
+            .stored
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.token.clone())
+            .ok_or("Sign in to use your machines.")?;
+        let response = self
+            .http
+            .post(format!("{}/v1/auth/apps/grant", self.url))
+            .bearer_auth(token)
+            .json(&json!({ "clientPublicKey": self.client_public_key }))
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| format!("Could not reach your Cotta account for access to your machines: {e}"))?;
+        let status = response.status();
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Answer {
+            grant: Option<String>,
+            expires_at_ms: Option<i64>,
+            error: Option<String>,
+        }
+        let answer = response.json::<Answer>().await.ok();
+        let error = answer.as_ref().and_then(|a| a.error.clone());
+        match (status.is_success(), answer) {
+            (
+                true,
+                Some(Answer {
+                    grant: Some(grant),
+                    expires_at_ms: Some(expires_at_ms),
+                    ..
+                }),
+            ) => {
+                *self.grant.lock().unwrap() = Some(Grant {
+                    grant: grant.clone(),
+                    expires_at_ms,
+                });
+                Ok(grant)
+            }
+            _ if status == reqwest::StatusCode::UNAUTHORIZED => {
+                self.lost_sign_in("Signed out: this app's access was revoked or expired.");
+                Err("Sign in to use your machines.".to_owned())
+            }
+            // Signed in with another key than this app's now (its key was reset): only a new sign-in binds this one.
+            _ if error.as_deref() == Some("client_key_mismatch") => {
+                self.lost_sign_in("This app's key changed since it signed in: sign in again.");
+                Err("Sign in to use your machines.".to_owned())
+            }
+            _ => Err(format!(
+                "Your Cotta account didn't grant access to your machines ({}).",
+                error.unwrap_or_else(|| status.as_u16().to_string())
+            )),
+        }
+    }
+
     /// Approves a machine's registration (the code `cotta register` printed) for the signed-in account, as its
     /// activation page would; the machine's new id.
     pub async fn approve_registration(&self, user_code: &str) -> Result<String, String> {
@@ -345,11 +439,6 @@ impl Cloud {
             .timeout(REQUEST_TIMEOUT)
             .send()
             .await;
-    }
-
-    /// Whether the machine with this key is one of the signed-in account's machines; None when that can't be told now.
-    pub async fn owns_key(&self, fingerprint: &str) -> Option<bool> {
-        Some(self.machines().await?.iter().any(|m| m.fingerprint == fingerprint))
     }
 
     /// Removes a machine from the account (for every app of it); one already gone is fine.
@@ -433,10 +522,11 @@ async fn callback(listener: &tokio::net::TcpListener, state: &str) -> Result<Str
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    struct Memory(Mutex<Option<Vec<u8>>>);
+    /// A secret store in memory.
+    pub(crate) struct Memory(pub(crate) Mutex<Option<Vec<u8>>>);
 
     impl SecretStore for Memory {
         fn load(&self) -> Result<Option<Vec<u8>>, crate::identity::IdentityError> {
@@ -451,6 +541,8 @@ mod tests {
             Ok(())
         }
     }
+
+    static GRANTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     /// A stand-in cloud: answers the exchange (checking the PKCE verifier against the challenge the login carried) and
     /// the machine list.
@@ -493,6 +585,14 @@ mod tests {
                     assert_eq!(body["code"], "the-code");
                     assert_eq!(body["clientId"], "client-1");
                     r#"{"token":"tok","expiresAtMs":0,"account":{"githubLogin":"octo"}}"#.to_owned()
+                } else if head.starts_with("POST /v1/auth/apps/grant") {
+                    assert!(head.contains("Bearer tok") || head.contains("bearer tok"));
+                    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                    assert_eq!(body["clientPublicKey"], "pk-1");
+                    let n = GRANTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    // The first one is about to expire: the next ask gets a new one.
+                    let expires = if n == 0 { now_ms() + 60_000 } else { now_ms() + 12 * 3600 * 1000 };
+                    format!(r#"{{"grant":"g{n}","expiresAtMs":{expires}}}"#)
                 } else if head.starts_with("POST /v1/machines/registrations/approve") {
                     assert!(head.contains("Bearer tok") || head.contains("bearer tok"));
                     let body: serde_json::Value = serde_json::from_str(body).unwrap();
@@ -511,7 +611,7 @@ mod tests {
                     r#"{"ok":true}"#.to_owned()
                 } else if head.starts_with("GET /v1/machines") {
                     assert!(head.contains("Bearer tok") || head.contains("bearer tok"));
-                    r#"{"machines":[{"machineId":"m1","name":"tw","fingerprint":"SHA256:x","online":true,"addresses":[{"url":"https://10.0.0.5:3443","certificateFingerprint":"sha256:ab"}],"platform":"linux"}]}"#.to_owned()
+                    r#"{"machines":[{"machineId":"m1","name":"tw","fingerprint":"SHA256:x","online":true,"addresses":[{"url":"https://10.0.0.5:3443","certificateFingerprint":"sha256:ab","interface":"en0"},{"url":"https://10.0.1.5:3443","certificateFingerprint":"sha256:ab","removing":true}],"platform":"linux"}]}"#.to_owned()
                 } else {
                     "{}".to_owned()
                 };
@@ -550,6 +650,7 @@ mod tests {
             Box::new(Memory(Mutex::new(None))),
             "Cotta on test".into(),
             "client-1".into(),
+            "pk-1".into(),
             open,
         );
         cloud.sign_in().await;
@@ -560,13 +661,17 @@ mod tests {
             }
         );
         let machines = cloud.machines().await.unwrap();
-        assert_eq!(machines[0].address(), Some(("10.0.0.5".to_owned(), 3443)));
-        assert_eq!(address_for(&machines, "SHA256:x", "sha256:ab"), Some(("10.0.0.5".to_owned(), 3443)));
-        assert_eq!(address_for(&machines, "SHA256:x", "sha256:other"), None);
+        let usable: Vec<&CloudAddress> = machines[0].usable_addresses().collect();
+        assert_eq!(usable.len(), 1);
+        assert_eq!(usable[0].interface.as_deref(), Some("en0"));
+        assert_eq!(host_port(&usable[0].url), "10.0.0.5:3443");
+        assert_eq!(cloud.grant(false).await, Ok("g0".to_owned()));
+        assert_eq!(cloud.grant(false).await, Ok("g1".to_owned()));
+        assert_eq!(cloud.grant(false).await, Ok("g1".to_owned()));
+        assert_eq!(cloud.grant(true).await, Ok("g2".to_owned()));
         assert_eq!(cloud.approve_registration("ABCD-EFGH").await, Ok("m2".to_owned()));
         assert_eq!(cloud.owns("m1").await, Some(true));
         assert_eq!(cloud.owns("m9").await, Some(false));
-        assert_eq!(cloud.owns_key("SHA256:x").await, Some(true));
         cloud
             .report_connections(&[Connection {
                 machine_id: "m1".into(),

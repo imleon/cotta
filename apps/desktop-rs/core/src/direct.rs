@@ -1,278 +1,33 @@
-//! A machine this app reaches directly: its daemon listens with TLS on the address the user gave, after they ran the
-//! command this app shows (with a one-time code) on the machine. Pairing proves the code both ways, bound to the
-//! certificate; from then on every request goes only to that certificate. When the machine stops answering, the user's
-//! account may say where it is now: the address is only a hint, the pinned certificate still decides.
-use std::future::Future;
-use std::pin::Pin;
+//! A machine of the account this app reaches directly: its daemon listens with TLS on the addresses the account lists
+//! for it (from its heartbeats), each showing the certificate the machine reported. Every address is tried at once and
+//! the first that shows that certificate is used (the last one used first, when it still answers); the account's grant
+//! for this app's key opens the session. Nothing is paired: the account is what both sides trust.
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hmac::{Hmac, Mac};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
-use sha2::Sha256;
+use futures_util::future::{BoxFuture, FutureExt, select_ok};
+use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
 
 use crate::client::{ClientError, KnownMachine, MachineClient};
+use crate::cloud::{Cloud, CloudMachine, host_port};
 use crate::identity::ClientIdentity;
 use crate::machine::MachineHandle;
-use crate::state::{MachineAction, MachineState};
+use crate::state::{MachineAction, MachineState, compare_versions};
 
-pub const DEFAULT_PORT: u16 = 3443;
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-const PAIR_POLL: Duration = Duration::from_secs(5);
 const RECONNECT_DELAYS: [u64; 5] = [1, 2, 5, 10, 30];
-/// A code is shown for 25 of its 30 minutes, so one the user just copied still works on the machine.
-const CODE_SHOWN_MS: i64 = 25 * 60 * 1000;
-/// Asking the account where the machine is now, at most this often.
-const LOCATE_INTERVAL: Duration = Duration::from_secs(15);
-
-/// What this app keeps once paired: the certificate and machine key it pins.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DirectPin {
-    pub certificate_fingerprint: String,
-    pub machine_public_key: String,
-    pub machine_fingerprint: String,
-    pub machine_id: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingCode {
-    pub code: String,
-    pub created_at_ms: i64,
-}
-
-/// A direct machine as saved: where it was last reached, its name (its host name, or its name in the account), and
-/// before pairing the code shown (kept across restarts).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SavedDirect {
-    pub id: String,
-    pub host: String,
-    pub port: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pin: Option<DirectPin>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending: Option<PendingCode>,
-}
-
-impl SavedDirect {
-    /// `host` or `host:port`, as the user would type it.
-    pub fn address(&self) -> String {
-        let host = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        if self.port == DEFAULT_PORT {
-            host
-        } else {
-            format!("{host}:{}", self.port)
-        }
-    }
-
-    pub fn label(&self) -> String {
-        self.name.clone().unwrap_or_else(|| self.address())
-    }
-}
-
-/// `host` or `host:port` (IPv6 as `[addr]:port`), as the user typed it; None when it is not one.
-pub fn parse_address(input: &str) -> Option<(String, u16)> {
-    let text = input.trim();
-    let (host, port) = if let Some(rest) = text.strip_prefix('[') {
-        let (host, after) = rest.split_once(']')?;
-        if host.is_empty() || !host.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') {
-            return None;
-        }
-        let port = match after.strip_prefix(':') {
-            Some(port) => Some(port),
-            None if after.is_empty() => None,
-            None => return None,
-        };
-        (host, port)
-    } else {
-        let (host, port) = match text.rsplit_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (text, None),
-        };
-        if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
-            return None;
-        }
-        (host, port)
-    };
-    if host.starts_with('-') {
-        return None;
-    }
-    let port = match port {
-        None => DEFAULT_PORT,
-        Some(p) if !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()) => p.parse::<u16>().ok().filter(|p| *p > 0)?,
-        Some(_) => return None,
-    };
-    Some((host.to_owned(), port))
-}
-
-pub fn origin(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        format!("https://[{host}]:{port}")
-    } else {
-        format!("https://{host}:{port}")
-    }
-}
-
-/// A fresh pairing code: 16 random bytes, base64url (never starting with `-`, which reads as an option).
-pub fn new_code() -> String {
-    loop {
-        let code = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
-        if !code.starts_with('-') {
-            return code;
-        }
-    }
-}
-
-/// What the user runs on the machine: the install command with the connection (when there is a release to install),
-/// and `cotta connect` for a machine that has Cotta.
-pub fn commands(release: Option<&str>, host: &str, port: u16, code: &str) -> (Option<String>, String) {
-    let args = format!("--connect {host} --port {port} --pair {code}");
-    let install = release
-        .map(|v| format!("curl -fsSL https://github.com/imleon/cotta/releases/download/v{v}/install.sh | sh -s -- --version {v} {args}"));
-    (install, format!("cotta connect --listen {host} --port {port} --pair {code}"))
-}
-
-/// The text each side proves with the code (`directPairProofText`).
-pub fn proof_text(role: &str, certificate: &str, client_public_key: &str, nonce: &str, machine_public_key: Option<&str>) -> String {
-    let mut parts = vec!["cotta-direct-pair:v1", role, certificate, client_public_key, nonce];
-    if role == "daemon" {
-        parts.push(machine_public_key.unwrap_or_default());
-    }
-    parts.join("\n")
-}
-
-fn hmac(code: &str, text: &str) -> String {
-    let mut mac = Hmac::<Sha256>::new_from_slice(code.as_bytes()).expect("any key length");
-    mac.update(text.as_bytes());
-    URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
-}
-
-pub enum Paired {
-    Yes {
-        pin: DirectPin,
-        name: Option<String>,
-    },
-    /// The machine isn't listening with the code yet: try again.
-    NotYet,
-    Refused(String),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PairAnswer {
-    machine: PairMachine,
-    proof: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PairMachine {
-    machine_id: Option<String>,
-    public_key: String,
-    fingerprint: String,
-    #[serde(default)]
-    name: Option<String>,
-}
-
-/// Pairs with the code: the client's proof out, the daemon's proof checked, both bound to the certificate seen.
-pub async fn pair(host: &str, port: u16, code: &str, identity: &ClientIdentity, client_name: &str) -> Paired {
-    let origin = origin(host, port);
-    let Ok(certificate) = crate::pin::peer_fingerprint(&origin).await else {
-        return Paired::NotYet;
-    };
-    let nonce = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>());
-    let proof = hmac(code, &proof_text("client", &certificate, &identity.public_key, &nonce, None));
-    let response = crate::pin::pinned(&certificate)
-        .post(format!("{origin}/api/v2/auth/direct/pair"))
-        .json(&json!({ "publicKey": identity.public_key, "name": client_name, "nonce": nonce, "proof": proof }))
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await;
-    let response = match response {
-        Ok(response) => response,
-        Err(error) if error.is_timeout() || error.is_connect() && !is_tls(&error) => return Paired::NotYet,
-        // It answered a moment ago, with this certificate: a failure now isn't the machine still starting.
-        Err(error) => return Paired::Refused(format!("Cotta could not talk to the machine securely: {}", innermost(&error))),
-    };
-    // Not the code (yet): the command hasn't run, or ran with another code. Kept trying until the user acts.
-    if matches!(response.status().as_u16(), 401 | 404 | 429) {
-        return Paired::NotYet;
-    }
-    if !response.status().is_success() {
-        return Paired::Refused(format!("The machine refused pairing ({}).", response.status().as_u16()));
-    }
-    let Ok(answer) = response.json::<PairAnswer>().await else {
-        return Paired::Refused("The machine answered pairing with something unexpected.".to_owned());
-    };
-    let expected = hmac(
-        code,
-        &proof_text(
-            "daemon",
-            &certificate,
-            &identity.public_key,
-            &nonce,
-            Some(&answer.machine.public_key),
-        ),
-    );
-    if answer.proof != expected {
-        return Paired::Refused("The machine didn't prove the pairing code: it isn't the one you ran the command on.".to_owned());
-    }
-    Paired::Yes {
-        pin: DirectPin {
-            certificate_fingerprint: certificate,
-            machine_public_key: answer.machine.public_key,
-            machine_fingerprint: answer.machine.fingerprint,
-            machine_id: answer.machine.machine_id,
-        },
-        name: answer.machine.name,
-    }
-}
-
-fn innermost(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut current = error;
-    while let Some(next) = current.source() {
-        current = next;
-    }
-    current.to_string()
-}
-
-fn is_tls(error: &(dyn std::error::Error + 'static)) -> bool {
-    let mut current = Some(error);
-    while let Some(e) = current {
-        if e.is::<rustls::Error>() {
-            return true;
-        }
-        current = e.source();
-    }
-    false
-}
-
-pub type Locate = Arc<dyn Fn(DirectPin) -> Pin<Box<dyn Future<Output = Option<(String, u16)>> + Send>> + Send + Sync>;
 
 pub struct DirectOptions {
-    /// The machine as saved now (the directory's copy).
-    pub saved: Arc<dyn Fn() -> Option<SavedDirect> + Send + Sync>,
-    pub save: Arc<dyn Fn(SavedDirect) + Send + Sync>,
-    /// Where the account says the machine is now; none when signed out.
-    pub locate: Option<Locate>,
-    /// The release the install command installs; none in development.
-    pub release: Option<String>,
-    pub client_name: String,
-    /// Nothing is connected or paired while this account is signed out. None: no account needed.
-    pub account: Option<Arc<crate::cloud::Cloud>>,
+    /// The machine as the account last listed it; None once it is gone from there.
+    pub record: Arc<dyn Fn() -> Option<CloudMachine> + Send + Sync>,
+    /// The address last connected at, tried first.
+    pub last_address: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    /// Keeps the address a connection was made at.
+    pub connected_at: Arc<dyn Fn(String) + Send + Sync>,
+    pub account: Arc<Cloud>,
 }
 
 struct Direct {
@@ -281,9 +36,8 @@ struct Direct {
     state: watch::Sender<MachineState>,
     actions: mpsc::UnboundedReceiver<MachineAction>,
     reconnect_attempt: Option<usize>,
-    last_locate: Option<Instant>,
-    /// The pinned client and the certificate it pins, kept while the pin holds.
-    http: Option<(String, reqwest::Client)>,
+    /// A client pinned to each certificate seen.
+    pinned: HashMap<String, reqwest::Client>,
 }
 
 pub fn spawn_direct(runtime: &tokio::runtime::Handle, identity: Arc<ClientIdentity>, options: DirectOptions) -> MachineHandle {
@@ -295,23 +49,50 @@ pub fn spawn_direct(runtime: &tokio::runtime::Handle, identity: Arc<ClientIdenti
         state,
         actions,
         reconnect_attempt: None,
-        last_locate: None,
-        http: None,
+        pinned: HashMap::new(),
     };
     runtime.spawn(direct.run());
     MachineHandle::new(receiver, actions_tx)
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
 }
 
 enum Next {
     Advance,
     Wait,
     Stop,
+}
+
+/// `GET /api/v2/machine/health`, public: what the daemon is.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Health {
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    api_versions: Vec<u32>,
+}
+
+/// An address that answered with the machine's certificate.
+struct Reached {
+    url: String,
+    http: reqwest::Client,
+    health: Health,
+}
+
+/// Reaches `url`'s health with `http` (pinned to the address's certificate, so an answer is from the machine).
+fn probe(url: String, http: reqwest::Client) -> BoxFuture<'static, Result<Reached, ClientError>> {
+    async move {
+        let response = http
+            .get(format!("{url}/api/v2/machine/health"))
+            .timeout(PROBE_TIMEOUT)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(ClientError::Transport(format!("answered {}", response.status())));
+        }
+        let health: Health = response.json().await?;
+        Ok(Reached { url, http, health })
+    }
+    .boxed()
 }
 
 impl Direct {
@@ -321,6 +102,10 @@ impl Direct {
 
     fn current(&self) -> MachineState {
         self.state.borrow().clone()
+    }
+
+    fn label(&self) -> String {
+        (self.options.record)().map(|r| r.name).unwrap_or_default()
     }
 
     async fn run(mut self) {
@@ -335,11 +120,10 @@ impl Direct {
                 MachineState::Ready { client, .. } => tokio::select! {
                     action = self.actions.recv() => action,
                     _ = tokio::time::sleep(PROBE_INTERVAL) => {
-                        let health = client.get::<serde_json::Value>("/api/v2/machine/health");
-                        next = match tokio::time::timeout(PROBE_TIMEOUT, health).await {
-                            Ok(Ok(_)) => Next::Wait,
-                            Ok(Err(error)) if error.certificate_mismatch() => Next::Advance,
-                            _ => self.lost(format!("{} stopped answering.", self.label())),
+                        next = match probe(client.base().to_owned(), client.http().clone()).await {
+                            Ok(_) => Next::Wait,
+                            Err(error) if error.certificate_mismatch() => Next::Advance,
+                            Err(_) => self.lost(format!("{} stopped answering.", self.label())),
                         };
                         continue;
                     }
@@ -348,23 +132,11 @@ impl Direct {
                     action = self.actions.recv() => action,
                     _ = tokio::time::sleep_until(retry_at.into()) => { next = Next::Advance; continue; }
                 },
-                MachineState::AwaitingConnect { .. } => tokio::select! {
-                    action = self.actions.recv() => action,
-                    _ = tokio::time::sleep(PAIR_POLL) => { next = self.try_pair().await; continue; }
-                },
                 _ => self.actions.recv().await,
             };
             next = match action {
                 None | Some(MachineAction::Close) => Next::Stop,
                 Some(MachineAction::Retry) => Next::Advance,
-                Some(MachineAction::NewCode) => {
-                    if let Some(saved) = (self.options.saved)()
-                        && saved.pin.is_none()
-                    {
-                        self.show_command(saved, true);
-                    }
-                    Next::Wait
-                }
                 Some(MachineAction::Lost(message)) => match self.current() {
                     MachineState::Ready { .. } | MachineState::Reconnecting { .. } => self.lost(message),
                     _ => Next::Wait,
@@ -372,10 +144,6 @@ impl Direct {
                 Some(_) => Next::Wait,
             };
         }
-    }
-
-    fn label(&self) -> String {
-        (self.options.saved)().map(|s| s.label()).unwrap_or_default()
     }
 
     fn lost(&mut self, message: String) -> Next {
@@ -394,198 +162,119 @@ impl Direct {
         });
     }
 
-    /// Before pairing: the command with a live code, kept across restarts until it is close to expiring.
-    fn show_command(&mut self, mut saved: SavedDirect, fresh: bool) {
-        let pending = match saved.pending.clone() {
-            Some(p) if !fresh && now_ms() - p.created_at_ms <= CODE_SHOWN_MS => p,
-            _ => {
-                let p = PendingCode {
-                    code: new_code(),
-                    created_at_ms: now_ms(),
-                };
-                saved.pending = Some(p.clone());
-                (self.options.save)(saved.clone());
-                p
-            }
-        };
-        let (install_command, connect_command) = commands(self.options.release.as_deref(), &saved.host, saved.port, &pending.code);
-        self.set(MachineState::AwaitingConnect {
-            address: saved.address(),
-            install_command,
-            connect_command,
-            code_expires_at_ms: pending.created_at_ms + CODE_SHOWN_MS,
-        });
+    fn pinned(&mut self, certificate: &str) -> reqwest::Client {
+        self.pinned
+            .entry(certificate.to_owned())
+            .or_insert_with(|| crate::pin::pinned(certificate))
+            .clone()
     }
 
-    async fn try_pair(&mut self) -> Next {
-        let Some(saved) = (self.options.saved)() else { return Next::Stop };
-        let Some(pending) = saved.pending.clone().filter(|_| saved.pin.is_none()) else {
-            return Next::Advance;
-        };
-        if now_ms() - pending.created_at_ms > CODE_SHOWN_MS {
-            self.show_command(saved, true);
-            return Next::Wait;
-        }
-        match pair(&saved.host, saved.port, &pending.code, &self.identity, &self.options.client_name).await {
-            Paired::NotYet => Next::Wait,
-            Paired::Refused(message) => {
-                self.set(MachineState::Error { message, details: None });
-                Next::Wait
-            }
-            Paired::Yes { pin, name } => {
-                let mut saved = (self.options.saved)().unwrap_or(saved);
-                saved.pending = None;
-                saved.pin = Some(pin);
-                if name.is_some() && saved.name.is_none() {
-                    saved.name = name;
-                }
-                (self.options.save)(saved);
-                self.set(MachineState::Pairing);
-                Next::Advance
+    /// The first of the machine's addresses to answer with its certificate: the last one used, if it does, else any.
+    async fn reach(&mut self, record: &CloudMachine) -> Result<Reached, ClientError> {
+        let addresses: Vec<(String, String)> = record
+            .usable_addresses()
+            .map(|a| (a.url.trim_end_matches('/').to_owned(), a.certificate_fingerprint.clone()))
+            .collect();
+        if let Some(last) = (self.options.last_address)()
+            && let Some((url, certificate)) = addresses.iter().find(|(url, _)| *url == last)
+        {
+            let http = self.pinned(certificate);
+            if let Ok(reached) = probe(url.clone(), http).await {
+                return Ok(reached);
             }
         }
+        let probes: Vec<_> = addresses
+            .iter()
+            .map(|(url, certificate)| probe(url.clone(), self.pinned(certificate)))
+            .collect();
+        select_ok(probes).await.map(|(reached, _)| reached)
     }
 
     async fn advance(&mut self) {
-        if self.options.account.as_ref().is_some_and(|a| !a.signed_in()) {
+        if !self.options.account.signed_in() {
             return self.set(MachineState::SignedOut);
         }
-        let Some(saved) = (self.options.saved)() else { return };
-        let Some(pin) = saved.pin.clone() else {
-            self.show_command(saved, false);
-            return;
-        };
-        let label = saved.label();
-        let origin = origin(&saved.host, saved.port);
-        let http = match &self.http {
-            Some((fingerprint, http)) if *fingerprint == pin.certificate_fingerprint => http.clone(),
-            _ => {
-                let http = crate::pin::pinned(&pin.certificate_fingerprint);
-                self.http = Some((pin.certificate_fingerprint.clone(), http.clone()));
-                http
-            }
-        };
-        let machine = KnownMachine {
-            fingerprint: pin.machine_fingerprint.clone(),
-            public_key: pin.machine_public_key.clone(),
-        };
-        let client = Arc::new(MachineClient::new(origin, http, self.identity.clone(), machine));
-        let error = match client.sign_in().await {
-            Ok(()) => {
-                // Every machine is on the account; one that isn't is registered there first (not known while the
-                // account can't be reached: then it's used as before).
-                if let Some(account) = &self.options.account
-                    && account.owns_key(&pin.machine_fingerprint).await == Some(false)
-                {
-                    return self.set(MachineState::Error {
-                        message: format!(
-                            "{label} isn't on your Cotta account. On it, run `cotta register` and approve it in your browser, then Retry. If it says it's already registered (to an account that no longer has it), first run:\n{}",
-                            crate::machine::RESET_RECORD
-                        ),
-                        details: None,
-                    });
-                }
-                self.reconnect_attempt = None;
-                self.set(MachineState::Ready {
-                    client,
-                    fingerprint: pin.machine_fingerprint,
-                    machine_id: pin.machine_id,
-                });
-                return;
-            }
-            Err(error) => error,
-        };
-        let message = match error {
-            ClientError::NotTrusted => {
-                return self.set(MachineState::Error {
-                    message: format!("{label} no longer trusts this app (it was revoked there). Remove the machine and add it again."),
-                    details: None,
-                });
-            }
-            ClientError::WrongMachine => {
-                return self.set(MachineState::Error {
-                    message: format!(
-                        "The Cotta daemon at {label} has another identity than when it was paired. Remove the machine and add it again."
-                    ),
-                    details: None,
-                });
-            }
-            other => other,
-        };
-        // Not there any more, or something else is: the machine may have moved; tried where it says it is now.
-        if self.relocate(&saved, &pin).await {
-            return Box::pin(self.advance()).await;
+        let Some(record) = (self.options.record)() else { return };
+        let label = record.name.clone();
+        if record.usable_addresses().next().is_none() {
+            return self.set(MachineState::Error {
+                message: if record.online {
+                    format!(
+                        "{label} doesn't accept direct connections. On it, run `cotta connect --listen <the address this Mac reaches it at>`; Cotta connects once your account hears of it."
+                    )
+                } else {
+                    format!("{label} is offline, and listed no address Cotta can reach it at.")
+                },
+                details: None,
+            });
         }
-        if message.certificate_mismatch() {
+        let reached = match self.reach(&record).await {
+            Ok(reached) => reached,
+            Err(error) => {
+                let message = if error.certificate_mismatch() {
+                    format!("{label} answered with another certificate than it reported to your account.")
+                } else {
+                    format!("{label} could not be reached at {}: {error}", addresses_text(&record))
+                };
+                self.reconnect_attempt.get_or_insert(0);
+                return self.schedule_reconnect(message);
+            }
+        };
+        if !reached.health.api_versions.contains(&2)
+            || reached
+                .health
+                .version
+                .as_deref()
+                .is_some_and(|v| compare_versions(v, crate::machine::MIN_DAEMON).is_lt())
+        {
             return self.set(MachineState::Error {
                 message: format!(
-                    "{label} presented another certificate than when it was paired. If Cotta was reinstalled there, remove this machine and add it again."
+                    "The Cotta daemon on {label} ({}) is too old for this app. Update it to this app's release.",
+                    reached.health.version.as_deref().unwrap_or("unknown version")
                 ),
                 details: None,
             });
         }
-        self.reconnect_attempt.get_or_insert(0);
-        self.schedule_reconnect(format!("{label} could not be reached: {message}"));
-    }
-
-    /// Moves to the address the account last heard from the machine, when it differs; true when it moved.
-    async fn relocate(&mut self, saved: &SavedDirect, pin: &DirectPin) -> bool {
-        let Some(locate) = self.options.locate.clone() else { return false };
-        if self.last_locate.is_some_and(|at| at.elapsed() < LOCATE_INTERVAL) {
-            return false;
-        }
-        self.last_locate = Some(Instant::now());
-        let Some((host, port)) = locate(pin.clone()).await else {
-            return false;
+        let machine = KnownMachine {
+            fingerprint: record.fingerprint.clone(),
         };
-        if host == saved.host && port == saved.port {
-            return false;
+        let client = Arc::new(MachineClient::new(
+            reached.url.clone(),
+            reached.http,
+            self.identity.clone(),
+            machine,
+            self.options.account.clone(),
+        ));
+        match client.sign_in().await {
+            Ok(()) => {
+                (self.options.connected_at)(reached.url);
+                self.reconnect_attempt = None;
+                self.set(MachineState::Ready {
+                    client,
+                    fingerprint: record.fingerprint,
+                    machine_id: Some(record.machine_id),
+                });
+            }
+            Err(error @ (ClientError::Refused(_) | ClientError::WrongMachine | ClientError::Grant(_))) => {
+                self.set(MachineState::Error {
+                    message: format!("Cotta could not sign in to {label}: {error}."),
+                    details: None,
+                });
+            }
+            // The daemon is too old for the account's grants (it answers them as invalid).
+            Err(ClientError::Api { code, .. }) if code == "invalid_session_request" => self.set(MachineState::Error {
+                message: format!("The Cotta daemon on {label} is too old for this app. Update it to this app's release."),
+                details: None,
+            }),
+            Err(error) => {
+                self.reconnect_attempt.get_or_insert(0);
+                self.schedule_reconnect(format!("Signing in to {label} failed: {error}"));
+            }
         }
-        let Some(mut now) = (self.options.saved)() else { return false };
-        now.host = host;
-        now.port = port;
-        (self.options.save)(now);
-        true
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_addresses() {
-        assert_eq!(parse_address("tw.local"), Some(("tw.local".into(), DEFAULT_PORT)));
-        assert_eq!(parse_address(" 10.0.0.5:4443 "), Some(("10.0.0.5".into(), 4443)));
-        assert_eq!(parse_address("[fe80::1]:3000"), Some(("fe80::1".into(), 3000)));
-        assert_eq!(parse_address("[fe80::1]"), Some(("fe80::1".into(), DEFAULT_PORT)));
-        assert_eq!(parse_address("-oops"), None);
-        assert_eq!(parse_address("host:0"), None);
-        assert_eq!(parse_address("host:99999"), None);
-        assert_eq!(parse_address("a b"), None);
-        assert_eq!(parse_address(""), None);
-    }
-
-    #[test]
-    fn proves_like_the_daemon() {
-        // From apps/daemon's directPairProofs with the same inputs.
-        let text = proof_text("client", "sha256:00", "pk", "nonce", None);
-        assert_eq!(text, "cotta-direct-pair:v1\nclient\nsha256:00\npk\nnonce");
-        let daemon = proof_text("daemon", "sha256:00", "pk", "nonce", Some("mk"));
-        assert_eq!(daemon, "cotta-direct-pair:v1\ndaemon\nsha256:00\npk\nnonce\nmk");
-        assert_eq!(
-            hmac("key", "The quick brown fox jumps over the lazy dog"),
-            "97yD9DBThCSxMpjmqm-xQ-9NWaFJRhdZl0edvC0aPNg"
-        );
-    }
-
-    #[test]
-    fn makes_codes_the_daemon_takes() {
-        for _ in 0..200 {
-            let code = new_code();
-            assert_eq!(code.len(), 22);
-            assert!(!code.starts_with('-'));
-            assert!(code.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)));
-        }
-    }
+/// The machine's addresses, for a message.
+fn addresses_text(record: &CloudMachine) -> String {
+    record.usable_addresses().map(|a| host_port(&a.url)).collect::<Vec<_>>().join(", ")
 }

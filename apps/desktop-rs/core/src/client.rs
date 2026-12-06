@@ -1,14 +1,16 @@
-//! A machine's Machine API v2 (docs/next-generation/daemon-api.md), signed in with this app's key.
+//! A machine's Machine API v2 (docs/next-generation/daemon-api.md), signed in with this app's key and the account's
+//! access grant for it.
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cotta_api as api;
 use futures_util::{Stream, StreamExt};
-use reqwest::{Method, StatusCode};
+use reqwest::Method;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::cloud::Cloud;
 use crate::identity::{ClientIdentity, client_auth_message};
 use crate::sse::{SseEvent, SseParser};
 
@@ -21,11 +23,15 @@ pub enum ClientError {
     /// The machine answered with a v2 error.
     #[error("{message}")]
     Api { status: u16, code: String, message: String },
-    /// The machine doesn't trust this app's key (never paired, or revoked).
-    #[error("this app is not trusted on the machine")]
-    NotTrusted,
-    /// Something answered that is not the machine this app knows.
-    #[error("the server is not the Cotta daemon this app paired with")]
+    /// The machine admits no session for this app: `machine_not_registered` (it is on no account), `wrong_account`,
+    /// `grant_revoked` or `access_revoked` (the app was revoked from the account), `client_authentication_failed`.
+    #[error("{}", refusal_message(.0))]
+    Refused(String),
+    /// No access grant from the account (signed out, or the cloud can't be reached).
+    #[error("{0}")]
+    Grant(String),
+    /// Something answered that is not the machine the account lists.
+    #[error("the server is not the Cotta daemon of this machine")]
     WrongMachine,
     #[error("{0}")]
     Transport(String),
@@ -46,7 +52,7 @@ impl ClientError {
         matches!(self, ClientError::Transport(_))
     }
 
-    /// A pinned connection met another certificate than the one paired with.
+    /// A pinned connection met another certificate than the one the machine reported.
     pub fn certificate_mismatch(&self) -> bool {
         matches!(self, ClientError::Transport(message) if message.contains(crate::pin::MISMATCH))
     }
@@ -70,11 +76,21 @@ impl From<reqwest::Error> for ClientError {
     }
 }
 
-/// The machine as this app knows it: answers from any other are refused.
+/// What a refusal code means, for a message.
+pub fn refusal_message(code: &str) -> String {
+    match code {
+        "machine_not_registered" => "the machine isn't registered to a Cotta account".to_owned(),
+        "wrong_account" => "the machine is registered to another Cotta account".to_owned(),
+        "grant_revoked" | "access_revoked" => "this app was revoked from your Cotta account".to_owned(),
+        "grant_expired" => "this app's access grant expired (is this Mac's clock right?)".to_owned(),
+        other => format!("the machine refused this app ({other})"),
+    }
+}
+
+/// The machine as this app knows it (its key's fingerprint): answers from any other are refused.
 #[derive(Clone, Debug)]
 pub struct KnownMachine {
     pub fingerprint: String,
-    pub public_key: String,
 }
 
 #[derive(Clone)]
@@ -93,7 +109,6 @@ struct Challenge {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MachineKey {
-    public_key: String,
     fingerprint: String,
 }
 
@@ -102,14 +117,6 @@ struct MachineKey {
 struct SessionAnswer {
     token: String,
     expires_at_ms: i64,
-}
-
-/// `POST /api/v2/auth/pairings`: the code to approve on the machine itself.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PairingRequest {
-    pub code: String,
-    machine: MachineKey,
 }
 
 fn now_ms() -> i64 {
@@ -121,24 +128,37 @@ pub struct MachineClient {
     http: reqwest::Client,
     identity: Arc<ClientIdentity>,
     machine: KnownMachine,
+    cloud: Arc<Cloud>,
     session: tokio::sync::Mutex<Option<Session>>,
 }
 
 impl MachineClient {
-    /// `base`: the daemon's origin (`http://127.0.0.1:3000`, a tunnel, or a direct `https://` address); `http`
-    /// carries the connection's TLS pin, if any.
-    pub fn new(base: impl Into<String>, http: reqwest::Client, identity: Arc<ClientIdentity>, machine: KnownMachine) -> MachineClient {
+    /// `base`: the daemon's origin (a direct `https://` address, or a tunnel); `http` carries the connection's TLS pin,
+    /// if any; `cloud` grants this app access.
+    pub fn new(
+        base: impl Into<String>,
+        http: reqwest::Client,
+        identity: Arc<ClientIdentity>,
+        machine: KnownMachine,
+        cloud: Arc<Cloud>,
+    ) -> MachineClient {
         MachineClient {
             base: base.into().trim_end_matches('/').to_owned(),
             http,
             identity,
             machine,
+            cloud,
             session: tokio::sync::Mutex::new(None),
         }
     }
 
     pub fn base(&self) -> &str {
         &self.base
+    }
+
+    /// The HTTP client the connection goes through (with its pin).
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
     }
 
     pub fn machine(&self) -> &KnownMachine {
@@ -173,48 +193,50 @@ impl MachineClient {
         response.json().await.map_err(Into::into)
     }
 
-    /// Signs in with this app's key; `NotTrusted` when the machine doesn't know it.
+    /// Opens a session with this app's key and the account's grant for it; `Refused` when the machine admits none.
     pub async fn sign_in(&self) -> Result<(), ClientError> {
-        let challenge: Challenge = match self
-            .post_public("/api/v2/auth/challenge", json!({ "clientId": self.identity.client_id }))
-            .await
-        {
-            Err(ClientError::Api { status: 403, .. }) => return Err(ClientError::NotTrusted),
-            other => other?,
-        };
-        if challenge.machine.public_key != self.machine.public_key || challenge.machine.fingerprint != self.machine.fingerprint {
-            return Err(ClientError::WrongMachine);
+        let mut fresh = false;
+        loop {
+            let challenge: Challenge = match self
+                .post_public("/api/v2/auth/challenge", json!({ "clientId": self.identity.client_id }))
+                .await
+            {
+                Err(ClientError::Api { status: 403, code, .. }) => return Err(ClientError::Refused(code)),
+                other => other?,
+            };
+            if challenge.machine.fingerprint != self.machine.fingerprint {
+                return Err(ClientError::WrongMachine);
+            }
+            let grant = self.cloud.grant(fresh).await.map_err(ClientError::Grant)?;
+            let signature = self.identity.sign(&client_auth_message(
+                &self.machine.fingerprint,
+                &self.identity.client_id,
+                &challenge.nonce,
+            ));
+            let answer: SessionAnswer = match self
+                .post_public(
+                    "/api/v2/auth/session",
+                    json!({ "clientId": self.identity.client_id, "nonce": challenge.nonce, "signature": signature, "grant": grant }),
+                )
+                .await
+            {
+                // A grant the machine doesn't take (it expired early by the machine's clock, or the account's keys
+                // changed): a new one, once.
+                Err(ClientError::Api { code, .. }) if !fresh && (code == "grant_expired" || code == "grant_invalid") => {
+                    fresh = true;
+                    continue;
+                }
+                Err(ClientError::Api {
+                    status: 401 | 403, code, ..
+                }) => return Err(ClientError::Refused(code)),
+                other => other?,
+            };
+            *self.session.lock().await = Some(Session {
+                token: answer.token,
+                expires_at_ms: answer.expires_at_ms,
+            });
+            return Ok(());
         }
-        let signature = self.identity.sign(&client_auth_message(
-            &self.machine.fingerprint,
-            &self.identity.client_id,
-            &challenge.nonce,
-        ));
-        let answer: SessionAnswer = self
-            .post_public(
-                "/api/v2/auth/session",
-                json!({ "clientId": self.identity.client_id, "nonce": challenge.nonce, "signature": signature }),
-            )
-            .await?;
-        *self.session.lock().await = Some(Session {
-            token: answer.token,
-            expires_at_ms: answer.expires_at_ms,
-        });
-        Ok(())
-    }
-
-    /// Asks the machine to pair this app's key; the returned code is approved on the machine (`cotta clients approve`).
-    pub async fn request_pairing(&self, name: &str) -> Result<PairingRequest, ClientError> {
-        let request: PairingRequest = self
-            .post_public(
-                "/api/v2/auth/pairings",
-                json!({ "publicKey": self.identity.public_key, "name": name }),
-            )
-            .await?;
-        if request.machine.public_key != self.machine.public_key {
-            return Err(ClientError::WrongMachine);
-        }
-        Ok(request)
     }
 
     async fn token(&self, stale: Option<&str>) -> Result<String, ClientError> {
@@ -250,16 +272,26 @@ impl MachineClient {
                 request = request.json(body);
             }
             let response = request.send().await?;
-            if response.status() == StatusCode::UNAUTHORIZED && stale.is_none() {
-                stale = Some(token);
-                continue;
-            }
             if !response.status().is_success() {
-                return Err(Self::error_from(response).await);
+                match Self::refused(Self::error_from(response).await) {
+                    ClientError::Api { status: 401, .. } if stale.is_none() => {
+                        stale = Some(token);
+                        continue;
+                    }
+                    error => return Err(error),
+                }
             }
             return Ok(response);
         }
-        Err(ClientError::NotTrusted)
+        Err(ClientError::Refused("session_expired".to_owned()))
+    }
+
+    /// A request refused because the app lost access to the machine (`access_revoked`): not retried.
+    fn refused(error: ClientError) -> ClientError {
+        match error {
+            ClientError::Api { status: 401, code, .. } if code == "access_revoked" => ClientError::Refused(code),
+            other => other,
+        }
     }
 
     pub async fn call<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<Value>) -> Result<T, ClientError> {
@@ -294,12 +326,14 @@ impl MachineClient {
                 request = request.header("Last-Event-ID", id);
             }
             let response = request.send().await?;
-            if response.status() == StatusCode::UNAUTHORIZED && stale.is_none() {
-                stale = Some(token);
-                continue;
-            }
             if !response.status().is_success() {
-                return Err(Self::error_from(response).await);
+                match Self::refused(Self::error_from(response).await) {
+                    ClientError::Api { status: 401, .. } if stale.is_none() => {
+                        stale = Some(token);
+                        continue;
+                    }
+                    error => return Err(error),
+                }
             }
             let mut parser = SseParser::default();
             return Ok(response.bytes_stream().flat_map(move |chunk| {
@@ -464,4 +498,179 @@ pub fn encode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes())
         .collect::<String>()
         .replace('+', "%20")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::cloud::tests::Memory;
+
+    type Handler = Arc<dyn Fn(&str, &str, Value) -> (u16, Value) + Send + Sync>;
+
+    /// A stand-in server: each request (method and path, its headers, its JSON body) answered by `handler`.
+    async fn serve(handler: Handler) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    let (head, body) = loop {
+                        let n = stream.read(&mut buffer).await.unwrap();
+                        request.extend_from_slice(&buffer[..n]);
+                        let text = String::from_utf8_lossy(&request).into_owned();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let length = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse().unwrap())
+                                })
+                                .unwrap_or(0usize);
+                            if body.len() >= length || n == 0 {
+                                break (head.to_owned(), body.to_owned());
+                            }
+                        }
+                    };
+                    // "GET /path HTTP/1.1" → "GET /path"
+                    let line = head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.rsplit_once(' '))
+                        .map(|(line, _)| line.to_owned())
+                        .unwrap_or_default();
+                    let (status, answer) = handler(&line, &head, serde_json::from_str(&body).unwrap_or(Value::Null));
+                    let answer = answer.to_string();
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                                answer.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        url
+    }
+
+    fn error(code: &str) -> Value {
+        json!({ "error": { "code": code, "message": code } })
+    }
+
+    #[tokio::test]
+    async fn signs_in_with_the_account_grant() {
+        let identity = Arc::new(ClientIdentity::generate());
+        let grants = Arc::new(Mutex::new(0));
+        let cloud_url = {
+            let (grants, public_key) = (grants.clone(), identity.public_key.clone());
+            serve(Arc::new(move |line, head, body| {
+                assert_eq!(line, "POST /v1/auth/apps/grant");
+                assert!(head.contains("Bearer tok") || head.contains("bearer tok"));
+                assert_eq!(body["clientPublicKey"], public_key.as_str());
+                let mut n = grants.lock().unwrap();
+                *n += 1;
+                (200, json!({ "grant": format!("g{n}"), "expiresAtMs": now_ms() + 12 * 3600 * 1000 }))
+            }))
+            .await
+        };
+        let stored = json!({ "token": "tok", "githubLogin": "octo" }).to_string().into_bytes();
+        let cloud = Cloud::new(
+            cloud_url,
+            Box::new(Memory(Mutex::new(Some(stored)))),
+            "test".into(),
+            identity.client_id.clone(),
+            identity.public_key.clone(),
+            Arc::new(|_| {}),
+        );
+        // The daemon: takes only the second grant (the first "expired" by its clock), then expires the first session
+        // once, then the app is revoked.
+        let sessions = Arc::new(Mutex::new(0));
+        let daemon_url = {
+            let (sessions, client_id) = (sessions.clone(), identity.client_id.clone());
+            serve(Arc::new(move |line, head, body| match line {
+                "POST /api/v2/auth/challenge" => {
+                    assert_eq!(body["clientId"], client_id.as_str());
+                    (
+                        200,
+                        json!({ "nonce": "n1", "expiresAtMs": 0, "machine": { "publicKey": "mk", "fingerprint": "SHA256:m" } }),
+                    )
+                }
+                "POST /api/v2/auth/session" => {
+                    assert_eq!(body["nonce"], "n1");
+                    assert!(body["signature"].as_str().is_some_and(|s| !s.is_empty()));
+                    if body["grant"] == "g1" {
+                        return (401, error("grant_expired"));
+                    }
+                    assert_eq!(body["grant"], "g2");
+                    let mut n = sessions.lock().unwrap();
+                    *n += 1;
+                    (200, json!({ "token": format!("token-{n}"), "expiresAtMs": now_ms() + 3600 * 1000 }))
+                }
+                "GET /api/v2/machine/settings" if head.contains("Bearer token-1") => (401, error("session_expired")),
+                "GET /api/v2/machine/settings" => (200, json!({ "ok": true })),
+                "GET /api/v2/machine/info" => (401, error("access_revoked")),
+                other => panic!("unexpected {other}"),
+            }))
+            .await
+        };
+        let client = MachineClient::new(
+            daemon_url,
+            reqwest::Client::new(),
+            identity,
+            KnownMachine {
+                fingerprint: "SHA256:m".into(),
+            },
+            cloud,
+        );
+        let settings: Value = client.get("/api/v2/machine/settings").await.unwrap();
+        assert_eq!(settings, json!({ "ok": true }));
+        assert_eq!(*sessions.lock().unwrap(), 2);
+        assert_eq!(*grants.lock().unwrap(), 2);
+        let revoked = client.get::<Value>("/api/v2/machine/info").await.unwrap_err();
+        assert!(
+            matches!(&revoked, ClientError::Refused(code) if code == "access_revoked"),
+            "{revoked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_another_machine() {
+        let identity = Arc::new(ClientIdentity::generate());
+        let daemon_url = serve(Arc::new(|_, _, _| {
+            (
+                200,
+                json!({ "nonce": "n1", "expiresAtMs": 0, "machine": { "publicKey": "mk", "fingerprint": "SHA256:other" } }),
+            )
+        }))
+        .await;
+        let cloud = Cloud::new(
+            "http://127.0.0.1:9".into(),
+            Box::new(Memory(Mutex::new(None))),
+            "test".into(),
+            identity.client_id.clone(),
+            identity.public_key.clone(),
+            Arc::new(|_| {}),
+        );
+        let client = MachineClient::new(
+            daemon_url,
+            reqwest::Client::new(),
+            identity,
+            KnownMachine {
+                fingerprint: "SHA256:m".into(),
+            },
+            cloud,
+        );
+        assert!(matches!(client.sign_in().await, Err(ClientError::WrongMachine)));
+    }
 }

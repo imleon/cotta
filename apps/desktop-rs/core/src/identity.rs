@@ -1,5 +1,5 @@
-//! This app's key, the client half of the SSH-like trust model: a machine keeps the public key as a trusted client,
-//! and the app proves it holds the private key by signing a challenge. The key is kept in the Keychain (a 0600 file
+//! This app's key: the account grants it access to the account's machines, and the app proves to a machine that it
+//! holds the private key by signing a challenge. The key is kept in the Keychain (a 0600 file
 //! in development builds, which have no stable code signature for the Keychain to trust).
 use std::path::PathBuf;
 

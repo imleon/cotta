@@ -1,7 +1,8 @@
 //! TLS to a machine reached directly: its daemon has a self-signed certificate, so trust is the certificate itself,
-//! pinned by its SHA-256 fingerprint when the app paired. The check runs in the handshake, before any request byte is
-//! sent, so a token never reaches another machine. No session resumption: every connection shows its certificate.
-use std::sync::{Arc, Mutex};
+//! pinned by its SHA-256 fingerprint, as the machine reported it (to `cotta status` on this Mac, or to the account). The
+//! check runs in the handshake, before any request byte is sent, so a token never reaches another machine. No session
+//! resumption: every connection shows its certificate.
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -19,23 +20,9 @@ pub fn fingerprint(der: &[u8]) -> String {
     format!("sha256:{hex}")
 }
 
-/// Whether an error (or its causes) is a pinned connection meeting another certificate.
-pub fn certificate_mismatch(error: &(dyn std::error::Error + 'static)) -> bool {
-    let mut current = Some(error);
-    while let Some(e) = current {
-        if e.to_string().contains(MISMATCH) {
-            return true;
-        }
-        current = e.source();
-    }
-    false
-}
-
 #[derive(Debug)]
 struct Pin {
-    /// None: accept any certificate and only note it (to learn it before pairing).
-    expected: Option<String>,
-    seen: Arc<Mutex<Option<String>>>,
+    expected: String,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
@@ -124,11 +111,10 @@ impl ServerCertVerifier for Pin {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         let seen = fingerprint(end_entity.as_ref());
-        *self.seen.lock().unwrap() = Some(seen.clone());
-        match &self.expected {
-            Some(expected) if *expected != seen => Err(rustls::Error::General(format!("{MISMATCH}: {seen}"))),
-            _ => Ok(ServerCertVerified::assertion()),
+        if self.expected != seen {
+            return Err(rustls::Error::General(format!("{MISMATCH}: {seen}")));
         }
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -154,7 +140,9 @@ impl ServerCertVerifier for Pin {
     }
 }
 
-fn client(expected: Option<String>, seen: Arc<Mutex<Option<String>>>) -> reqwest::Client {
+/// An HTTP client that talks only to the certificate `fingerprint`.
+pub fn pinned(fingerprint: &str) -> reqwest::Client {
+    let expected = fingerprint.to_owned();
     // ring, like the rest of the app's TLS (reqwest's rustls); post-quantum key exchange would need aws-lc.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -162,7 +150,7 @@ fn client(expected: Option<String>, seen: Arc<Mutex<Option<String>>>) -> reqwest
         .with_safe_default_protocol_versions()
         .expect("TLS versions")
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pin { expected, seen, provider }))
+        .with_custom_certificate_verifier(Arc::new(Pin { expected, provider }))
         .with_no_client_auth();
     config.resumption = rustls::client::Resumption::disabled();
     reqwest::Client::builder()
@@ -171,28 +159,6 @@ fn client(expected: Option<String>, seen: Arc<Mutex<Option<String>>>) -> reqwest
         .connect_timeout(Duration::from_secs(8))
         .build()
         .expect("http client")
-}
-
-/// An HTTP client that talks only to the certificate `fingerprint`.
-pub fn pinned(fingerprint: &str) -> reqwest::Client {
-    client(Some(fingerprint.to_owned()), Arc::default())
-}
-
-/// The fingerprint of the certificate at `origin` (`https://host:port`), trusting nothing there.
-pub async fn peer_fingerprint(origin: &str) -> Result<String, String> {
-    let seen: Arc<Mutex<Option<String>>> = Arc::default();
-    let http = client(None, seen.clone());
-    let result = http
-        .get(format!("{origin}/api/v2/machine/health"))
-        .timeout(Duration::from_secs(4))
-        .send()
-        .await;
-    let fingerprint = seen.lock().unwrap().clone();
-    match (fingerprint, result) {
-        (Some(fingerprint), _) => Ok(fingerprint),
-        (None, Err(error)) => Err(error.to_string()),
-        (None, Ok(_)) => Err("no certificate".to_owned()),
-    }
 }
 
 #[cfg(test)]

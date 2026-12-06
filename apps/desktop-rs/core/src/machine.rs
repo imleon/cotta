@@ -1,5 +1,5 @@
-//! One machine's connection, from installed to connected: the daemon on this Mac (or a development checkout's), or
-//! one reached over SSH through a tunnel. It runs as a task on the core's runtime; the app sends actions and watches
+//! One machine's connection, from installed to connected: the daemon on this Mac (or a development checkout's), over
+//! its loopback TLS listener, or one reached over SSH through a tunnel. It runs as a task on the core's runtime; the app sends actions and watches
 //! its state.
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,7 +30,7 @@ pub(crate) const RESET_RECORD: &str = "mv ~/.cotta/identity/machine.json ~/.cott
 
 /// How the app reaches the machine.
 pub enum Via {
-    /// The daemon on this Mac, at the address it reports.
+    /// The daemon on this Mac, at its loopback address, pinned to the certificate `cotta status` reports.
     Local,
     /// Over SSH: commands run through `ssh`, and the API through a forwarded port.
     Ssh(Ssh),
@@ -49,12 +49,11 @@ pub struct MachineOptions {
     pub release: Option<String>,
     /// The name the machine registers with; none lets the daemon use its host name.
     pub register_name: Option<String>,
-    /// How this app is named on the machine ("Cotta on <host>").
-    pub client_name: String,
     pub open_url: Arc<dyn Fn(String) + Send + Sync>,
     /// The Cotta account the app signs in to: nothing is connected while signed out, the machine is registered to it
-    /// (approved by the app, without the browser), and one on another account isn't used. None: no account needed.
-    pub account: Option<Arc<Cloud>>,
+    /// (approved by the app, without the browser), its grant opens the machine's sessions, and one on another account
+    /// isn't used.
+    pub account: Arc<Cloud>,
 }
 
 /// One machine's connection, as the app holds it.
@@ -127,6 +126,8 @@ struct Machine {
     tunnel_port: Option<u16>,
     /// The daemon's version, as `cotta status` last reported it.
     daemon_version: Option<String>,
+    /// This Mac: the client pinned to the daemon's certificate, and that certificate.
+    pinned: Option<(String, reqwest::Client)>,
 }
 
 pub fn spawn_machine(runtime: &tokio::runtime::Handle, identity: Arc<ClientIdentity>, options: MachineOptions) -> MachineHandle {
@@ -148,6 +149,7 @@ pub fn spawn_machine(runtime: &tokio::runtime::Handle, identity: Arc<ClientIdent
         tunnel: None,
         tunnel_port: None,
         daemon_version: None,
+        pinned: None,
     };
     runtime.spawn(machine.run());
     MachineHandle {
@@ -206,8 +208,8 @@ impl Machine {
                         Wake::Action(None) => return,
                         Wake::TunnelClosed(message) => self.lost(message),
                         Wake::Probe => {
-                            let health = self
-                                .http
+                            let health = client
+                                .http()
                                 .get(format!("{}/api/v2/machine/health", client.base()))
                                 .timeout(PROBE_TIMEOUT)
                                 .send()
@@ -259,7 +261,6 @@ impl Machine {
                 Next::Stop
             }
             MachineAction::Retry => Next::Advance,
-            MachineAction::NewCode => Next::Wait,
             MachineAction::TrustHost => {
                 if let (Via::Ssh(ssh), Some(entries)) = (&self.options.via, self.pending_hosts.take())
                     && let Err(error) = ssh.trust(&entries)
@@ -412,7 +413,7 @@ impl Machine {
             return;
         }
         let account = self.options.account.clone();
-        if account.as_ref().is_some_and(|a| !a.signed_in()) {
+        if !account.signed_in() {
             return;
         }
         self.set(MachineState::Registering {
@@ -429,11 +430,8 @@ impl Machine {
             self.options.label.clone(),
         );
         self.registration = Some(tokio::spawn(async move {
-            let cloud_url = account.as_ref().map(|a| a.url().to_owned());
-            let mut args = vec!["register"];
-            if let Some(url) = &cloud_url {
-                args.extend(["--cloud", url]);
-            }
+            let cloud_url = account.url().to_owned();
+            let mut args = vec!["register", "--cloud", &cloud_url];
             if let Some(name) = &name {
                 args.extend(["--name", name]);
             }
@@ -457,19 +455,16 @@ impl Machine {
                         user_code: user_code.clone(),
                         verification_url: Some(url.to_owned()),
                     });
-                    match (&account, user_code) {
-                        (Some(_), Some(user_code)) => {
+                    match user_code {
+                        Some(user_code) => {
                             let _ = code_tx.send(user_code);
                         }
-                        _ => open(url.to_owned()),
+                        None => open(url.to_owned()),
                     }
                 }
             });
-            // With an account the app approves the code itself; a refusal ends the command (it would wait for nothing).
+            // The app approves the code itself; a refusal ends the command (it would wait for nothing).
             let approve = async {
-                let Some(account) = &account else {
-                    return std::future::pending().await;
-                };
                 let Some(user_code) = code_rx.recv().await else {
                     return std::future::pending().await;
                 };
@@ -530,7 +525,7 @@ impl Machine {
                 let unregistered = matches!(state, MachineState::Unregistered { .. });
                 self.set(state);
                 // Signed in, registering needs nothing from the user.
-                if unregistered && self.options.account.is_some() {
+                if unregistered {
                     self.register(false);
                 }
             }
@@ -539,9 +534,9 @@ impl Machine {
         }
     }
 
-    /// Works out the current step, taking the automatic ones (updating, pairing, signing in).
+    /// Works out the current step, taking the automatic ones (updating, signing in).
     async fn connect(&mut self) -> Result<MachineState, String> {
-        if self.options.account.as_ref().is_some_and(|a| !a.signed_in()) {
+        if !self.options.account.signed_in() {
             self.tunnel = None;
             return Ok(MachineState::SignedOut);
         }
@@ -589,9 +584,7 @@ impl Machine {
             });
         };
         // Not known while the account can't be reached: the machine is used as before.
-        if let Some(account) = &self.options.account
-            && account.owns(&machine_id).await == Some(false)
-        {
+        if self.options.account.owns(&machine_id).await == Some(false) {
             return Ok(MachineState::NotOnAccount {
                 machine_id,
                 fingerprint: status.machine.fingerprint,
@@ -615,26 +608,35 @@ impl Machine {
         if compare_versions(&status.version, MIN_DAEMON).is_lt() {
             return Err(too_old(&self.options.label, &status.version));
         }
-        let url = self.address(&status).await?;
+        let (url, http) = self.address(&status).await?;
         let machine = KnownMachine {
             fingerprint: status.machine.fingerprint.clone(),
-            public_key: status.machine.public_key.clone(),
         };
-        let client = Arc::new(MachineClient::new(url, self.http.clone(), self.identity.clone(), machine));
+        let client = Arc::new(MachineClient::new(
+            url,
+            http,
+            self.identity.clone(),
+            machine,
+            self.options.account.clone(),
+        ));
         match client.sign_in().await {
             Ok(()) => {}
-            Err(ClientError::NotTrusted) => {
-                self.set(MachineState::Pairing);
-                self.pair(&client).await?;
-                client
-                    .sign_in()
-                    .await
-                    .map_err(|e| format!("Signing in to the daemon failed: {e}"))?;
+            // Its record went with the account's heartbeat answer (the machine was removed there) after `status` ran.
+            Err(ClientError::Refused(code)) if code == "machine_not_registered" => {
+                return Ok(MachineState::Unregistered {
+                    fingerprint: status.machine.fingerprint,
+                });
+            }
+            Err(ClientError::Refused(code)) if code == "wrong_account" => {
+                return Ok(MachineState::NotOnAccount {
+                    machine_id,
+                    fingerprint: status.machine.fingerprint,
+                });
             }
             Err(ClientError::Api { status: 404, .. }) => {
                 return Err(too_old(&self.options.label, &status.version));
             }
-            Err(error) => return Err(format!("Signing in to the daemon failed: {error}")),
+            Err(error) => return Err(format!("Signing in to the daemon on {} failed: {error}", self.options.label)),
         }
         Ok(MachineState::Ready {
             client,
@@ -643,11 +645,30 @@ impl Machine {
         })
     }
 
-    /// Where the app reaches the daemon: the address it reports, or a tunnel to it.
-    async fn address(&mut self, status: &DaemonStatus) -> Result<String, String> {
+    /// Where the app reaches the daemon, and the HTTP client for it: on this Mac its loopback TLS listener, pinned to
+    /// the certificate it reports (`cotta status` ran here: the trusted source); over SSH a tunnel to it.
+    async fn address(&mut self, status: &DaemonStatus) -> Result<(String, reqwest::Client), String> {
         let url = status.url.clone().unwrap_or_default();
         let Via::Ssh(ssh) = &self.options.via else {
-            return Ok(url);
+            let direct = status
+                .direct
+                .as_ref()
+                .ok_or_else(|| too_old(&self.options.label, &status.version))?;
+            let loopback = direct.loopback_url.clone().ok_or_else(|| {
+                format!(
+                    "The Cotta daemon on {} isn't listening on its loopback address.",
+                    self.options.label
+                )
+            })?;
+            let http = match &self.pinned {
+                Some((fingerprint, http)) if *fingerprint == direct.certificate_fingerprint => http.clone(),
+                _ => {
+                    let http = crate::pin::pinned(&direct.certificate_fingerprint);
+                    self.pinned = Some((direct.certificate_fingerprint.clone(), http.clone()));
+                    http
+                }
+            };
+            return Ok((loopback, http));
         };
         let port = url::Url::parse(&url)
             .ok()
@@ -657,27 +678,14 @@ impl Machine {
             && *remote == port
             && tunnel.alive()
         {
-            return Ok(tunnel.url());
+            return Ok((tunnel.url(), self.http.clone()));
         }
         self.tunnel = None;
         let tunnel = ssh.tunnel(port, self.tunnel_port).await?;
         let address = tunnel.url();
         self.tunnel_port = Some(tunnel.port);
         self.tunnel = Some((tunnel, port));
-        Ok(address)
-    }
-
-    /// Pairs this app's key, approved on the machine itself (`cotta clients approve`, the trusted path).
-    async fn pair(&self, client: &MachineClient) -> Result<(), String> {
-        let request = client
-            .request_pairing(&self.options.client_name)
-            .await
-            .map_err(|e| format!("The daemon did not accept pairing: {e}"))?;
-        let approved = self.options.cli.run(&["clients", "approve", &request.code, "--yes"]).await;
-        if !approved.ok() {
-            return Err(format!("Approving this app on the daemon failed: {}", approved.last_line()));
-        }
-        Ok(())
+        Ok((address, self.http.clone()))
     }
 
     /// Installs `release` and restarts the daemon on it, then waits for the new one to answer. A failure leaves the
@@ -715,9 +723,11 @@ impl Machine {
     }
 }
 
-/// The oldest daemon this app talks to (the first with Machine API v2).
+/// The daemon is older than this app talks to.
 fn too_old(label: &str, version: &str) -> String {
-    format!("The Cotta daemon on {label} ({version}) is too old for this app. Update it to {MIN_DAEMON} or later.")
+    format!("The Cotta daemon on {label} ({version}) is too old for this app. Update it to this app's release.")
 }
 
+/// The first with Machine API v2; the account's access grants came after it, without a version of their own yet (a
+/// daemon without them doesn't report its loopback address).
 pub const MIN_DAEMON: &str = "0.2.0-alpha.22";

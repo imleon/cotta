@@ -54,6 +54,17 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub pid: Option<i64>,
     pub machine: StatusMachine,
+    /// Direct connections; none from a daemon before the account's access grants.
+    #[serde(default)]
+    pub direct: Option<StatusDirect>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusDirect {
+    /// Where the app on the same machine connects (`https://127.0.0.1:<port>`), while the daemon listens there.
+    pub loopback_url: Option<String>,
+    pub certificate_fingerprint: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]

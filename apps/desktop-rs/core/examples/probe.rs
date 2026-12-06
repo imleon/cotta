@@ -17,6 +17,15 @@ fn main() {
     let cli = std::env::var_os("COTTA_DESKTOP_CLI")
         .map(Into::into)
         .unwrap_or_else(cotta_core::paths::installed_cli);
+    // The app's own sign-in to the account (sign in with the app first): its grant opens the daemon's sessions.
+    let cloud = cotta_core::cloud::Cloud::new(
+        cotta_core::cloud::cloud_url(),
+        cotta_core::identity::store_for("cloud-token"),
+        "Cotta (probe)".into(),
+        identity.client_id.clone(),
+        identity.public_key.clone(),
+        Arc::new(|url| println!("open {url}")),
+    );
     let machine = spawn_machine(
         runtime.handle(),
         identity,
@@ -28,9 +37,8 @@ fn main() {
             start_args: vec!["start".into()],
             release: None,
             register_name: None,
-            client_name: "Cotta (probe)".into(),
             open_url: Arc::new(|url| println!("open {url}")),
-            account: None,
+            account: cloud,
         },
     );
     runtime.block_on(async move {

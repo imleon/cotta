@@ -1,5 +1,5 @@
-//! Where this app keeps its data. A development build keeps its own (its own key, its own pairings), so it never
-//! takes over what the installed app paired.
+//! Where this app keeps its data. A development build keeps its own (its own key, its own sign-in), so it never
+//! takes over the installed app's.
 use std::path::PathBuf;
 
 /// The bundle id; also names the data folder and the Keychain item. Electron kept its data in `Cotta`: this app

@@ -9,7 +9,7 @@ use cotta_core::api::{
 };
 use cotta_core::client::MachineClient;
 use cotta_core::cloud::CloudState;
-use cotta_core::directory::{AccountMachine, MachineEntry, MachineKind};
+use cotta_core::directory::{MachineEntry, MachineKind};
 use cotta_core::machine::MachineHandle;
 use cotta_core::state::{MachineAction, MachineState};
 use cotta_core::timeline::{Change, SessionTimeline, block_id};
@@ -33,7 +33,7 @@ pub struct Machine {
     pub id: String,
     pub kind: MachineKind,
     pub label: String,
-    /// A direct machine's address, with the network interface it listens on when known.
+    /// A direct machine's address last connected at, with the network interface it is on when known.
     pub address: Option<String>,
     /// Whether Claude Code is installed there, once the connected machine said (None: not known yet).
     pub claude: Option<cotta_core::api::ClaudeCliStatusV2>,
@@ -109,8 +109,6 @@ pub enum SideRow {
     New(usize, usize),
     Session(usize, usize, usize),
     More(usize, usize),
-    /// A machine on the account that this app hasn't paired.
-    Account(usize),
 }
 
 /// What the main pane shows for the selected session. A load answer for an older `attempt` changes nothing.
@@ -204,15 +202,13 @@ pub enum FullResult {
 /// The Add machine dialog: over SSH, or directly by address.
 /// A machine waiting for its removal from the account to be confirmed, and then done.
 pub struct Removing {
-    /// A machine here (its id), or with `account`, one on the account not connected here (its machine id).
+    /// The machine's id here.
     pub id: String,
-    pub account: bool,
     pub busy: bool,
     pub error: Option<String>,
 }
 
 pub struct AddMachine {
-    pub direct: bool,
     pub destination: TextEdit,
     pub error: Option<String>,
 }
@@ -251,15 +247,8 @@ pub struct App {
     pub adding: Option<AddMachine>,
     /// The machine whose removal waits for confirmation.
     pub removing: Option<Removing>,
-    /// The SSH host typed for the account machine shown, to connect to it.
-    pub account_ssh: TextEdit,
     /// Chosen to set up Cotta on this Mac, which shows This Mac though its daemon isn't installed.
     pub use_this_mac: bool,
-    pub account_error: Option<String>,
-    /// The account's machines this app hasn't paired.
-    pub account: Vec<AccountMachine>,
-    /// The account machine the main pane shows, instead of the current machine.
-    pub account_view: Option<String>,
     pub cloud: CloudState,
     pub update: cotta_core::update::UpdateState,
     /// Subagents opened from the session, innermost last; the main pane shows the last one.
@@ -301,11 +290,7 @@ impl App {
             spare: TextEdit::new(""),
             adding: None,
             removing: None,
-            account_ssh: TextEdit::new(""),
             use_this_mac: false,
-            account_error: None,
-            account: Vec::new(),
-            account_view: None,
             cloud: core_cloud.state.borrow().clone(),
             update: cotta_core::update::UpdateState::Idle,
             subagents: Vec::new(),
@@ -431,40 +416,7 @@ impl App {
                 }
             }
         }
-        rows.extend((0..self.account.len()).map(SideRow::Account));
         self.side_rows = rows;
-    }
-
-    pub fn account_listed(&mut self, machines: Vec<AccountMachine>) {
-        self.account = machines;
-        if self
-            .account_view
-            .as_ref()
-            .is_some_and(|id| !self.account.iter().any(|m| &m.machine_id == id))
-        {
-            self.account_view = None;
-        }
-        self.rebuild_side_rows();
-    }
-
-    pub fn show_account_machine(&mut self, machine_id: String) {
-        self.close_session();
-        self.account_view = Some(machine_id);
-        self.account_ssh = TextEdit::new("");
-        self.account_error = None;
-    }
-
-    /// Pairs an account machine directly at the address it reported.
-    pub fn pair_account_machine(&mut self, address: String) {
-        match self.core.directory.add_direct(&address) {
-            Ok(id) => {
-                let entries = self.core.directory.entries();
-                self.machines_listed(entries);
-                self.focus(id);
-                self.close_session();
-            }
-            Err(error) => self.notice = Some(error),
-        }
     }
 
     /// The account's state changed; signed out, nothing stays open (the machines disconnect).
@@ -480,7 +432,6 @@ impl App {
 
     /// Clears the open session or new session.
     fn close_session(&mut self) {
-        self.account_view = None;
         self.selected = None;
         self.draft = None;
         self.attempt += 1;
@@ -504,7 +455,6 @@ impl App {
 
     /// A machine's row: opens or closes it, and shows its setup while it isn't connected.
     pub fn machine_pressed(&mut self, id: String) {
-        self.account_view = None;
         let ready = self.machine(&id).is_some_and(|m| m.state.ready());
         if let Some(machine) = self.machine_mut(&id) {
             machine.open = !machine.open || !ready;
@@ -518,7 +468,6 @@ impl App {
 
     pub fn select(&mut self, machine: String, session_id: String) {
         self.focus(machine);
-        self.account_view = None;
         if self.selected.as_deref() == Some(session_id.as_str()) && matches!(self.timeline, Timeline::Ready(_)) {
             return;
         }
@@ -1122,7 +1071,6 @@ impl App {
 
     pub fn open_add_machine(&mut self) {
         self.adding = Some(AddMachine {
-            direct: false,
             destination: TextEdit::new(""),
             error: None,
         });
@@ -1131,12 +1079,7 @@ impl App {
     /// Adds the SSH machine typed in the dialog and shows its setup.
     pub fn add_machine(&mut self) {
         let Some(adding) = &mut self.adding else { return };
-        let added = if adding.direct {
-            self.core.directory.add_direct(&adding.destination.text)
-        } else {
-            self.core.directory.add_ssh(&adding.destination.text)
-        };
-        match added {
+        match self.core.directory.add_ssh(&adding.destination.text) {
             Ok(id) => {
                 self.adding = None;
                 let entries = self.core.directory.entries();
@@ -1148,10 +1091,9 @@ impl App {
         }
     }
 
-    pub fn ask_remove(&mut self, id: String, account: bool) {
+    pub fn ask_remove(&mut self, id: String) {
         self.removing = Some(Removing {
             id,
-            account,
             busy: false,
             error: None,
         });
@@ -1165,15 +1107,10 @@ impl App {
         }
         removing.busy = true;
         removing.error = None;
-        let (handle, id) = (self.handle.clone(), removing.id.clone());
+        let handle = self.handle.clone();
         let done = move |result: Result<(), String>| {
             handle.update(move |s, _| match result {
-                Ok(()) => {
-                    if s.account_view.as_deref() == Some(id.as_str()) {
-                        s.account_view = None;
-                    }
-                    s.removing = None;
-                }
+                Ok(()) => s.removing = None,
                 Err(error) => {
                     if let Some(removing) = &mut s.removing {
                         removing.busy = false;
@@ -1182,23 +1119,6 @@ impl App {
                 }
             });
         };
-        if removing.account {
-            self.core.directory.remove_account_machine(&removing.id, done);
-        } else {
-            self.core.directory.remove(&removing.id, done);
-        }
-    }
-
-    /// Connects to the account machine shown over SSH: it is added, and matched to the account once it connects.
-    pub fn connect_account_machine(&mut self) {
-        match self.core.directory.add_ssh(&self.account_ssh.text) {
-            Ok(id) => {
-                let entries = self.core.directory.entries();
-                self.machines_listed(entries);
-                self.focus(id);
-                self.close_session();
-            }
-            Err(error) => self.account_error = Some(error),
-        }
+        self.core.directory.remove(&removing.id, done);
     }
 }

@@ -14,39 +14,82 @@ import { identityDir } from './machine-identity.js'
 import { certificateFingerprint, createSelfSignedCertificate } from './self-signed-certificate.js'
 
 /**
- * Direct connections: a second, TLS-only listener on one network interface of this machine, for clients that cannot
- * reach the daemon over SSH. The user picks the interface by the address they connect to; when that interface's
- * address changes, the listener moves to the new one. It serves only what the account's apps need (see `directGuard`).
+ * Direct connections: TLS listeners for the account's apps, always on loopback (`127.0.0.1`, for the app on this Mac)
+ * and on the network interfaces added with `cotta connect --listen`, all on one port with one certificate (apps pin
+ * it by fingerprint, whatever address they use). Each interface is followed by name: when its address changes, its
+ * listener moves. They serve only what the account's apps need (see `directGuard`).
  */
 
 export const DIRECT_SETTINGS_SCOPE = 'direct'
 const DIRECT_STATUS_SCOPE = 'direct-status'
 export const DEFAULT_DIRECT_PORT = 3443
 const RECONCILE_INTERVAL_MS = 10_000
+export const LOOPBACK_HOST = '127.0.0.1'
 
-const configSchema = z.object({
+const listenerSchema = z.object({
+  interface: z.string().min(1),
+  family: z.enum(['IPv4', 'IPv6']),
+  /** What the user listened on, as typed (an IP or a host name); shown back to them. */
+  address: z.string().min(1),
+  /** When it was added: a removal the account asked for earlier does not take it away. */
+  addedAtMs: z.number().int().nonnegative(),
+})
+export type DirectListenerConfig = z.infer<typeof listenerSchema>
+
+/** The shared port (null until first chosen) and the interfaces listened on besides loopback. */
+export type DirectConfig = { port: number | null; listeners: DirectListenerConfig[] }
+
+const legacyConfigSchema = z.object({
   enabled: z.literal(true),
-  /** What the user connected to, as typed (an IP or a host name); shown back to them. */
   address: z.string().min(1),
   interface: z.string().min(1),
   family: z.enum(['IPv4', 'IPv6']),
   port: z.number().int().min(1).max(65535),
 })
-export type DirectConfig = z.infer<typeof configSchema>
 
-const statusSchema = z.object({ url: z.string().nullable(), error: z.string().nullable(), updatedAtMs: z.number() })
+const listenerStatusSchema = z.object({ interface: z.string().nullable(), url: z.string().nullable(), error: z.string().nullable(), addedAtMs: z.number().nullable() })
+const statusSchema = z.object({ listeners: z.array(listenerStatusSchema), updatedAtMs: z.number() })
+/** Where each listener is, as the running server last reported: `interface` null is loopback. */
 export type DirectStatus = z.infer<typeof statusSchema>
 
 type SettingsStore = { getAll(scope?: string): Record<string, unknown>; setMany(scope: string, settings: Record<string, unknown>): void }
 type Interfaces = () => NodeJS.Dict<NetworkInterfaceInfo[]>
 
-export function readDirectConfig(settings: SettingsStore): DirectConfig | null {
-  const parsed = configSchema.safeParse(settings.getAll(DIRECT_SETTINGS_SCOPE))
-  return parsed.success ? parsed.data : null
+/**
+ * The listening configuration. A machine set up before multi-interface listening has its one interface (and port)
+ * read as the first listener, so updating it over that very connection does not cut it off.
+ */
+export function readDirectConfig(settings: SettingsStore): DirectConfig {
+  const stored = settings.getAll(DIRECT_SETTINGS_SCOPE)
+  const port = z.number().int().min(1).max(65535).safeParse(stored.port)
+  const listeners = z.array(listenerSchema).safeParse(stored.listeners)
+  if (listeners.success) return { port: port.success ? port.data : null, listeners: listeners.data }
+  const legacy = legacyConfigSchema.safeParse(stored)
+  if (legacy.success) return { port: legacy.data.port, listeners: [{ interface: legacy.data.interface, family: legacy.data.family, address: legacy.data.address, addedAtMs: 0 }] }
+  return { port: port.success ? port.data : null, listeners: [] }
 }
 
-export function writeDirectConfig(settings: SettingsStore, config: DirectConfig | null): void {
-  settings.setMany(DIRECT_SETTINGS_SCOPE, config ?? { enabled: undefined, address: undefined, interface: undefined, family: undefined, port: undefined })
+export function writeDirectConfig(settings: SettingsStore, config: DirectConfig): void {
+  settings.setMany(DIRECT_SETTINGS_SCOPE, { port: config.port ?? undefined, listeners: config.listeners, enabled: undefined, address: undefined, interface: undefined, family: undefined })
+}
+
+/** Adds (or renews) a listener on an interface; renewing makes it newer than any removal asked for before. */
+export function addDirectListener(settings: SettingsStore, listener: DirectListenerConfig, port?: number): DirectConfig {
+  const config = readDirectConfig(settings)
+  const next: DirectConfig = {
+    port: port ?? config.port,
+    listeners: [...config.listeners.filter((existing) => !(existing.interface === listener.interface && existing.family === listener.family)), listener],
+  }
+  writeDirectConfig(settings, next)
+  return next
+}
+
+/** Removes the listeners `remove` picks; returns those removed. */
+export function removeDirectListeners(settings: SettingsStore, remove: (listener: DirectListenerConfig) => boolean): DirectListenerConfig[] {
+  const config = readDirectConfig(settings)
+  const removed = config.listeners.filter(remove)
+  if (removed.length) writeDirectConfig(settings, { ...config, listeners: config.listeners.filter((listener) => !remove(listener)) })
+  return removed
 }
 
 export function readDirectStatus(settings: SettingsStore): DirectStatus | null {
@@ -84,7 +127,7 @@ export function localAddresses(interfaces: Interfaces = networkInterfaces): stri
 }
 
 /** The interface's current address of the family the user connected over (its first one, as the system lists them). */
-export function currentInterfaceAddress(config: Pick<DirectConfig, 'interface' | 'family'>, interfaces: Interfaces = networkInterfaces): string | null {
+export function currentInterfaceAddress(config: Pick<DirectListenerConfig, 'interface' | 'family'>, interfaces: Interfaces = networkInterfaces): string | null {
   const infos = interfaces()[config.interface] ?? []
   // A temporary or link-local IPv6 address would change under the client or not route; prefer a stable global one.
   const candidates = infos.filter((info) => info.family === config.family && !(info.family === 'IPv6' && info.address.toLowerCase().startsWith('fe80:')))
@@ -169,14 +212,20 @@ export function directGuard(clientAuthenticator: Pick<ClientAuthenticator, 'chec
   }
 }
 
+/** Where one listener is, for the heartbeat: the account's other apps reach this machine there. */
+export type ListeningAddress = { url: string; certificateFingerprint: string; interface: string; addedAtMs: number }
+
+type Running = { server: Server; host: string; port: number; listener: DirectListenerConfig | null }
+
+const isLoopbackHost = (host: string) => host === LOOPBACK_HOST || host === '::1'
+
 /**
- * Keeps the direct listener in line with the configuration (`cotta connect`, `cotta listen off`) and with the
- * interface's address, checking both every few seconds. Reports where it listens in the `direct-status` settings,
- * which `cotta connect` waits on and the heartbeat reads.
+ * Keeps the direct listeners in line with the configuration (`cotta connect`, removals from the account) and with each
+ * interface's address, checking every few seconds. Reports where they listen in the `direct-status` settings, which
+ * `cotta connect` waits on and `cotta status` shows.
  */
 export class DirectListener {
-  private server: Server | null = null
-  private listening: { host: string; port: number; interface: string } | null = null
+  private readonly running = new Map<string, Running>()
   private timer: NodeJS.Timeout | null = null
   private reconciling: Promise<void> = Promise.resolve()
 
@@ -189,10 +238,12 @@ export class DirectListener {
       intervalMs?: number
       log?: (message: string) => void
       now?: () => number
-      /** Where it listens changed (moved, paused, off). */
+      /** Where it listens changed (added, moved, paused, removed). */
       onChange?: () => void
       /** Each server it starts, before it listens: for what the app's fetch does not serve (terminal WebSockets). */
       onServer?: (server: Server) => void
+      /** Where the loopback listener is; null for none (tests that listen on loopback as an interface). */
+      loopbackHost?: string | null
     },
   ) {}
 
@@ -202,12 +253,34 @@ export class DirectListener {
     this.timer.unref()
   }
 
-  /** Where it listens now, with the certificate clients pin; null when off or the interface has no address. */
-  current(): { url: string; certificateFingerprint: string; interface: string } | null {
-    return this.listening ? { url: directUrl(this.listening.host, this.listening.port), certificateFingerprint: this.options.certificate().fingerprint, interface: this.listening.interface } : null
+  /** Where the account's other apps can reach it now (loopback left out), with the certificate they pin. */
+  current(): ListeningAddress[] {
+    const fingerprint = this.options.certificate().fingerprint
+    return [...this.running.values()].flatMap((entry) =>
+      entry.listener ? [{ url: directUrl(entry.host, entry.port), certificateFingerprint: fingerprint, interface: entry.listener.interface, addedAtMs: entry.listener.addedAtMs }] : [],
+    )
   }
 
-  /** Runs one check now (serialized with any running one); resolves when the listener matches the configuration. */
+  /** The loopback listener's URL, for the app on this machine; null while it does not listen. */
+  loopbackUrl(): string | null {
+    const entry = this.running.get('loopback')
+    return entry ? directUrl(entry.host, entry.port) : null
+  }
+
+  /**
+   * Stops listening on the interfaces the account asked to, each only if added there at or before the request (a later
+   * `cotta connect` there stands). Returns the interfaces removed.
+   */
+  removeListeners(requests: ReadonlyArray<{ interface: string; requestedAtMs: number }>): string[] {
+    const removed = removeDirectListeners(this.options.settings, (listener) => requests.some((request) => request.interface === listener.interface && listener.addedAtMs <= request.requestedAtMs))
+    if (removed.length) {
+      this.log(`Direct connections: stopped listening on ${[...new Set(removed.map((listener) => listener.interface))].join(', ')}, as your Cotta account asked.`)
+      void this.reconcile()
+    }
+    return removed.map((listener) => listener.interface)
+  }
+
+  /** Runs one check now (serialized with any running one); resolves when the listeners match the configuration. */
   reconcile(): Promise<void> {
     this.reconciling = this.reconciling.then(() => this.reconcileOnce()).catch((error) => this.log(`Direct connections: ${error instanceof Error ? error.message : String(error)}`))
     return this.reconciling
@@ -217,48 +290,25 @@ export class DirectListener {
     if (this.timer) clearInterval(this.timer)
     this.timer = null
     await this.reconciling
-    await this.stop()
+    await Promise.all([...this.running.keys()].map((key) => this.stop(key)))
   }
 
   private log(message: string): void {
     ;(this.options.log ?? console.log)(message)
   }
 
-  private report(url: string | null, error: string | null): void {
-    const previous = readDirectStatus(this.options.settings)
-    if (previous && previous.url === url && previous.error === error) return
-    this.options.settings.setMany(DIRECT_STATUS_SCOPE, { url, error, updatedAtMs: (this.options.now ?? Date.now)() })
-    if (previous?.url !== url) this.options.onChange?.()
-  }
-
-  private async stop(): Promise<void> {
-    const server = this.server
-    this.server = null
-    this.listening = null
-    if (!server) return
-    const closed = new Promise<void>((resolve) => server.close(() => resolve()))
+  private async stop(key: string): Promise<void> {
+    const entry = this.running.get(key)
+    this.running.delete(key)
+    if (!entry) return
+    const closed = new Promise<void>((resolve) => entry.server.close(() => resolve()))
     // close() only stops new connections; an App's open event stream would hold it (and a daemon shutdown) forever.
-    server.closeAllConnections()
+    entry.server.closeAllConnections()
     await closed
   }
 
-  private async reconcileOnce(): Promise<void> {
-    const config = readDirectConfig(this.options.settings)
-    if (!config) {
-      if (this.server) this.log('Direct connections are off.')
-      await this.stop()
-      this.report(null, null)
-      return
-    }
-    const host = currentInterfaceAddress(config, this.options.interfaces)
-    if (!host) {
-      if (this.server) this.log(`Direct connections paused: ${config.interface} has no ${config.family} address.`)
-      await this.stop()
-      this.report(null, 'interface_has_no_address')
-      return
-    }
-    if (this.listening?.host === host && this.listening.port === config.port && this.listening.interface === config.interface) return
-    await this.stop()
+  /** Listens on `host:port`; the error code when it cannot. */
+  private async listen(key: string, host: string, port: number, listener: DirectListenerConfig | null): Promise<string | null> {
     const certificate = this.options.certificate()
     const app = this.options.app
     const server = createAdaptorServer({
@@ -270,20 +320,73 @@ export class DirectListener {
     try {
       await new Promise<void>((resolve, reject) => {
         server.once('error', reject)
-        server.listen(config.port, host, () => {
+        server.listen(port, host, () => {
           server.off('error', reject)
           resolve()
         })
       })
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code ?? 'listen_failed'
-      this.log(`Direct connections could not listen on ${directUrl(host, config.port)}: ${code}`)
-      this.report(null, code === 'EADDRINUSE' ? 'port_in_use' : code)
-      return
+      return code === 'EADDRINUSE' ? 'port_in_use' : code
     }
-    this.server = server
-    this.listening = { host, port: config.port, interface: config.interface }
-    this.log(`Direct connections on ${directUrl(host, config.port)} (${config.interface})`)
-    this.report(directUrl(host, config.port), null)
+    const address = server.address()
+    const actual = typeof address === 'object' && address ? address.port : port
+    this.running.set(key, { server, host, port: actual, listener })
+    this.log(`Direct connections on ${directUrl(host, actual)} (${listener?.interface ?? 'loopback'})`)
+    return null
+  }
+
+  private async reconcileOnce(): Promise<void> {
+    const before = JSON.stringify([this.loopbackUrl(), this.current()])
+    let config = readDirectConfig(this.options.settings)
+    const loopbackHost = this.options.loopbackHost === undefined ? LOOPBACK_HOST : this.options.loopbackHost
+    const statuses: DirectStatus['listeners'] = []
+
+    // Loopback first: it settles the port when none was chosen yet (the default, or any free one), and keeps it.
+    let loopbackError: string | null = null
+    const loopback = this.running.get('loopback')
+    if (loopbackHost !== null && (config.port === null || !loopback || loopback.port !== config.port)) {
+      await this.stop('loopback')
+      loopbackError = await this.listen('loopback', loopbackHost, config.port ?? DEFAULT_DIRECT_PORT, null)
+      if (loopbackError === 'port_in_use' && config.port === null) loopbackError = await this.listen('loopback', loopbackHost, 0, null)
+      const chosen = this.running.get('loopback')?.port
+      if (config.port === null && chosen) {
+        config = { ...config, port: chosen }
+        writeDirectConfig(this.options.settings, config)
+      }
+    }
+    if (loopbackHost !== null) statuses.push({ interface: null, url: this.loopbackUrl(), error: loopbackError, addedAtMs: null })
+    const port = config.port ?? DEFAULT_DIRECT_PORT
+
+    const wanted = new Map<string, { host: string; listener: DirectListenerConfig }>()
+    for (const listener of config.listeners) {
+      const key = `${listener.interface}/${listener.family}`
+      const host = currentInterfaceAddress(listener, this.options.interfaces)
+      if (!host) {
+        statuses.push({ interface: listener.interface, url: null, error: 'interface_has_no_address', addedAtMs: listener.addedAtMs })
+        continue
+      }
+      // Loopback always listens; an interface whose address is loopback adds nothing.
+      if (loopbackHost !== null && isLoopbackHost(host)) continue
+      wanted.set(key, { host, listener })
+    }
+    for (const [key, entry] of [...this.running]) {
+      if (key === 'loopback') continue
+      const want = wanted.get(key)
+      if (!want || want.host !== entry.host || entry.port !== port) {
+        if (!want) this.log(`Direct connections: no longer listening on ${entry.listener?.interface ?? key}.`)
+        await this.stop(key)
+      } else entry.listener = want.listener
+    }
+    for (const [key, want] of wanted) {
+      const error = this.running.has(key) ? null : await this.listen(key, want.host, port, want.listener)
+      if (error) this.log(`Direct connections could not listen on ${directUrl(want.host, port)} (${want.listener.interface}): ${error}`)
+      const entry = this.running.get(key)
+      statuses.push({ interface: want.listener.interface, url: entry ? directUrl(entry.host, entry.port) : null, error, addedAtMs: want.listener.addedAtMs })
+    }
+
+    const previous = readDirectStatus(this.options.settings)
+    if (JSON.stringify(previous?.listeners) !== JSON.stringify(statuses)) this.options.settings.setMany(DIRECT_STATUS_SCOPE, { listeners: statuses, updatedAtMs: (this.options.now ?? Date.now)() })
+    if (JSON.stringify([this.loopbackUrl(), this.current()]) !== before) this.options.onChange?.()
   }
 }

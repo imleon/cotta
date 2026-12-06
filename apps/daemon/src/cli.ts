@@ -34,7 +34,8 @@ Commands:
                                                    Register this machine to your Cotta cloud account (--replace: again,
                                                    when the account no longer has it; the old record stays until then)
   connect --listen <address> [--port <port>]       Let your Cotta apps reach this machine directly at <address>
-  listen [status|off]                              Show or stop direct connections
+  connect --remove <address or interface>          Stop listening there
+  listen [status|off]                              Show where direct connections listen, or stop all but loopback
   env [detect|show]                                Detect the PATH the server runs tools with (from your login shell)
   service install|uninstall|status                 Run the server as your login service (LaunchAgent / systemd user unit)
   uninstall [-y|--yes]                             Stop, delete ~/.cotta and the cotta command
@@ -214,16 +215,35 @@ async function statusJson(): Promise<number> {
   return 0
 }
 
-/** Direct connections, for `status --json`: where they listen and the certificate clients pin; null when off. */
-async function directStatus(): Promise<{ address: string; url: string | null; certificateFingerprint: string; error: string | null } | null> {
+/**
+ * Direct connections, for `status --json`: the loopback URL the app on this machine uses, every interface listened on
+ * and the certificate apps pin. The URLs are where the running server last reported listening (null when it does not).
+ */
+async function directStatus(): Promise<{
+  port: number | null
+  loopbackUrl: string | null
+  certificateFingerprint: string
+  listeners: Array<{ interface: string; address: string; addedAtMs: number; url: string | null; error: string | null }>
+}> {
   const [{ createCottaDatabase }, { SqliteSettingsStore }, listener] = await Promise.all([import('./database.js'), import('./settings-store.js'), import('./direct-listener.js')])
   const db = createCottaDatabase(undefined, { cache: false })
   try {
     const settings = new SqliteSettingsStore(db)
     const config = listener.readDirectConfig(settings)
-    if (!config) return null
-    const status = listener.readDirectStatus(settings)
-    return { address: config.address, url: status?.url ?? null, certificateFingerprint: listener.loadOrCreateDirectCertificate().fingerprint, error: status?.error ?? null }
+    const statuses = listener.readDirectStatus(settings)?.listeners ?? []
+    const status = (name: string | null) => statuses.find((candidate) => candidate.interface === name)
+    return {
+      port: config.port,
+      loopbackUrl: status(null)?.url ?? null,
+      certificateFingerprint: listener.loadOrCreateDirectCertificate().fingerprint,
+      listeners: config.listeners.map((entry) => ({
+        interface: entry.interface,
+        address: entry.address,
+        addedAtMs: entry.addedAtMs,
+        url: status(entry.interface)?.url ?? null,
+        error: status(entry.interface)?.error ?? null,
+      })),
+    }
   } finally {
     db.close()
   }
@@ -334,6 +354,7 @@ export async function main(argv: string[]): Promise<number> {
       name: { type: 'string' },
       replace: { type: 'boolean' },
       listen: { type: 'string' },
+      remove: { type: 'string' },
       port: { type: 'string' },
       json: { type: 'boolean' },
       version: { type: 'boolean', short: 'v' },
@@ -376,7 +397,10 @@ export async function main(argv: string[]): Promise<number> {
       })
     }
     case 'connect':
-      return (await import('./cli-direct.js')).connectCommand({ listen: values.listen, port: values.port }, { log: console.log, error: console.error, sleep, running: () => runningServer() !== null })
+      return (await import('./cli-direct.js')).connectCommand(
+        { listen: values.listen, remove: values.remove, port: values.port },
+        { log: console.log, error: console.error, sleep, running: () => runningServer() !== null },
+      )
     case 'listen':
       return (await import('./cli-direct.js')).listenCommand(positionals.slice(1), { log: console.log, error: console.error })
     case 'env':

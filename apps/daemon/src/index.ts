@@ -244,14 +244,11 @@ export async function runServer(): Promise<boolean> {
     auth,
     claudeCli: claudeCliReadiness,
   })
-  // Direct connections (`cotta connect`): a TLS listener on the interface the user connects to, reported in heartbeats.
+  // Direct connections: TLS listeners on loopback and the interfaces added with `cotta connect`, reported in heartbeats.
   const terminalSockets = (server: Pick<import('node:http').Server, 'on'>) =>
     attachTerminalWebSocket({ server, registry: core.terminalRegistry, trustedClient: auth.trustedClient, watchClient: auth.watchClient })
   const directListener = new DirectListener({ app, settings: core.settingsStore, certificate: directCertificate, onChange: () => core.directAddressesChanged(), onServer: terminalSockets })
-  core.setDirectAddresses(() => {
-    const current = directListener.current()
-    return current ? [current] : []
-  })
+  core.setDirect({ addresses: () => directListener.current(), removeListeners: (requests) => void directListener.removeListeners(requests) })
   directListener.start()
   const rememberedPort = Number(core.settingsStore.getAll(SERVER_SETTINGS_SCOPE).port)
   if (explicitPort === null && Number.isInteger(rememberedPort) && rememberedPort > 0) port = rememberedPort

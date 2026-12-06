@@ -2,7 +2,7 @@ import { removeStaleShimLogs } from './claude-cli/shim-child.js'
 import { createClaudeCodeApi, projectIdFromPath, projectPathFromId } from './claude-code-api.js'
 import { createClaudeSessionRegistry } from './claude-session-registry.js'
 import { ClientAuthenticator } from './client-auth.js'
-import { accountTrust, type DirectAddress, machineRecordReader, startCloudHeartbeat } from './cloud-registration.js'
+import { accountTrust, type DirectAddress, type ListenerRemovals, machineRecordReader, startCloudHeartbeat } from './cloud-registration.js'
 import { assertNoLegacyDatabase, cottaVersion } from './cotta-home.js'
 import { createCottaDatabase } from './database.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
@@ -190,6 +190,7 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
   const clientAuthenticator = new ClientAuthenticator(() => accountTrust(machineRecord()), machineIdentity)
   // Where the direct listener is reachable; the host sets it once it runs the listener (see runServer).
   let directAddresses: () => DirectAddress[] = () => []
+  let removeListeners: ListenerRemovals = () => {}
   console.log(`Machine identity ${machineIdentity.fingerprint}`)
   // Unregistered machines still run locally; registering (`cotta register`, or from Desktop) turns on cloud presence
   // at the next heartbeat, without a restart.
@@ -199,6 +200,7 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     record: machineRecord,
     version: cottaVersion(),
     addresses: () => directAddresses(),
+    removeListeners: (requests) => removeListeners(requests),
   })
   const sessionContextUsageStore = new SessionContextUsageStore(cottaDb)
   const sessionPinStore = new SessionPinStore(cottaDb)
@@ -351,11 +353,12 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     terminalRegistry,
     machineIdentity,
     clientAuthenticator,
-    /** Tells the heartbeat where the direct listener is reachable now. */
-    setDirectAddresses(source: () => DirectAddress[]): void {
-      directAddresses = source
+    /** Tells the heartbeat where the direct listeners are reachable now, and who stops listening where the account asks. */
+    setDirect(direct: { addresses: () => DirectAddress[]; removeListeners: ListenerRemovals }): void {
+      directAddresses = direct.addresses
+      removeListeners = direct.removeListeners
     },
-    /** Reports the direct address to the cloud now (it moved), so clients following it need not wait a minute. */
+    /** Reports the direct addresses to the cloud now (they changed), so apps following them need not wait a minute. */
     directAddressesChanged(): void {
       void stopCloudHeartbeat.beatNow()
     },

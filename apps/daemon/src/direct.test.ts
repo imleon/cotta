@@ -14,7 +14,17 @@ import { Hono } from 'hono'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ClientAuthenticator } from './client-auth.js'
 import { createCottaDatabase } from './database.js'
-import { currentInterfaceAddress, DirectListener, directGuard, interfaceFor, loadOrCreateDirectCertificate, readDirectStatus, resolveAddress, writeDirectConfig } from './direct-listener.js'
+import {
+  currentInterfaceAddress,
+  DirectListener,
+  directGuard,
+  interfaceFor,
+  loadOrCreateDirectCertificate,
+  readDirectConfig,
+  readDirectStatus,
+  resolveAddress,
+  writeDirectConfig,
+} from './direct-listener.js'
 import { clientKey, signChallenge, testCloud } from './grant-test-helpers.js'
 import { createApp } from './index.js'
 import { rawPublicKey } from './machine-identity.js'
@@ -154,10 +164,11 @@ describe('DirectListener', () => {
       certificate: () => certificate,
       interfaces: () => ({ lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true, netmask: '255.0.0.0', mac: '00:00:00:00:00:00', cidr: '127.0.0.1/8' }] }),
       log: () => {},
+      loopbackHost: null,
     })
     closers.push(() => listener.close())
     const port = await freePort()
-    writeDirectConfig(settings, { enabled: true, address: '127.0.0.1', interface: 'lo0', family: 'IPv4', port })
+    writeDirectConfig(settings, { port, listeners: [{ interface: 'lo0', family: 'IPv4', address: '127.0.0.1', addedAtMs: 1 }] })
     await listener.reconcile()
     await new Promise<void>((resolve, reject) => {
       const outgoing = httpsRequest({ host: '127.0.0.1', port, path: '/events', rejectUnauthorized: false }, (incoming) => incoming.once('data', () => resolve()))
@@ -170,7 +181,7 @@ describe('DirectListener', () => {
     expect(Date.now() - started).toBeLessThan(1_000)
   })
 
-  it('listens with TLS on the interface address, marks its requests direct, and stops when the interface loses its address or it is turned off', async () => {
+  it('listens with TLS on each interface address, marks its requests direct, and stops when an interface loses its address or is removed', async () => {
     const db = await database()
     const settings = new SqliteSettingsStore(db)
     const certificate = createSelfSignedCertificate()
@@ -187,14 +198,15 @@ describe('DirectListener', () => {
       certificate: () => certificate,
       interfaces: () => ({ lo0: address ? [{ address, family: 'IPv4', internal: true, netmask: '255.0.0.0', mac: '00:00:00:00:00:00', cidr: `${address}/8` }] : [] }),
       log: () => {},
+      loopbackHost: null,
     })
     closers.push(() => listener.close())
     const port = await freePort()
-    writeDirectConfig(settings, { enabled: true, address: '127.0.0.1', interface: 'lo0', family: 'IPv4', port })
+    writeDirectConfig(settings, { port, listeners: [{ interface: 'lo0', family: 'IPv4', address: '127.0.0.1', addedAtMs: 1 }] })
 
     await listener.reconcile()
-    expect(listener.current()).toEqual({ url: `https://127.0.0.1:${port}`, certificateFingerprint: certificate.fingerprint, interface: 'lo0' })
-    expect(readDirectStatus(settings)).toMatchObject({ url: `https://127.0.0.1:${port}`, error: null })
+    expect(listener.current()).toEqual([{ url: `https://127.0.0.1:${port}`, certificateFingerprint: certificate.fingerprint, interface: 'lo0', addedAtMs: 1 }])
+    expect(readDirectStatus(settings)?.listeners).toEqual([{ interface: 'lo0', url: `https://127.0.0.1:${port}`, error: null, addedAtMs: 1 }])
     expect(await getOverTls(port, '/where')).toEqual({ status: 200, fingerprint: certificate.fingerprint })
     const body = await new Promise<string>((resolve, reject) => {
       const socket = connect({ host: '127.0.0.1', port, rejectUnauthorized: false }, () => socket.write('GET /where HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n'))
@@ -207,19 +219,41 @@ describe('DirectListener', () => {
 
     address = null
     await listener.reconcile()
-    expect(listener.current()).toBeNull()
-    expect(readDirectStatus(settings)).toMatchObject({ url: null, error: 'interface_has_no_address' })
+    expect(listener.current()).toEqual([])
+    expect(readDirectStatus(settings)?.listeners).toEqual([{ interface: 'lo0', url: null, error: 'interface_has_no_address', addedAtMs: 1 }])
 
     address = '127.0.0.1'
     await listener.reconcile()
-    expect(listener.current()?.url).toBe(`https://127.0.0.1:${port}`)
+    expect(listener.current()[0]?.url).toBe(`https://127.0.0.1:${port}`)
 
-    writeDirectConfig(settings, null)
+    // The account asks for it gone: a request older than the listener leaves it, a newer one takes it away.
+    expect(listener.removeListeners([{ interface: 'lo0', requestedAtMs: 0 }])).toEqual([])
+    expect(listener.removeListeners([{ interface: 'lo0', requestedAtMs: 1 }])).toEqual(['lo0'])
     await listener.reconcile()
-    expect(listener.current()).toBeNull()
-    expect(readDirectStatus(settings)).toMatchObject({ url: null, error: null })
-    // Listening, paused, listening again, off: each told at once (the heartbeat reports it without waiting).
+    expect(listener.current()).toEqual([])
+    expect(readDirectConfig(settings).listeners).toEqual([])
+    // Listening, paused, listening again, removed: each told at once (the heartbeat reports it without waiting).
     expect(changes).toBe(4)
+  })
+
+  it('always listens on loopback, choosing a port once and keeping it, and reads a configuration from before several interfaces', async () => {
+    const db = await database()
+    const settings = new SqliteSettingsStore(db)
+    const certificate = createSelfSignedCertificate()
+    const listener = new DirectListener({ app: new Hono(), settings, certificate: () => certificate, interfaces: () => ({}), log: () => {} })
+    closers.push(() => listener.close())
+
+    await listener.reconcile()
+    const port = readDirectConfig(settings).port
+    expect(port).toBeGreaterThan(0)
+    expect(listener.loopbackUrl()).toBe(`https://127.0.0.1:${port}`)
+    expect(listener.current()).toEqual([])
+    expect(readDirectStatus(settings)?.listeners).toEqual([{ interface: null, url: `https://127.0.0.1:${port}`, error: null, addedAtMs: null }])
+    expect((await getOverTls(port ?? 0, '/')).fingerprint).toBe(certificate.fingerprint)
+
+    settings.setMany('direct', { port: undefined, listeners: undefined, enabled: true, address: 'tw.local', interface: 'tailscale0', family: 'IPv4' })
+    settings.setMany('direct', { port: 4443 })
+    expect(readDirectConfig(settings)).toEqual({ port: 4443, listeners: [{ interface: 'tailscale0', family: 'IPv4', address: 'tw.local', addedAtMs: 0 }] })
   })
 
   it('opens a session over TLS end to end: the app signs the challenge for the machine it pinned', async () => {
@@ -238,10 +272,11 @@ describe('DirectListener', () => {
       certificate: () => certificate,
       interfaces: () => ({ lo0: [{ address: '127.0.0.1', family: 'IPv4', internal: true, netmask: '255.0.0.0', mac: '00:00:00:00:00:00', cidr: '127.0.0.1/8' }] }),
       log: () => {},
+      loopbackHost: null,
     })
     closers.push(() => listener.close())
     const port = await freePort()
-    writeDirectConfig(settings, { enabled: true, address: '127.0.0.1', interface: 'lo0', family: 'IPv4', port })
+    writeDirectConfig(settings, { port, listeners: [{ interface: 'lo0', family: 'IPv4', address: '127.0.0.1', addedAtMs: 1 }] })
     await listener.reconcile()
 
     const call = (method: string, path: string, body?: unknown, token?: string) =>

@@ -157,26 +157,21 @@ describe('cloud heartbeat', () => {
     expect(read()?.accountId).toBe('acct_1')
   })
 
-  it('names the direct listener interface, and leaves it out for a cloud that refuses it', async () => {
+  it('reports each address with its interface, and stops listening where the cloud asks', async () => {
     const { identity } = await identityFixture()
     const record = { machineId: 'm_1', cloudUrl: 'http://cloud.test', registeredAtMs: 0 }
-    const address = { url: 'https://100.64.0.5:3443', certificateFingerprint: `sha256:${'a'.repeat(64)}`, interface: 'tailscale0' }
+    const address = { url: 'https://100.64.0.5:3443', certificateFingerprint: `sha256:${'a'.repeat(64)}`, interface: 'tailscale0', addedAtMs: 5 }
     const bodies: Record<string, unknown>[] = []
-    const cloud = (strict: boolean) =>
-      (async (_url: string, init?: RequestInit) => {
-        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
-        bodies.push(body)
-        return new Response('{}', { status: strict && 'directInterface' in body ? 400 : 200 })
-      }) as unknown as typeof fetch
+    const removals: unknown[] = []
+    const cloud = (async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+      return Response.json({ ok: true, serverTimeMs: 1, removeListeners: [{ interface: 'tailscale0', requestedAtMs: 9 }] })
+    }) as unknown as typeof fetch
 
-    expect(await sendHeartbeat({ identity, record, version: '0.2.0', addresses: () => [address], fetch: cloud(false) })).toBe(200)
-    expect(bodies[0]).toMatchObject({ addresses: [{ url: address.url, certificateFingerprint: address.certificateFingerprint }], directInterface: 'tailscale0' })
-    expect((bodies[0]?.addresses as object[] | undefined)?.[0]).not.toHaveProperty('interface')
-
-    bodies.length = 0
-    expect(await sendHeartbeat({ identity, record, version: '0.2.0', addresses: () => [address], fetch: cloud(true) })).toBe(200)
-    expect(bodies).toHaveLength(2)
-    expect(bodies[1]).not.toHaveProperty('directInterface')
+    expect(await sendHeartbeat({ identity, record, version: '0.2.0', addresses: () => [address], removeListeners: (requests) => void removals.push(...requests), fetch: cloud })).toBe(200)
+    expect(bodies[0]).toMatchObject({ addresses: [address] })
+    expect(bodies[0]).not.toHaveProperty('directInterface')
+    expect(removals).toEqual([{ interface: 'tailscale0', requestedAtMs: 9 }])
   })
 
   it('starts once registered and logs only transitions between reachable and unreachable', async () => {

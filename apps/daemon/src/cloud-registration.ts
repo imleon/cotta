@@ -172,8 +172,11 @@ export async function registerMachine(input: {
   return 1
 }
 
-/** Where clients can reach this daemon directly, with the certificate they pin (see direct-listener). */
-export type DirectAddress = { url: string; certificateFingerprint: string; interface?: string }
+/** Where apps can reach this daemon directly, with the certificate they pin and the interface (see direct-listener). */
+export type DirectAddress = { url: string; certificateFingerprint: string; interface: string; addedAtMs: number }
+
+/** Interfaces the account asked this machine to stop listening on (see DirectListener.removeListeners). */
+export type ListenerRemovals = (requests: ReadonlyArray<{ interface: string; requestedAtMs: number }>) => void
 
 /** One signed heartbeat. Returns the HTTP status (0 when the cloud could not be reached). */
 export async function sendHeartbeat(input: {
@@ -181,36 +184,28 @@ export async function sendHeartbeat(input: {
   record: MachineRecord
   version: string
   addresses?: () => DirectAddress[]
+  removeListeners?: ListenerRemovals
   fetch?: typeof fetch
   now?: () => number
   /** Where the machine record lives (tests). */
   dir?: string
 }): Promise<number> {
-  const reported = input.addresses?.() ?? []
-  const addresses = reported.map(({ url, certificateFingerprint }) => ({ url, certificateFingerprint }))
-  const directInterface = reported.find((address) => address.interface)?.interface
+  const addresses = input.addresses?.() ?? []
   // Sent only when there are some, so a machine without direct connections sends what any cloud version accepts.
   const body: MachineHeartbeatRequest = {
     timestampMs: (input.now ?? Date.now)(),
     version: input.version,
     platform: machinePlatform(),
     ...(addresses.length ? { addresses } : {}),
-    ...(addresses.length && directInterface ? { directInterface } : {}),
   }
-  const status = await postHeartbeat(input, body)
-  // A cloud from before directInterface refuses the whole heartbeat: sent again without it.
-  if (status === 400 && body.directInterface) {
-    const { directInterface: _, ...older } = body
-    return postHeartbeat(input, older)
-  }
-  return status
+  return postHeartbeat(input, body)
 }
 
 /**
  * Keeps the machine record in step with what the cloud says: the account and its trust in a reply, and a machine the
  * cloud no longer knows (removed from the account) loses its registration, so no app of that account gets in.
  */
-function applyHeartbeatReply(record: MachineRecord, status: number, reply: unknown, dir?: string): void {
+function applyHeartbeatReply(record: MachineRecord, status: number, reply: unknown, dir?: string, removeListeners?: ListenerRemovals): void {
   if (status === 404) {
     if ((reply as { error?: unknown } | null)?.error !== 'machine_not_registered') return
     // Only the registration the heartbeat was for: a newer one (registered again meanwhile) stays.
@@ -219,6 +214,7 @@ function applyHeartbeatReply(record: MachineRecord, status: number, reply: unkno
   }
   if (status !== 200) return
   const parsed = machineHeartbeatResponseSchema.safeParse(reply)
+  if (parsed.success && parsed.data.removeListeners?.length) removeListeners?.(parsed.data.removeListeners)
   if (!parsed.success || !parsed.data.accountId || !parsed.data.grantKeys) return
   const next: MachineRecord = { ...record, accountId: parsed.data.accountId, grantKeys: parsed.data.grantKeys, grantRevocations: parsed.data.grantRevocations ?? [] }
   if (JSON.stringify(next) === JSON.stringify(record)) return
@@ -226,7 +222,10 @@ function applyHeartbeatReply(record: MachineRecord, status: number, reply: unkno
   writeMachineRecord(next, dir)
 }
 
-async function postHeartbeat(input: { identity: MachineIdentity; record: MachineRecord; fetch?: typeof fetch; dir?: string }, body: MachineHeartbeatRequest): Promise<number> {
+async function postHeartbeat(
+  input: { identity: MachineIdentity; record: MachineRecord; removeListeners?: ListenerRemovals; fetch?: typeof fetch; dir?: string },
+  body: MachineHeartbeatRequest,
+): Promise<number> {
   const text = JSON.stringify(body)
   const signature = input.identity.sign(Buffer.from(machineHeartbeatMessage(input.record.machineId, createHash('sha256').update(text).digest('hex')))).toString('base64url')
   try {
@@ -236,7 +235,7 @@ async function postHeartbeat(input: { identity: MachineIdentity; record: Machine
       body: text,
       signal: AbortSignal.timeout(10_000),
     })
-    applyHeartbeatReply(input.record, response.status, await response.json().catch(() => null), input.dir)
+    applyHeartbeatReply(input.record, response.status, await response.json().catch(() => null), input.dir, input.removeListeners)
     return response.status
   } catch {
     return 0
@@ -254,6 +253,7 @@ export function startCloudHeartbeat(input: {
   record: () => MachineRecord | null
   version: string
   addresses?: () => DirectAddress[]
+  removeListeners?: ListenerRemovals
   fetch?: typeof fetch
   intervalMs?: number
   log?: (message: string) => void

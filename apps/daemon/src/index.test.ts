@@ -450,6 +450,17 @@ describe('server routes', () => {
     expect(healthV2Schema.parse(await response.json())).toMatchObject({ ok: true, apiVersions: [2] })
   })
 
+  // The one contract no release may break (docs/next-generation/machine-lifecycle.md): apps tell a daemon too old or
+  // too new by it, before they can authenticate, so it answers anyone and always carries these two fields.
+  it('keeps health public, with the version and the API versions', async () => {
+    const app = createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing', auth: createAuth() })
+    const response = await app.request('/api/v2/machine/health')
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as { version: unknown; apiVersions: unknown }
+    expect(typeof body.version).toBe('string')
+    expect(Array.isArray(body.apiVersions) && body.apiVersions.every((value) => Number.isInteger(value))).toBe(true)
+  })
+
   it('serves machine info including the system Claude Code CLI version', async () => {
     const claudeCli = new ClaudeCliReadiness(async () => ({ path: '/usr/local/bin/claude', output: '2.1.322 (Claude Code)' }))
     const response = await createApp({ transcriptIndex: emptyTranscriptIndex(), timelineVersionReader: () => 'timeline-missing', claudeCli }).request('/api/v2/machine/info')

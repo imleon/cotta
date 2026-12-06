@@ -10,6 +10,7 @@ use cotta_core::api::{
 use cotta_core::client::MachineClient;
 use cotta_core::cloud::CloudState;
 use cotta_core::directory::{MachineEntry, MachineKind};
+use cotta_core::install::{InstallAction, InstallState};
 use cotta_core::machine::MachineHandle;
 use cotta_core::state::{MachineAction, MachineState};
 use cotta_core::timeline::{Change, SessionTimeline, block_id};
@@ -199,7 +200,6 @@ pub enum FullResult {
     Failed(String),
 }
 
-/// The Add machine dialog: over SSH, or directly by address.
 /// A machine waiting for its removal from the account to be confirmed, and then done.
 pub struct Removing {
     /// The machine's id here.
@@ -208,9 +208,14 @@ pub struct Removing {
     pub error: Option<String>,
 }
 
+/// Installing Cotta on a machine over SSH, in the Add machine dialog.
 pub struct AddMachine {
     pub destination: TextEdit,
+    /// The address this Mac reaches it at; empty: the one SSH reaches it at.
+    pub listen: TextEdit,
     pub error: Option<String>,
+    /// The install running, and how it is.
+    pub install: Option<(cotta_core::install::InstallHandle, InstallState)>,
 }
 
 pub struct App {
@@ -245,6 +250,8 @@ pub struct App {
     /// Takes edits meant for a field that is gone.
     pub spare: TextEdit,
     pub adding: Option<AddMachine>,
+    /// A machine just installed, shown once the account lists it.
+    pub focus_when_listed: Option<String>,
     /// The machine whose removal waits for confirmation.
     pub removing: Option<Removing>,
     /// Chosen to set up Cotta on this Mac, which shows This Mac though its daemon isn't installed.
@@ -289,6 +296,7 @@ impl App {
             folder: None,
             spare: TextEdit::new(""),
             adding: None,
+            focus_when_listed: None,
             removing: None,
             use_this_mac: false,
             cloud: core_cloud.state.borrow().clone(),
@@ -344,6 +352,7 @@ impl App {
         if self.machine(&self.current).is_none() {
             self.focus(self.machines[0].id.clone());
         }
+        self.focus_listed();
         self.rebuild_side_rows();
     }
 
@@ -1072,22 +1081,74 @@ impl App {
     pub fn open_add_machine(&mut self) {
         self.adding = Some(AddMachine {
             destination: TextEdit::new(""),
+            listen: TextEdit::new(""),
             error: None,
+            install: None,
         });
     }
 
-    /// Adds the SSH machine typed in the dialog and shows its setup.
+    /// Installs Cotta over SSH on the host typed in the dialog; the dialog follows it.
     pub fn add_machine(&mut self) {
+        let Some(adding) = &self.adding else { return };
+        if adding.install.is_some() {
+            return;
+        }
+        let started = self
+            .core
+            .directory
+            .install_over_ssh(&adding.destination.text, Some(&adding.listen.text));
+        if let Ok(install) = &started {
+            crate::bridge::follow_install(self, install);
+        }
         let Some(adding) = &mut self.adding else { return };
-        match self.core.directory.add_ssh(&adding.destination.text) {
-            Ok(id) => {
-                self.adding = None;
-                let entries = self.core.directory.entries();
-                self.machines_listed(entries);
-                self.focus(id);
-                self.close_session();
+        match started {
+            Ok(install) => {
+                adding.error = None;
+                let state = install.state.borrow().clone();
+                adding.install = Some((install, state));
             }
             Err(error) => adding.error = Some(error),
+        }
+    }
+
+    /// The install in the dialog moved on; done, the dialog closes and the machine is shown once listed.
+    pub fn install_changed(&mut self, state: InstallState) {
+        let Some(adding) = &mut self.adding else { return };
+        let Some((_, current)) = &mut adding.install else { return };
+        *current = state.clone();
+        if let InstallState::Done { machine_id } = state {
+            self.adding = None;
+            self.focus_when_listed = Some(format!("direct-{machine_id}"));
+            self.focus_listed();
+        }
+    }
+
+    /// Acts on the install in the dialog.
+    pub fn act_on_install(&mut self, action: InstallAction) {
+        if let Some(AddMachine {
+            install: Some((install, _)),
+            ..
+        }) = &self.adding
+        {
+            install.act(action);
+        }
+    }
+
+    /// Stops the install in the dialog, keeping what was typed.
+    pub fn stop_install(&mut self) {
+        if let Some(adding) = &mut self.adding {
+            adding.install = None;
+        }
+    }
+
+    /// Shows a machine that was waited for, once it is listed.
+    fn focus_listed(&mut self) {
+        if let Some(id) = self.focus_when_listed.clone()
+            && self.machine(&id).is_some()
+        {
+            self.focus_when_listed = None;
+            self.focus(id);
+            self.close_session();
         }
     }
 

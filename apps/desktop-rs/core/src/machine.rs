@@ -1,6 +1,6 @@
-//! One machine's connection, from installed to connected: the daemon on this Mac (or a development checkout's), over
-//! its loopback TLS listener, or one reached over SSH through a tunnel. It runs as a task on the core's runtime; the app sends actions and watches
-//! its state.
+//! This Mac's connection, from installed to connected: its daemon (or a development checkout's), over its loopback
+//! TLS listener. It runs as a task on the core's runtime; the app sends actions and watches its state. Other machines
+//! are reached directly (`direct`); SSH only installs Cotta on them (`install`).
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use crate::cli::{DaemonCli, DaemonStatus};
 use crate::client::{ClientError, KnownMachine, MachineClient};
 use crate::cloud::Cloud;
 use crate::identity::ClientIdentity;
-use crate::ssh::{DIAGNOSE, HostCheck, Ssh, Tunnel};
+use crate::ssh::DIAGNOSE;
 use crate::state::{MachineAction, MachineState, compare_versions};
 
 const START_TIMEOUT: Duration = Duration::from_secs(120);
@@ -28,18 +28,9 @@ const REPLACE_SINCE: &str = "0.2.0-alpha.23";
 /// Sets a machine's registration aside, for daemons before `--replace`.
 pub(crate) const RESET_RECORD: &str = "mv ~/.cotta/identity/machine.json ~/.cotta/identity/machine.json.old";
 
-/// How the app reaches the machine.
-pub enum Via {
-    /// The daemon on this Mac, at its loopback address, pinned to the certificate `cotta status` reports.
-    Local,
-    /// Over SSH: commands run through `ssh`, and the API through a forwarded port.
-    Ssh(Ssh),
-}
-
 pub struct MachineOptions {
-    pub via: Via,
     pub cli: DaemonCli,
-    /// "This Mac", or the SSH destination, in messages.
+    /// "This Mac", in messages.
     pub label: String,
     /// Where the machine's key, as first seen here, is kept.
     pub known_file: PathBuf,
@@ -84,6 +75,69 @@ struct Known {
     fingerprint: String,
 }
 
+/// Runs `cotta register` on a machine (`--replace` for one its account lost) and approves its code for the app's
+/// account; `on_code` hears the code and its approval link as the command prints them (no code: open the link). Done
+/// when the command is; what went wrong, and what it printed.
+pub(crate) async fn register(
+    cli: &DaemonCli,
+    account: &Cloud,
+    name: Option<&str>,
+    replace: bool,
+    label: &str,
+    mut on_code: impl FnMut(Option<String>, &str),
+) -> Result<(), (String, Option<String>)> {
+    let cloud_url = account.url().to_owned();
+    let mut args = vec!["register", "--cloud", &cloud_url];
+    if let Some(name) = name {
+        args.extend(["--name", name]);
+    }
+    if replace {
+        args.push("--replace");
+    }
+    let mut output: Vec<String> = Vec::new();
+    let mut opened = false;
+    let (code_tx, mut code_rx) = mpsc::unbounded_channel::<String>();
+    let command = cli.stream(&args, |line| {
+        output.push(line.to_owned());
+        if !opened
+            && let Some(url) = line
+                .split_whitespace()
+                .find(|w| w.starts_with("http") && w.contains("/activate?code="))
+        {
+            opened = true;
+            let user_code = url.split("code=").nth(1).map(str::to_owned);
+            on_code(user_code.clone(), url);
+            if let Some(user_code) = user_code {
+                let _ = code_tx.send(user_code);
+            }
+        }
+    });
+    // The app approves the code itself; a refusal ends the command (it would wait for nothing).
+    let approve = async {
+        let Some(user_code) = code_rx.recv().await else {
+            return std::future::pending().await;
+        };
+        match account.approve_registration(&user_code).await {
+            Ok(_) => std::future::pending().await,
+            Err(error) => error,
+        }
+    };
+    let code = tokio::select! {
+        code = command => code,
+        refused = approve => return Err((refused, None)),
+    };
+    if code == Some(0) {
+        return Ok(());
+    }
+    let message = if opened {
+        "Registration did not finish (the code expired or was not approved). Try again.".to_owned()
+    } else {
+        format!("Registering {label} failed before it could reach your Cotta account.")
+    };
+    let tail = output[output.len().saturating_sub(60)..].join("\n");
+    Err((message, (!tail.trim().is_empty()).then_some(tail)))
+}
+
 /// The line a user runs on a machine to install `version` by hand.
 pub fn manual_install_command(version: &str) -> String {
     format!("curl -fsSL https://raw.githubusercontent.com/{REPOSITORY}/v{version}/apps/daemon/install.sh | sh -s -- --version {version}")
@@ -108,7 +162,6 @@ pub fn install_script(version: &str, service: bool) -> Result<String, String> {
 struct Machine {
     options: MachineOptions,
     identity: Arc<ClientIdentity>,
-    http: reqwest::Client,
     state: watch::Sender<MachineState>,
     actions: mpsc::UnboundedReceiver<MachineAction>,
     actions_tx: mpsc::UnboundedSender<MachineAction>,
@@ -116,38 +169,24 @@ struct Machine {
     /// The release an update was tried for in this run, so a failed one isn't retried in a loop.
     update_tried: bool,
     registration: Option<tokio::task::JoinHandle<()>>,
-    /// SSH: the host key was found trusted in this run.
-    host_trusted: bool,
-    /// SSH: the host keys shown for the user to confirm.
-    pending_hosts: Option<String>,
-    /// SSH: the forward to the daemon, and the remote port it goes to.
-    tunnel: Option<(Tunnel, u16)>,
-    /// SSH: the local port last used, kept across reconnects when free.
-    tunnel_port: Option<u16>,
     /// The daemon's version, as `cotta status` last reported it.
     daemon_version: Option<String>,
-    /// This Mac: the client pinned to the daemon's certificate, and that certificate.
+    /// The client pinned to the daemon's certificate, and that certificate.
     pinned: Option<(String, reqwest::Client)>,
 }
 
 pub fn spawn_machine(runtime: &tokio::runtime::Handle, identity: Arc<ClientIdentity>, options: MachineOptions) -> MachineHandle {
     let (state, receiver) = watch::channel(MachineState::Checking);
     let (actions_tx, actions) = mpsc::unbounded_channel();
-    let http = reqwest::Client::builder().no_proxy().build().expect("http client");
     let machine = Machine {
         options,
         identity,
-        http,
         state,
         actions,
         actions_tx: actions_tx.clone(),
         reconnect_attempt: None,
         update_tried: false,
         registration: None,
-        host_trusted: false,
-        pending_hosts: None,
-        tunnel: None,
-        tunnel_port: None,
         daemon_version: None,
         pinned: None,
     };
@@ -167,7 +206,6 @@ enum Next {
 enum Wake {
     Action(Option<MachineAction>),
     Probe,
-    TunnelClosed(String),
 }
 
 impl Machine {
@@ -189,24 +227,13 @@ impl Machine {
             }
             next = match self.current() {
                 MachineState::Ready { client, .. } => {
-                    let wake = {
-                        let label = self.options.label.clone();
-                        let (actions, tunnel) = (&mut self.actions, &mut self.tunnel);
-                        tokio::select! {
-                            action = actions.recv() => Wake::Action(action),
-                            _ = tokio::time::sleep(PROBE_INTERVAL) => Wake::Probe,
-                            message = async {
-                                match tunnel.as_mut() {
-                                    Some((tunnel, _)) => tunnel.exited(&label).await,
-                                    None => std::future::pending().await,
-                                }
-                            } => Wake::TunnelClosed(message),
-                        }
+                    let wake = tokio::select! {
+                        action = self.actions.recv() => Wake::Action(action),
+                        _ = tokio::time::sleep(PROBE_INTERVAL) => Wake::Probe,
                     };
                     match wake {
                         Wake::Action(Some(action)) => self.act(action).await,
                         Wake::Action(None) => return,
-                        Wake::TunnelClosed(message) => self.lost(message),
                         Wake::Probe => {
                             let health = client
                                 .http()
@@ -235,8 +262,6 @@ impl Machine {
     }
 
     fn lost(&mut self, message: String) -> Next {
-        // A tunnel whose network went away keeps accepting connections that never answer: opened again.
-        self.tunnel = None;
         self.reconnect_attempt.get_or_insert(0);
         self.schedule_reconnect(message);
         Next::Wait
@@ -261,18 +286,6 @@ impl Machine {
                 Next::Stop
             }
             MachineAction::Retry => Next::Advance,
-            MachineAction::TrustHost => {
-                if let (Via::Ssh(ssh), Some(entries)) = (&self.options.via, self.pending_hosts.take())
-                    && let Err(error) = ssh.trust(&entries)
-                {
-                    self.set(MachineState::Error {
-                        message: format!("Cotta could not keep the host key: {error}"),
-                        details: None,
-                    });
-                    return Next::Wait;
-                }
-                Next::Advance
-            }
             MachineAction::Lost(message) => match self.current() {
                 MachineState::Ready { .. } | MachineState::Reconnecting { .. } => self.lost(message),
                 _ => Next::Wait,
@@ -281,8 +294,8 @@ impl Machine {
                 let Some(release) = self.options.release.clone() else {
                     return Next::Wait;
                 };
-                // The service is started by the Start step on this Mac; over SSH the install starts it.
-                let script = match install_script(&release, matches!(self.options.via, Via::Ssh(_))) {
+                // The service is started by the Start step.
+                let script = match install_script(&release, false) {
                     Ok(script) => script,
                     Err(error) => {
                         self.set(MachineState::Error {
@@ -304,13 +317,10 @@ impl Machine {
                         });
                     }
                 };
-                let run = async {
-                    match &self.options.via {
-                        Via::Local => DaemonCli::local("/bin/sh".into()).stream(&["-c", &script], on_line).await,
-                        Via::Ssh(ssh) => ssh.stream(&format!("sh -c {}", crate::ssh::shell_quote(&script)), on_line).await,
-                    }
-                };
-                // Downloading can hang (a machine that reaches GitHub only through a proxy its SSH commands don't get).
+                let shell = DaemonCli::local("/bin/sh".into());
+                let args = ["-c", script.as_str()];
+                let run = shell.stream(&args, on_line);
+                // Downloading can hang (a network that reaches GitHub only through a proxy).
                 let code = tokio::time::timeout(INSTALL_TIMEOUT, run).await;
                 let tail = lines[lines.len().saturating_sub(30)..].join("\n");
                 let details = (!tail.trim().is_empty()).then_some(tail);
@@ -318,11 +328,10 @@ impl Machine {
                 let message = match code {
                     Ok(Some(0)) => return Next::Advance,
                     Err(_) => format!(
-                        "Installing Cotta on {} didn't finish within {} minutes. If it reaches GitHub only through a proxy, note that commands over SSH don't load your shell profile: set the proxy in ~/.ssh/environment or install Cotta there by hand.",
+                        "Installing Cotta on {} didn't finish within {} minutes. If it reaches GitHub only through a proxy, install Cotta by hand.",
                         self.options.label,
                         INSTALL_TIMEOUT.as_secs() / 60
                     ),
-                    Ok(Some(255)) if let Via::Ssh(ssh) = &self.options.via => ssh.explain(&lines.join("\n")),
                     Ok(_) => format!("Installing the Cotta daemon failed: {last}"),
                 };
                 self.set(MachineState::Error { message, details });
@@ -371,10 +380,7 @@ impl Machine {
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        let details = match &self.options.via {
-            Via::Local => DaemonCli::local("/bin/sh".into()).run(&["-c", DIAGNOSE]).await,
-            Via::Ssh(ssh) => ssh.diagnose().await,
-        };
+        let details = DaemonCli::local("/bin/sh".into()).run(&["-c", DIAGNOSE]).await;
         self.set(MachineState::Error {
             message: format!(
                 "The Cotta daemon on {} did not start within {} seconds.",
@@ -430,70 +436,24 @@ impl Machine {
             self.options.label.clone(),
         );
         self.registration = Some(tokio::spawn(async move {
-            let cloud_url = account.url().to_owned();
-            let mut args = vec!["register", "--cloud", &cloud_url];
-            if let Some(name) = &name {
-                args.extend(["--name", name]);
-            }
-            if replace {
-                args.push("--replace");
-            }
-            let mut output: Vec<String> = Vec::new();
-            let mut opened = false;
-            let (code_tx, mut code_rx) = mpsc::unbounded_channel::<String>();
-            let command = cli.stream(&args, |line| {
-                output.push(line.to_owned());
-                if !opened
-                    && let Some(url) = line
-                        .split_whitespace()
-                        .find(|w| w.starts_with("http") && w.contains("/activate?code="))
-                {
-                    opened = true;
-                    let user_code = url.split("code=").nth(1).map(str::to_owned);
-                    state.send_replace(MachineState::Registering {
-                        fingerprint: fingerprint.clone(),
-                        user_code: user_code.clone(),
-                        verification_url: Some(url.to_owned()),
-                    });
-                    match user_code {
-                        Some(user_code) => {
-                            let _ = code_tx.send(user_code);
-                        }
-                        None => open(url.to_owned()),
-                    }
-                }
-            });
-            // The app approves the code itself; a refusal ends the command (it would wait for nothing).
-            let approve = async {
-                let Some(user_code) = code_rx.recv().await else {
-                    return std::future::pending().await;
-                };
-                match account.approve_registration(&user_code).await {
-                    Ok(_) => std::future::pending().await,
-                    Err(error) => error,
-                }
-            };
-            let code = tokio::select! {
-                code = command => code,
-                refused = approve => {
-                    state.send_replace(MachineState::Error { message: refused, details: None });
-                    return;
-                }
-            };
-            if code != Some(0) {
-                let message = if opened {
-                    "Registration did not finish (the code expired or was not approved). Try again.".to_owned()
-                } else {
-                    format!("Registering {label} failed before it could reach your Cotta account.")
-                };
-                let tail = output[output.len().saturating_sub(60)..].join("\n");
-                state.send_replace(MachineState::Error {
-                    message,
-                    details: (!tail.trim().is_empty()).then_some(tail),
+            let on_code = |user_code: Option<String>, url: &str| {
+                state.send_replace(MachineState::Registering {
+                    fingerprint: fingerprint.clone(),
+                    user_code: user_code.clone(),
+                    verification_url: Some(url.to_owned()),
                 });
-                return;
+                if user_code.is_none() {
+                    open(url.to_owned());
+                }
+            };
+            match register(&cli, &account, name.as_deref(), replace, &label, on_code).await {
+                Ok(()) => {
+                    let _ = actions.send(MachineAction::Retry);
+                }
+                Err((message, details)) => {
+                    state.send_replace(MachineState::Error { message, details });
+                }
             }
-            let _ = actions.send(MachineAction::Retry);
         }));
     }
 
@@ -537,28 +497,12 @@ impl Machine {
     /// Works out the current step, taking the automatic ones (updating, signing in).
     async fn connect(&mut self) -> Result<MachineState, String> {
         if !self.options.account.signed_in() {
-            self.tunnel = None;
             return Ok(MachineState::SignedOut);
-        }
-        if let Via::Ssh(ssh) = &self.options.via
-            && !self.host_trusted
-        {
-            match ssh.check_host().await {
-                HostCheck::Trusted => self.host_trusted = true,
-                HostCheck::Unknown { fingerprints, entries } => {
-                    self.pending_hosts = Some(entries);
-                    return Ok(MachineState::HostUnknown { fingerprints });
-                }
-                HostCheck::Failed(message) => return Err(message),
-            }
         }
         let cli = &self.options.cli;
         if !cli.available().await? {
             let release = self.options.release.as_deref();
-            let command = match &self.options.via {
-                Via::Local => release.and_then(|r| install_script(r, true).ok()),
-                Via::Ssh(_) => release.map(manual_install_command),
-            };
+            let command = release.and_then(|r| install_script(r, true).ok());
             return Ok(MachineState::NotInstalled {
                 can_install: release.is_some(),
                 command,
@@ -566,11 +510,10 @@ impl Machine {
         }
         let mut status = cli.status().await?;
         if !status.running || status.url.is_none() {
-            self.tunnel = None;
             return Ok(MachineState::NotRunning);
         }
-        // This Mac's daemon follows the app; machines elsewhere are updated by the user.
-        if let (Via::Local, Some(release)) = (&self.options.via, self.options.release.clone())
+        // This Mac's daemon follows the app.
+        if let Some(release) = self.options.release.clone()
             && compare_versions(&status.version, &release).is_lt()
             && !self.update_tried
         {
@@ -608,7 +551,7 @@ impl Machine {
         if compare_versions(&status.version, MIN_DAEMON).is_lt() {
             return Err(too_old(&self.options.label, &status.version));
         }
-        let (url, http) = self.address(&status).await?;
+        let (url, http) = self.address(&status)?;
         let machine = KnownMachine {
             fingerprint: status.machine.fingerprint.clone(),
         };
@@ -645,47 +588,28 @@ impl Machine {
         })
     }
 
-    /// Where the app reaches the daemon, and the HTTP client for it: on this Mac its loopback TLS listener, pinned to
-    /// the certificate it reports (`cotta status` ran here: the trusted source); over SSH a tunnel to it.
-    async fn address(&mut self, status: &DaemonStatus) -> Result<(String, reqwest::Client), String> {
-        let url = status.url.clone().unwrap_or_default();
-        let Via::Ssh(ssh) = &self.options.via else {
-            let direct = status
-                .direct
-                .as_ref()
-                .ok_or_else(|| too_old(&self.options.label, &status.version))?;
-            let loopback = direct.loopback_url.clone().ok_or_else(|| {
-                format!(
-                    "The Cotta daemon on {} isn't listening on its loopback address.",
-                    self.options.label
-                )
-            })?;
-            let http = match &self.pinned {
-                Some((fingerprint, http)) if *fingerprint == direct.certificate_fingerprint => http.clone(),
-                _ => {
-                    let http = crate::pin::pinned(&direct.certificate_fingerprint);
-                    self.pinned = Some((direct.certificate_fingerprint.clone(), http.clone()));
-                    http
-                }
-            };
-            return Ok((loopback, http));
+    /// Where the app reaches the daemon, and the HTTP client for it: its loopback TLS listener, pinned to the
+    /// certificate it reports (`cotta status` ran here: the trusted source).
+    fn address(&mut self, status: &DaemonStatus) -> Result<(String, reqwest::Client), String> {
+        let direct = status
+            .direct
+            .as_ref()
+            .ok_or_else(|| too_old(&self.options.label, &status.version))?;
+        let loopback = direct.loopback_url.clone().ok_or_else(|| {
+            format!(
+                "The Cotta daemon on {} isn't listening on its loopback address.",
+                self.options.label
+            )
+        })?;
+        let http = match &self.pinned {
+            Some((fingerprint, http)) if *fingerprint == direct.certificate_fingerprint => http.clone(),
+            _ => {
+                let http = crate::pin::pinned(&direct.certificate_fingerprint);
+                self.pinned = Some((direct.certificate_fingerprint.clone(), http.clone()));
+                http
+            }
         };
-        let port = url::Url::parse(&url)
-            .ok()
-            .and_then(|u| u.port())
-            .ok_or_else(|| format!("{} reported its daemon at {url}, which has no port.", self.options.label))?;
-        if let Some((tunnel, remote)) = &mut self.tunnel
-            && *remote == port
-            && tunnel.alive()
-        {
-            return Ok((tunnel.url(), self.http.clone()));
-        }
-        self.tunnel = None;
-        let tunnel = ssh.tunnel(port, self.tunnel_port).await?;
-        let address = tunnel.url();
-        self.tunnel_port = Some(tunnel.port);
-        self.tunnel = Some((tunnel, port));
-        Ok((address, self.http.clone()))
+        Ok((loopback, http))
     }
 
     /// Installs `release` and restarts the daemon on it, then waits for the new one to answer. A failure leaves the

@@ -8,7 +8,7 @@ use cotta_core::cli::DaemonCli;
 use cotta_core::client::{ClientError, MachineClient, encode};
 use cotta_core::directory::{Directory, Shared};
 use cotta_core::identity::{ClientIdentity, default_store};
-use cotta_core::machine::{MachineOptions, Via, spawn_machine};
+use cotta_core::machine::{MachineOptions, spawn_machine};
 use cotta_core::state::MachineAction;
 use cotta_core::timeline::{SessionTimeline, decode_event, decode_timeline};
 use futures_util::StreamExt;
@@ -49,7 +49,6 @@ impl Core {
             runtime.handle(),
             identity.clone(),
             MachineOptions {
-                via: Via::Local,
                 start_args: if custom.is_some() && development {
                     vec!["start".into()]
                 } else {
@@ -94,6 +93,17 @@ fn hostname() -> String {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "this Mac".into())
+}
+
+/// Follows an install over SSH into the Add machine dialog.
+pub fn follow_install(s: &App, install: &cotta_core::install::InstallHandle) {
+    let (handle, mut state) = (s.handle.clone(), install.state.clone());
+    s.core.runtime.spawn(async move {
+        while state.changed().await.is_ok() {
+            let current = state.borrow_and_update().clone();
+            handle.update(move |s, _| s.install_changed(current));
+        }
+    });
 }
 
 /// Follows the directory (machines added, removed or renamed) and the sign-in into the app.

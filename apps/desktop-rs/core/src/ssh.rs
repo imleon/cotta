@@ -1,13 +1,8 @@
-//! SSH through the system OpenSSH (desktop.md decision 12): the user's `~/.ssh/config`, agent, keys and jump hosts,
+//! SSH, only to install Cotta on a machine (`install`), through the system OpenSSH (desktop.md decision 12): the user's `~/.ssh/config`, agent, keys and jump hosts,
 //! and no SSH secret kept by this app. Always non-interactive (`BatchMode`: keys or agent only) and strict about host
 //! keys: a host is trusted when it is in `~/.ssh/known_hosts` or in Cotta's own known_hosts, where it lands only after
 //! the user confirmed its fingerprints; a changed key is refused.
 use std::path::PathBuf;
-use std::process::Stdio;
-use std::time::Duration;
-
-use tokio::io::AsyncReadExt;
-use tokio::process::{Child, Command};
 
 use crate::cli::{CliOutput, DaemonCli};
 
@@ -252,71 +247,6 @@ impl Ssh {
     pub async fn diagnose(&self) -> CliOutput {
         self.run_explained(&format!("sh -c {}", shell_quote(DIAGNOSE))).await
     }
-
-    /// A local port forwarded to the daemon's `remote_port` on the host (`ssh -N -L`), once it listens.
-    pub async fn tunnel(&self, remote_port: u16, preferred: Option<u16>) -> Result<Tunnel, String> {
-        for attempt in 0..3 {
-            let port = match preferred.filter(|p| attempt == 0 && port_free(*p)) {
-                Some(port) => port,
-                None => free_port().map_err(|e| format!("Could not find a free local port for the SSH tunnel: {e}"))?,
-            };
-            let mut args = self.base_args();
-            args.extend(
-                [
-                    "-N",
-                    "-o",
-                    "ExitOnForwardFailure=yes",
-                    "-o",
-                    "ServerAliveInterval=5",
-                    "-o",
-                    "ServerAliveCountMax=3",
-                    "-L",
-                    &format!("127.0.0.1:{port}:127.0.0.1:{remote_port}"),
-                    &self.destination,
-                ]
-                .map(str::to_owned),
-            );
-            let mut child = Command::new(&self.ssh)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|e| format!("Could not run ssh: {e}"))?;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-            let listening = loop {
-                if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-                    break true;
-                }
-                if matches!(child.try_wait(), Ok(Some(_))) || tokio::time::Instant::now() > deadline {
-                    break false;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            };
-            if listening {
-                return Ok(Tunnel { child, port });
-            }
-            let _ = child.start_kill();
-            let mut stderr = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                let _ = tokio::time::timeout(Duration::from_secs(1), pipe.read_to_string(&mut stderr)).await;
-            }
-            // Another process took the port between choosing and binding it: try another.
-            if stderr.contains("Address already in use") || stderr.contains("cannot listen to port") {
-                continue;
-            }
-            return Err(if stderr.trim().is_empty() {
-                format!("Could not open the SSH tunnel to {}.", self.destination)
-            } else {
-                ssh_failure(&stderr, &self.destination).1
-            });
-        }
-        Err(format!(
-            "Could not find a free local port for the SSH tunnel to {}.",
-            self.destination
-        ))
-    }
 }
 
 /// `ssh-keygen -l` lines as `ED25519 SHA256:…`.
@@ -329,45 +259,6 @@ fn parse_fingerprints(listed: &str) -> Vec<String> {
             Some(format!("{kind} {hash}"))
         })
         .collect()
-}
-
-/// An open `ssh -N -L` forward; the ssh process ends when it is dropped.
-pub struct Tunnel {
-    child: Child,
-    pub port: u16,
-}
-
-impl Tunnel {
-    pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
-    }
-
-    /// Whether ssh still runs.
-    pub fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-    }
-
-    /// Waits until ssh exits; what it said, explained.
-    pub async fn exited(&mut self, destination: &str) -> String {
-        let _ = self.child.wait().await;
-        let mut stderr = String::new();
-        if let Some(mut pipe) = self.child.stderr.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(1), pipe.read_to_string(&mut stderr)).await;
-        }
-        if stderr.trim().is_empty() {
-            format!("The SSH connection to {destination} closed.")
-        } else {
-            ssh_failure(&stderr, destination).1
-        }
-    }
-}
-
-fn free_port() -> std::io::Result<u16> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
-}
-
-fn port_free(port: u16) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 
 #[cfg(test)]

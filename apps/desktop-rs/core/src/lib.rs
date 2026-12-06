@@ -6,6 +6,7 @@ pub mod cloud;
 pub mod direct;
 pub mod directory;
 pub mod identity;
+pub mod install;
 pub mod machine;
 pub mod paths;
 pub mod pin;

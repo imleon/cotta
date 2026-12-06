@@ -56,7 +56,7 @@ pub struct CloudAddress {
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
     pub machine_id: String,
-    /// `local`, `ssh` or `direct`.
+    /// `local` or `direct`.
     pub via: &'static str,
     pub connected: bool,
 }
@@ -603,7 +603,7 @@ pub(crate) mod tests {
                     let body: serde_json::Value = serde_json::from_str(body).unwrap();
                     assert_eq!(
                         body,
-                        json!({ "connections": [{ "machineId": "m1", "via": "ssh", "connected": true }] })
+                        json!({ "connections": [{ "machineId": "m1", "via": "direct", "connected": true }] })
                     );
                     r#"{"ok":true,"accepted":1}"#.to_owned()
                 } else if head.starts_with("DELETE /v1/machines/m1") {
@@ -675,7 +675,7 @@ pub(crate) mod tests {
         cloud
             .report_connections(&[Connection {
                 machine_id: "m1".into(),
-                via: "ssh",
+                via: "direct",
                 connected: true,
             }])
             .await;

@@ -39,14 +39,6 @@ fn step(machine: &Machine, k: &Kit) -> (String, Option<String>, Vec<El>) {
                 b("Check again", MachineAction::Retry, false),
             ],
         ),
-        MachineState::HostUnknown { fingerprints } => (
-            format!("Trust {label}?"),
-            Some(format!(
-                "Cotta hasn't connected to this host before. Check that its key fingerprint matches the one the host shows for itself (ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub on it):\n\n{}",
-                fingerprints.join("\n")
-            )),
-            vec![b("Trust and connect", MachineAction::TrustHost, true)],
-        ),
         MachineState::NotInstalled { can_install, command } => (
             format!("Cotta isn't installed on {name}"),
             command.clone().map(|c| format!("To install it by hand, run:\n{c}")),

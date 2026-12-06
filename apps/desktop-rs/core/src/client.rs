@@ -133,8 +133,8 @@ pub struct MachineClient {
 }
 
 impl MachineClient {
-    /// `base`: the daemon's origin (a direct `https://` address, or a tunnel); `http` carries the connection's TLS pin,
-    /// if any; `cloud` grants this app access.
+    /// `base`: the daemon's direct `https://` origin; `http` carries the connection's TLS pin; `cloud` grants this
+    /// app access.
     pub fn new(
         base: impl Into<String>,
         http: reqwest::Client,

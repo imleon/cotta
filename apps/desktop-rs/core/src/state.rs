@@ -15,10 +15,6 @@ pub enum MachineState {
         machine_id: String,
         fingerprint: String,
     },
-    /// SSH: the host's key isn't known yet; connecting needs the user to confirm these fingerprints.
-    HostUnknown {
-        fingerprints: Vec<String>,
-    },
     /// No daemon installed. `command`: the line to run on the machine to install it by hand.
     NotInstalled {
         can_install: bool,
@@ -89,7 +85,6 @@ impl std::fmt::Debug for MachineState {
                     MachineState::Checking => "Checking",
                     MachineState::SignedOut => "SignedOut",
                     MachineState::NotOnAccount { .. } => "NotOnAccount",
-                    MachineState::HostUnknown { .. } => "HostUnknown",
                     MachineState::NotInstalled { .. } => "NotInstalled",
                     MachineState::Installing { .. } => "Installing",
                     MachineState::Updating { .. } => "Updating",
@@ -107,7 +102,6 @@ impl std::fmt::Debug for MachineState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MachineAction {
     Retry,
-    TrustHost,
     Install,
     Start,
     Register,

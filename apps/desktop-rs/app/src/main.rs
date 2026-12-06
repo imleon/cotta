@@ -153,7 +153,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .key("new-in-folder");
     let add = IconButton::new(&rune_kit::glyphs::PLUS)
         .label("Add a machine")
-        .help("Add a machine over SSH…")
+        .help("Install Cotta on a machine over SSH…")
         .control_size(ControlSize::Small)
         .on_press(|s: &mut App| s.open_add_machine())
         .build(&k)

@@ -1,23 +1,23 @@
-//! The machines this app connects to: This Mac, the SSH machines the user added (kept in `machines.json`), and while
-//! signed in every other machine of the user's Cotta account, reached directly; each with its own connection task.
-use std::collections::{BTreeMap, HashMap};
+//! The machines this app connects to: This Mac, and while signed in every other machine of the user's Cotta account,
+//! reached directly; each with its own connection task. A machine joins the account by `cotta register` there, which
+//! this app can run over SSH as part of installing Cotta (`install_over_ssh`).
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::cloud::{Cloud, CloudMachine, CloudState, host_port};
 use crate::direct::{DirectOptions, spawn_direct};
 use crate::identity::ClientIdentity;
-use crate::machine::{MachineHandle, MachineOptions, Via, spawn_machine};
+use crate::install::{InstallHandle, InstallOptions, InstallState, spawn_install};
+use crate::machine::MachineHandle;
 use crate::ssh::{Ssh, valid_destination};
 use crate::state::MachineAction;
 
-/// This Mac's id; SSH machines get `ssh-…`, the account's machines reached directly `direct-<machine id>`.
+/// This Mac's id; the account's other machines are `direct-<machine id>`.
 pub const LOCAL_ID: &str = "local";
 const DIRECT_PREFIX: &str = "direct-";
 /// How often the account's machines are read while signed in.
@@ -26,7 +26,6 @@ const ACCOUNT_INTERVAL: Duration = Duration::from_secs(60);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MachineKind {
     Local,
-    Ssh,
     Direct,
 }
 
@@ -34,7 +33,7 @@ pub enum MachineKind {
 pub struct MachineEntry {
     pub id: String,
     pub kind: MachineKind,
-    /// "This Mac", the SSH destination, or the machine's name on the account.
+    /// "This Mac", or the machine's name on the account.
     pub label: String,
     /// A direct machine's address last connected at (`host:port`).
     pub address: Option<String>,
@@ -43,19 +42,8 @@ pub struct MachineEntry {
     pub handle: MachineHandle,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct SavedSsh {
-    id: String,
-    destination: String,
-}
-
 #[derive(Default, Serialize, Deserialize)]
 struct Saved {
-    #[serde(default)]
-    ssh: Vec<SavedSsh>,
-    /// The SSH machines seen on the account: one the account no longer has is forgotten here.
-    #[serde(default)]
-    on_account: Vec<String>,
     /// The address each of the account's machines was last connected at, by machine id.
     #[serde(default)]
     addresses: BTreeMap<String, String>,
@@ -78,9 +66,6 @@ struct Inner {
     entries: Mutex<Vec<MachineEntry>>,
     /// The account's machines as last read (empty when signed out).
     account_machines: Mutex<Vec<CloudMachine>>,
-    /// SSH machines seen on the account, with when the reading that saw them started (those loaded from disk: when the
-    /// app started). One missing from a later reading was removed from the account.
-    on_account: Mutex<HashMap<String, Instant>>,
     addresses: Mutex<BTreeMap<String, String>>,
     /// Asks for the account's machines to be read now (a machine connected, maybe newly registered).
     refresh: tokio::sync::Notify,
@@ -91,7 +76,7 @@ struct Inner {
 pub struct Directory(Arc<Inner>);
 
 impl Directory {
-    /// Starts This Mac's connection (made by the caller), those of the saved SSH machines, and following the account.
+    /// Starts This Mac's connection (made by the caller), and following the account.
     pub fn start(shared: Shared, cloud: Arc<Cloud>, local: MachineHandle) -> Directory {
         let saved: Saved = std::fs::read(shared.data_dir.join("machines.json"))
             .ok()
@@ -102,12 +87,11 @@ impl Directory {
             cloud,
             entries: Mutex::new(Vec::new()),
             account_machines: Mutex::new(Vec::new()),
-            on_account: Mutex::new(saved.on_account.iter().map(|id| (id.clone(), Instant::now())).collect()),
             addresses: Mutex::new(saved.addresses),
             refresh: tokio::sync::Notify::new(),
             list: watch::channel(Vec::new()).0,
         });
-        let mut entries = vec![MachineEntry {
+        let entries = vec![MachineEntry {
             id: LOCAL_ID.to_owned(),
             kind: MachineKind::Local,
             label: "This Mac".to_owned(),
@@ -115,7 +99,6 @@ impl Directory {
             interface: None,
             handle: local,
         }];
-        entries.extend(saved.ssh.iter().filter_map(|m| ssh_entry(&inner, m)));
         for entry in &entries {
             watch_entry(&inner, entry);
         }
@@ -135,11 +118,6 @@ impl Directory {
         &self.0.cloud
     }
 
-    /// Whether a machine is on the account (an SSH machine being added is not yet).
-    pub fn on_account(&self, id: &str) -> bool {
-        id.starts_with(DIRECT_PREFIX) || self.0.on_account.lock().unwrap().contains_key(id)
-    }
-
     pub fn entries(&self) -> Vec<MachineEntry> {
         self.0.entries.lock().unwrap().clone()
     }
@@ -148,34 +126,47 @@ impl Directory {
         self.0.list.subscribe()
     }
 
-    /// Adds an SSH machine and starts connecting to it; its id (an existing one's, if already added).
-    pub fn add_ssh(&self, destination: &str) -> Result<String, String> {
+    /// Installs Cotta over SSH on `destination` (an `~/.ssh/config` alias, `user@host`, `ssh://user@host:port`), lets
+    /// it listen at `listen` (none: the address SSH reached it at) and registers it to the account; once done, the
+    /// machine is listed as the account's.
+    pub fn install_over_ssh(&self, destination: &str, listen: Option<&str>) -> Result<InstallHandle, String> {
         let destination = destination.trim();
         if !valid_destination(destination) {
             return Err("Enter an SSH host: a ~/.ssh/config alias, user@host, or ssh://user@host:port.".to_owned());
         }
-        let mut entries = self.0.entries.lock().unwrap();
-        if let Some(existing) = entries.iter().find(|e| e.kind == MachineKind::Ssh && e.label == destination) {
-            return Ok(existing.id.clone());
+        let listen = listen.map(str::trim).filter(|l| !l.is_empty());
+        if listen.is_some_and(|l| l.starts_with('-') || l.chars().any(|c| c.is_whitespace() || c.is_control())) {
+            return Err("Enter the address this Mac reaches the machine at: an IP or host name.".to_owned());
         }
-        let id = new_id("ssh-");
-        let entry = ssh_entry(
-            &self.0,
-            &SavedSsh {
-                id: id.clone(),
-                destination: destination.to_owned(),
+        let shared = &self.0.shared;
+        let ssh = Ssh::new(destination, shared.data_dir.join("known_hosts"))?;
+        let handle = spawn_install(
+            &shared.runtime,
+            InstallOptions {
+                ssh,
+                listen: listen.map(str::to_owned),
+                release: shared.release.clone(),
+                account: self.0.cloud.clone(),
+                open_url: shared.open_url.clone(),
             },
-        )
-        .ok_or_else(|| "Cotta could not set up that machine.".to_owned())?;
-        watch_entry(&self.0, &entry);
-        entries.push(entry);
-        self.0.publish(&entries);
-        Ok(id)
+        );
+        // Done: the account has the machine now.
+        let (weak, mut state) = (Arc::downgrade(&self.0), handle.state.clone());
+        shared.runtime.spawn(async move {
+            while state.changed().await.is_ok() {
+                if matches!(*state.borrow(), InstallState::Done { .. }) {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.refresh.notify_one();
+                    }
+                    return;
+                }
+            }
+        });
+        Ok(handle)
     }
 
     /// Removes a machine other than This Mac from the account (so from every app of it), then forgets it here: its
-    /// connection ends. An SSH machine not on the account yet (being added) is only forgotten. The daemon there keeps
-    /// running. `done` gets what went wrong.
+    /// connection ends. The daemon there keeps running. `done` gets what went wrong.
     pub fn remove(&self, id: &str, done: impl FnOnce(Result<(), String>) + Send + 'static) {
         let machine_id = {
             let entries = self.0.entries.lock().unwrap();
@@ -228,9 +219,8 @@ impl Directory {
                         }
                     }
                     if signed_in {
-                        let started = Instant::now();
                         if let Some(machines) = inner.cloud.machines().await {
-                            inner.sync(machines, started);
+                            inner.sync(machines);
                             let connections = inner.connections();
                             inner.cloud.report_connections(&connections).await;
                         }
@@ -255,19 +245,6 @@ impl Directory {
 impl Inner {
     fn publish(&self, entries: &[MachineEntry]) {
         let saved = Saved {
-            ssh: entries
-                .iter()
-                .filter(|e| e.kind == MachineKind::Ssh)
-                .map(|e| SavedSsh {
-                    id: e.id.clone(),
-                    destination: e.label.clone(),
-                })
-                .collect(),
-            on_account: {
-                let mut ids: Vec<String> = self.on_account.lock().unwrap().keys().cloned().collect();
-                ids.sort();
-                ids
-            },
             addresses: self.addresses.lock().unwrap().clone(),
         };
         if let Err(error) = write_private(
@@ -279,7 +256,7 @@ impl Inner {
         self.list.send_replace(entries.to_vec());
     }
 
-    /// The key of This Mac's or an SSH machine, as first seen.
+    /// This Mac's key, as first seen.
     fn fingerprint(&self, entry: &MachineEntry) -> Option<String> {
         #[derive(Deserialize)]
         struct Known {
@@ -318,7 +295,6 @@ impl Inner {
                     machine_id: self.machine_id(entry)?,
                     via: match entry.kind {
                         MachineKind::Local => "local",
-                        MachineKind::Ssh => "ssh",
                         MachineKind::Direct => "direct",
                     },
                     connected: entry.handle.current().ready(),
@@ -327,7 +303,7 @@ impl Inner {
             .collect()
     }
 
-    /// Ends an SSH or direct machine's connection and drops what this app remembered for it.
+    /// Ends a direct machine's connection and drops what this app remembered for it.
     fn forget(&self, id: &str) {
         let mut entries = self.entries.lock().unwrap();
         let Some(at) = entries.iter().position(|e| e.id == id && e.kind != MachineKind::Local) else {
@@ -335,11 +311,9 @@ impl Inner {
         };
         let entry = entries.remove(at);
         entry.handle.act(MachineAction::Close);
-        self.on_account.lock().unwrap().remove(id);
         if let Some(machine_id) = id.strip_prefix(DIRECT_PREFIX) {
             self.addresses.lock().unwrap().remove(machine_id);
         }
-        let _ = std::fs::remove_file(self.shared.data_dir.join("machines").join(format!("{id}.json")));
         self.publish(&entries);
     }
 
@@ -364,27 +338,8 @@ impl Inner {
         self.publish(&entries);
     }
 
-    /// Takes a reading of the account's machines: SSH machines it no longer has are forgotten, and every other machine
-    /// of it (not This Mac, nor one here over SSH) is reached directly.
-    fn sync(self: &Arc<Self>, machines: Vec<CloudMachine>, started: Instant) {
-        // The SSH machines the account has are confirmed; those confirmed before this reading began and missing from
-        // it were removed from the account (by this app or another) and are forgotten.
-        let mut gone = Vec::new();
-        {
-            let entries = self.entries.lock().unwrap();
-            let mut on_account = self.on_account.lock().unwrap();
-            for entry in entries.iter().filter(|e| e.kind == MachineKind::Ssh) {
-                let Some(fingerprint) = self.fingerprint(entry) else { continue };
-                if machines.iter().any(|m| m.fingerprint == fingerprint) {
-                    on_account.insert(entry.id.clone(), started);
-                } else if on_account.get(&entry.id).is_some_and(|seen| *seen < started) {
-                    gone.push(entry.id.clone());
-                }
-            }
-        }
-        for id in gone {
-            self.forget(&id);
-        }
+    /// Takes a reading of the account's machines: every one but This Mac is reached directly.
+    fn sync(self: &Arc<Self>, machines: Vec<CloudMachine>) {
         let previous = std::mem::replace(&mut *self.account_machines.lock().unwrap(), machines.clone());
         let mut entries = self.entries.lock().unwrap();
         self.reconcile_direct(&mut entries, &previous);
@@ -450,47 +405,6 @@ fn watch_entry(inner: &Arc<Inner>, entry: &MachineEntry) {
             }
         }
     });
-}
-
-fn new_id(prefix: &str) -> String {
-    format!("{prefix}{}", URL_SAFE_NO_PAD.encode(rand::random::<[u8; 6]>()))
-}
-
-/// Ids name files: only what this app makes.
-fn valid_id(id: &str, prefix: &str) -> bool {
-    id.strip_prefix(prefix)
-        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)))
-}
-
-fn ssh_entry(inner: &Inner, saved: &SavedSsh) -> Option<MachineEntry> {
-    let shared = &inner.shared;
-    if !valid_id(&saved.id, "ssh-") {
-        return None;
-    }
-    let ssh = Ssh::new(&saved.destination, shared.data_dir.join("known_hosts")).ok()?;
-    let handle = spawn_machine(
-        &shared.runtime,
-        shared.identity.clone(),
-        MachineOptions {
-            cli: ssh.cli(),
-            via: Via::Ssh(ssh),
-            label: saved.destination.clone(),
-            known_file: shared.data_dir.join("machines").join(format!("{}.json", saved.id)),
-            start_args: vec!["service".into(), "install".into()],
-            release: shared.release.clone(),
-            register_name: None,
-            open_url: shared.open_url.clone(),
-            account: inner.cloud.clone(),
-        },
-    );
-    Some(MachineEntry {
-        id: saved.id.clone(),
-        kind: MachineKind::Ssh,
-        label: saved.destination.clone(),
-        address: None,
-        interface: None,
-        handle,
-    })
 }
 
 fn direct_entry(inner: &Arc<Inner>, machine: &CloudMachine) -> MachineEntry {

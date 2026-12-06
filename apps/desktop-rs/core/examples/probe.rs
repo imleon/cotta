@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use cotta_core::cli::DaemonCli;
 use cotta_core::identity::{ClientIdentity, default_store};
-use cotta_core::machine::{MachineOptions, Via, spawn_machine};
+use cotta_core::machine::{MachineOptions, spawn_machine};
 use cotta_core::state::MachineState;
 use cotta_core::timeline::{SessionTimeline, decode_event, decode_timeline};
 use futures_util::StreamExt;
@@ -30,7 +30,6 @@ fn main() {
         runtime.handle(),
         identity,
         MachineOptions {
-            via: Via::Local,
             cli: DaemonCli::local(cli),
             label: "This Mac".into(),
             known_file: cotta_core::paths::data_dir().join("machines/local.json"),

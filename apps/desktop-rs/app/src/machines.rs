@@ -1,12 +1,14 @@
-//! The machines in the sidebar: each one's row, the sign-in to the account, and the dialogs to add a machine (over
-//! SSH) and to remove one. The account's other machines are listed on their own, reached directly.
+//! The machines in the sidebar: each one's row, the sign-in to the account, and the dialogs to add a machine
+//! (installing Cotta on it over SSH) and to remove one. The account's machines are listed on their own, reached
+//! directly.
 use cotta_core::cloud::CloudState;
 use cotta_core::directory::MachineKind;
+use cotta_core::install::{InstallAction, InstallState};
 use rune::{El, col, row, text};
 use rune_kit::shell::{RowStatus, SidebarRow};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, TextInput};
 
-use crate::state::App;
+use crate::state::{AddMachine, App};
 
 /// A machine's row: its name and how it is; machines other than This Mac can be removed from it.
 pub fn sidebar_row(s: &App, m: usize, k: &Kit) -> El {
@@ -14,10 +16,6 @@ pub fn sidebar_row(s: &App, m: usize, k: &Kit) -> El {
     let id = machine.id.clone();
     let open = machine.open;
     let mut subtitle = crate::setup::status(&machine.state).to_owned();
-    // Every machine is on the account: one that isn't yet is being added.
-    if machine.kind != MachineKind::Local && !machine.state.ready() && !s.core.directory.on_account(&machine.id) {
-        subtitle = format!("Adding · {subtitle}");
-    }
     if let Some(error) = &machine.projects_error
         && machine.state.ready()
     {
@@ -47,7 +45,7 @@ pub fn sidebar_row(s: &App, m: usize, k: &Kit) -> El {
 /// The main pane when no machine is chosen and This Mac has no Cotta: the ways to a machine.
 pub fn no_machine_view(s: &App, k: &Kit) -> El {
     let body = if s.machines.len() <= 1 {
-        "Your Cotta account has no machines yet. Add one over SSH, or use this Mac too. A machine you register with `cotta register` shows up here on its own."
+        "Your Cotta account has no machines yet. Add one (Cotta installs itself there over SSH), or use this Mac too. A machine you register with `cotta register` shows up here on its own."
     } else {
         "Choose one of your machines in the sidebar, add another, or use this Mac too."
     };
@@ -176,71 +174,7 @@ pub fn account_footer(s: &App, k: &Kit) -> El {
 /// The Add machine and Remove machine dialogs, when open.
 pub fn build(s: &App, k: &Kit, layer: &mut Vec<El>) {
     if let Some(adding) = &s.adding {
-        let (label, placeholder, note) = (
-            "SSH host",
-            "an ~/.ssh/config alias, user@host, or ssh://user@host:port",
-            "Cotta connects with your ssh setup (~/.ssh/config, keys and ssh-agent) and never asks for a password. A machine you register to your account with `cotta register` (and `cotta connect --listen <address>`) shows up on its own.",
-        );
-        let mut body = col().w_full().gap(8.0).px(16.0).pb(16.0).child(
-            TextInput::new(&adding.destination)
-                .label(label)
-                .placeholder(placeholder)
-                .width(None)
-                .text_style(k.ty.mono)
-                .on_edit(|s: &mut App| match s.adding.as_mut() {
-                    Some(adding) => &mut adding.destination,
-                    None => &mut s.spare,
-                })
-                .on_submit(|s: &mut App, _| s.add_machine())
-                .build(k)
-                .key("machine-destination"),
-        );
-        if let Some(error) = &adding.error {
-            body = body.child(text(error.clone()).font(k.ty.small).color(k.c.text_muted).wrap());
-        }
-        body = body.child(text(note).font(k.ty.small).color(k.c.text_faint).wrap());
-        let local_hidden = s.machines.iter().any(|m| s.hidden(m));
-        if local_hidden {
-            body = body.child(
-                Button::new("Use this Mac too")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut App| s.use_this_mac())
-                    .build(k)
-                    .key("machine-local"),
-            );
-        }
-        body = body.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(col().grow(1.0))
-                .child(
-                    Button::new("Cancel")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut App| s.adding = None)
-                        .build(k)
-                        .key("machine-cancel"),
-                )
-                .child(
-                    Button::new("Add")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Small)
-                        .disabled(adding.destination.text.trim().is_empty())
-                        .on_press(|s: &mut App| s.add_machine())
-                        .build(k)
-                        .key("machine-add"),
-                ),
-        );
-        Dialog::new("add-machine", "Add a machine")
-            .description("A Linux or Mac with your Claude Code sessions. Cotta runs its daemon there.")
-            .open(true)
-            .width(480.0)
-            .fit()
-            .on_close(|s: &mut App| s.adding = None)
-            .child(body)
-            .build(k, layer);
+        add_dialog(s, adding, k, layer);
     }
     if let Some(removing) = &s.removing {
         let name = s.machine(&removing.id).map(|m| m.label.clone());
@@ -283,4 +217,135 @@ pub fn build(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .child(body)
             .build(k, layer);
     }
+}
+
+/// Add machine: Cotta installs itself on it over SSH, lets it listen for direct connections and registers it to the
+/// account; then the machine is the account's, reached directly.
+fn add_dialog(s: &App, adding: &AddMachine, k: &Kit, layer: &mut Vec<El>) {
+    let small = |label: &str, primary: bool| {
+        Button::new(label)
+            .variant(if primary { ButtonVariant::Contrast } else { ButtonVariant::Ghost })
+            .control_size(ControlSize::Small)
+    };
+    let mut body = col().w_full().gap(8.0).px(16.0).pb(16.0);
+    let mut actions = row().w_full().gap(8.0).child(col().grow(1.0));
+    match &adding.install {
+        None => {
+            body = body
+                .child(
+                    TextInput::new(&adding.destination)
+                        .label("SSH host")
+                        .placeholder("an ~/.ssh/config alias, user@host, or ssh://user@host:port")
+                        .width(None)
+                        .text_style(k.ty.mono)
+                        .on_edit(|s: &mut App| match s.adding.as_mut() {
+                            Some(adding) => &mut adding.destination,
+                            None => &mut s.spare,
+                        })
+                        .on_submit(|s: &mut App, _| s.add_machine())
+                        .build(k)
+                        .key("machine-destination"),
+                )
+                .child(
+                    TextInput::new(&adding.listen)
+                        .label("Address this Mac reaches it at (optional)")
+                        .placeholder("the one SSH reaches it at")
+                        .width(None)
+                        .text_style(k.ty.mono)
+                        .on_edit(|s: &mut App| match s.adding.as_mut() {
+                            Some(adding) => &mut adding.listen,
+                            None => &mut s.spare,
+                        })
+                        .on_submit(|s: &mut App, _| s.add_machine())
+                        .build(k)
+                        .key("machine-listen"),
+                );
+            if let Some(error) = &adding.error {
+                body = body.child(text(error.clone()).font(k.ty.small).color(k.c.text_muted).wrap());
+            }
+            body = body.child(
+                text("Cotta uses your ssh setup (~/.ssh/config, keys and ssh-agent) to install itself there, never a password, and connects to it directly from then on. A machine you register to your account with `cotta register` (and `cotta connect --listen <address>`) shows up on its own.")
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .wrap(),
+            );
+            if s.machines.iter().any(|m| s.hidden(m)) {
+                body = body.child(
+                    small("Use this Mac too", false)
+                        .on_press(|s: &mut App| s.use_this_mac())
+                        .build(k)
+                        .key("machine-local"),
+                );
+            }
+            actions = actions
+                .child(
+                    small("Cancel", false)
+                        .on_press(|s: &mut App| s.adding = None)
+                        .build(k)
+                        .key("machine-cancel"),
+                )
+                .child(
+                    small("Install", true)
+                        .disabled(adding.destination.text.trim().is_empty())
+                        .on_press(|s: &mut App| s.add_machine())
+                        .build(k)
+                        .key("machine-add"),
+                );
+        }
+        Some((_, state)) => {
+            let (title, detail) = match state {
+                InstallState::Step { step, line } => (step.clone(), line.clone()),
+                InstallState::HostUnknown { fingerprints } => (
+                    format!("Trust {}?", adding.destination.text.trim()),
+                    Some(format!(
+                        "Cotta hasn't connected to this host before. Check that its key fingerprint matches the one the host shows for itself (ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub on it):\n\n{}",
+                        fingerprints.join("\n")
+                    )),
+                ),
+                InstallState::Registering { user_code } => (
+                    "Registering it to your Cotta account…".to_owned(),
+                    user_code.as_ref().map(|c| format!("Code {c}")),
+                ),
+                InstallState::Done { .. } => ("Done".to_owned(), None),
+                InstallState::Failed { message, details } => (message.clone(), details.clone()),
+            };
+            body = body.child(text(title).font(k.ty.small_medium).color(k.c.text_base).wrap());
+            if let Some(detail) = detail {
+                body = body.child(text(detail).font(k.ty.small).color(k.c.text_muted).wrap().selectable(true));
+            }
+            actions = actions.child(
+                small("Stop", false)
+                    .on_press(|s: &mut App| s.stop_install())
+                    .build(k)
+                    .key("machine-stop"),
+            );
+            match state {
+                InstallState::HostUnknown { .. } => {
+                    actions = actions.child(
+                        small("Trust and continue", true)
+                            .on_press(|s: &mut App| s.act_on_install(InstallAction::TrustHost))
+                            .build(k)
+                            .key("machine-trust"),
+                    );
+                }
+                InstallState::Failed { .. } => {
+                    actions = actions.child(
+                        small("Retry", true)
+                            .on_press(|s: &mut App| s.act_on_install(InstallAction::Retry))
+                            .build(k)
+                            .key("machine-retry"),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    Dialog::new("add-machine", "Add a machine")
+        .description("A Linux or Mac with your Claude Code sessions. Cotta installs its daemon there over SSH.")
+        .open(true)
+        .width(520.0)
+        .fit()
+        .on_close(|s: &mut App| s.adding = None)
+        .child(body.child(actions))
+        .build(k, layer);
 }

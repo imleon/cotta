@@ -128,21 +128,6 @@ export type MachineAddress = z.infer<typeof machineAddressSchema>
 /** A client key's id, as daemons and apps compute it: base64url(SHA-256(raw Ed25519 public key)). */
 export const clientIdSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/)
 
-/**
- * A client a machine trusts (or once trusted), as the machine reports it with its heartbeat: metadata only, never a
- * token. The cloud shows it in the machine's authorization view; only the machine decides who it trusts.
- */
-export const reportedClientSchema = z.strictObject({
-  clientId: clientIdSchema,
-  name: z.string().min(1).max(100),
-  fingerprint: z.string().min(1).max(100),
-  approvedAtMs: z.number().int().nonnegative(),
-  revokedAtMs: z.number().int().nonnegative().nullable(),
-})
-export type ReportedClient = z.infer<typeof reportedClientSchema>
-/** The most clients one heartbeat reports (the newest first). */
-export const MAX_REPORTED_CLIENTS = 100
-
 export const machineHeartbeatRequestSchema = z.strictObject({
   timestampMs: z.number().int().nonnegative(),
   version: z.string().min(1).max(64),
@@ -151,19 +136,14 @@ export const machineHeartbeatRequestSchema = z.strictObject({
   addresses: z.array(machineAddressSchema).max(8).optional(),
   /** The network interface the direct listener is on (`en0`, `tailscale0`); with `addresses` only. */
   directInterface: z.string().min(1).max(64).optional(),
-  /** The clients this machine trusts or has revoked; absent from daemons before Cloud P1. */
-  clients: z.array(reportedClientSchema).max(MAX_REPORTED_CLIENTS).optional(),
+  /** Ignored: the clients a daemon from before the account's access grants trusted (it paired them itself). */
+  clients: z.array(z.unknown()).max(100).optional(),
 })
 export type MachineHeartbeatRequest = z.infer<typeof machineHeartbeatRequestSchema>
 
 export const machineHeartbeatResponseSchema = z.object({
   ok: z.literal(true),
   serverTimeMs: z.number(),
-  /**
-   * Clients this machine should stop trusting: revoked from the account, for this machine or all of its machines. Only
-   * ever narrows access; sent while the machine still reports the client as trusted.
-   */
-  revokeClients: z.array(clientIdSchema).max(MAX_REPORTED_CLIENTS).optional(),
   /** The account this machine belongs to now (absent from older clouds). */
   accountId: z.string().optional(),
   /** The current grant-signing keys: a grant signed by any other key is refused. */
@@ -223,10 +203,6 @@ export function compareVersions(a: string, b: string): number {
   return 0
 }
 
-/** A client in a machine's authorization view on the web: as the machine last reported it, and any revocation still on its way. */
-export const machineClientSchema = reportedClientSchema.extend({ revocationPending: z.boolean() })
-export type MachineClient = z.infer<typeof machineClientSchema>
-
 /**
  * Desktop app sign-in (stage 5): the app opens `/v1/auth/github/login?client=app&redirect=<loopback>&state=…&challenge=…`
  * in the system browser; after GitHub the cloud sends the browser back to the app's loopback callback with a one-time
@@ -242,8 +218,8 @@ export const appLoginExchangeRequestSchema = z.strictObject({
   /** Shown on the web where the user can revoke this app's access. */
   name: machineName,
   /**
-   * The app's client key id, the one machines trust it by: revoking the app everywhere also revokes this key on every
-   * machine of the account. Unproven (it only ever narrows access, within this account).
+   * The app's client key id, the one its access grants are for: revoking the app has every machine of the account
+   * refuse this key's grants. Unproven (it only ever narrows access, within this account).
    */
   clientId: clientIdSchema.optional(),
 })
@@ -256,20 +232,18 @@ export const appLoginQuerySchema = z.object({ state: appLoginToken, challenge: z
 
 export const accountSessionResponseSchema = z.object({ account: z.object({ githubLogin: z.string() }) })
 
-/** How an app reaches a machine: on the Mac it runs on, over SSH, or directly. */
-export const connectionViaSchema = z.enum(['local', 'ssh', 'direct'])
-export type ConnectionVia = z.infer<typeof connectionViaSchema>
-
-/** What an app reports: every machine of the account it is set up to reach, and whether it is connected now. */
+/**
+ * What an app reports: every machine of the account it reaches (all directly, This Mac at its loopback address too),
+ * and whether it is connected now. `via` is ignored: apps from before every connection was direct send it.
+ */
 export const appConnectionsRequestSchema = z.strictObject({
-  connections: z.array(z.strictObject({ machineId: z.string().min(1).max(64), via: connectionViaSchema, connected: z.boolean() })).max(100),
+  connections: z.array(z.strictObject({ machineId: z.string().min(1).max(64), via: z.string().max(16).optional(), connected: z.boolean() })).max(100),
 })
 export type AppConnectionsRequest = z.infer<typeof appConnectionsRequestSchema>
 
 /** One of an app's connections, as listed. `connected` is false once the app stops reporting (it quit, or went away). */
 export const appConnectionSchema = z.object({
   machineId: z.string(),
-  via: connectionViaSchema,
   connected: z.boolean(),
   lastConnectedAtMs: z.number().nullable(),
   reportedAtMs: z.number(),

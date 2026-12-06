@@ -51,13 +51,11 @@ pub struct CloudAddress {
     pub removing: bool,
 }
 
-/// How this app reaches one of the account's machines, as reported to the account.
+/// One of the account's machines this app reaches (directly, This Mac too), as reported to the account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
     pub machine_id: String,
-    /// `local` or `direct`.
-    pub via: &'static str,
     pub connected: bool,
 }
 
@@ -604,10 +602,7 @@ pub(crate) mod tests {
                 } else if head.starts_with("PUT /v1/auth/apps/current/connections") {
                     assert!(head.contains("Bearer tok") || head.contains("bearer tok"));
                     let body: serde_json::Value = serde_json::from_str(body).unwrap();
-                    assert_eq!(
-                        body,
-                        json!({ "connections": [{ "machineId": "m1", "via": "direct", "connected": true }] })
-                    );
+                    assert_eq!(body, json!({ "connections": [{ "machineId": "m1", "connected": true }] }));
                     r#"{"ok":true,"accepted":1}"#.to_owned()
                 } else if head.starts_with("DELETE /v1/machines/m1") {
                     assert!(head.contains("Bearer tok") || head.contains("bearer tok"));
@@ -678,7 +673,6 @@ pub(crate) mod tests {
         cloud
             .report_connections(&[Connection {
                 machine_id: "m1".into(),
-                via: "direct",
                 connected: true,
             }])
             .await;

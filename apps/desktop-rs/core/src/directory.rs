@@ -285,7 +285,7 @@ impl Inner {
             .map(|m| m.machine_id.clone())
     }
 
-    /// How this app reaches the account's machines now: every machine here that the account has.
+    /// The account's machines this app reaches now: every machine here that the account has.
     fn connections(&self) -> Vec<crate::cloud::Connection> {
         let entries = self.entries.lock().unwrap().clone();
         entries
@@ -293,10 +293,6 @@ impl Inner {
             .filter_map(|entry| {
                 Some(crate::cloud::Connection {
                     machine_id: self.machine_id(entry)?,
-                    via: match entry.kind {
-                        MachineKind::Local => "local",
-                        MachineKind::Direct => "direct",
-                    },
                     connected: entry.handle.current().ready(),
                 })
             })

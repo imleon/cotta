@@ -54,11 +54,9 @@
       .topology { width: 100%; height: auto; display: block; }
       .topology text { font: 13px system-ui, sans-serif; fill: var(--fg); }
       .topology text.sub { font-size: 11px; fill: var(--muted); }
-      .topology text.via { font-size: 11px; }
       .topology .node { fill: var(--card); stroke: var(--line); }
       .topology .edge { fill: none; stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 5 4; }
       .topology .edge.connected { stroke: var(--ok); stroke-width: 2; stroke-dasharray: none; }
-      .topology .label { fill: var(--card); stroke: var(--line); }
     </style>
   </head>
   <body>
@@ -308,52 +306,13 @@
           }),
           element('ul', {}, ...(machine.addresses.length ? machine.addresses.map(listener) : [emptyItem('Not listening for direct connections.')])),
         )
-        const clients = element('div')
-        const trust = section(
-          heading('Trusted apps'),
-          element('p', { className: 'muted small', textContent: 'The apps this machine trusts, as it last reported them. Only the machine decides who it trusts; from here you can have it stop trusting one.' }),
-          clients,
-        )
         const danger = element(
           'section',
           { className: 'danger' },
           heading('Remove from account', action('Remove', () => remove(machine), 'danger compact')),
-          element('p', { className: 'muted small', textContent: 'Removing changes only which account the machine belongs to. Apps it already trusts can still reach it: revoke them above first to take their access away. To add it again, run cotta register on it.' }),
+          element('p', { className: 'muted small', textContent: 'Removed, the machine leaves every app of your account and stops admitting them at its next check-in. To add it again, run cotta register on it.' }),
         )
-        view.replaceChildren(back, overview, listeners, trust, danger)
-        await renderClients(machine, clients)
-      }
-
-      async function renderClients(machine, container) {
-        const { reported, clients } = await getJson(`/v1/machines/${encodeURIComponent(machine.machineId)}/clients`)
-        if (!reported) {
-          container.replaceChildren(element('p', { className: 'muted', textContent: 'Shown once the machine runs Cotta 0.2.0-alpha.21 or later.' }))
-          return
-        }
-        const item = (client) => {
-          const state = client.revokedAtMs !== null ? `revoked ${time(client.revokedAtMs)}` : client.revocationPending ? 'revoking at its next check-in (about a minute while online)…' : `trusted since ${time(client.approvedAtMs)}`
-          const revoke =
-            client.revokedAtMs === null && !client.revocationPending
-              ? action('Revoke', async () => {
-                  if (!confirm(`Have ${machine.name} stop trusting ${client.name}? The same app key can never be trusted again; that app has to pair anew.`)) return
-                  await json('POST', `/v1/machines/${encodeURIComponent(machine.machineId)}/clients/${encodeURIComponent(client.clientId)}/revoke`)
-                  await renderClients(machine, container)
-                }, 'danger compact')
-              : null
-          return element(
-            'li',
-            {},
-            element('div', { className: 'row spread' }, element('strong', { textContent: client.name }), revoke),
-            element('div', { className: 'muted small', textContent: state }),
-            element('div', { className: 'mono muted', textContent: client.fingerprint }),
-          )
-        }
-        const active = clients.filter((client) => client.revokedAtMs === null)
-        const revoked = clients.filter((client) => client.revokedAtMs !== null)
-        container.replaceChildren(
-          element('ul', {}, ...(active.length ? active.map(item) : [emptyItem('No trusted apps.')])),
-          revoked.length ? element('details', {}, element('summary', { textContent: `Revoked (${revoked.length})` }), element('ul', {}, ...revoked.map(item))) : null,
-        )
+        view.replaceChildren(back, overview, listeners, danger)
       }
 
       async function rename(machine) {
@@ -385,7 +344,7 @@
             element('p', {
               className: 'muted small',
               textContent:
-                'Cotta Desktop signs in here to find your machines and their addresses. Sign out ends that sign-in only; the machines still trust the app. Revoke everywhere also has every machine stop trusting it — for a lost or retired Mac.',
+                'Cotta Desktop signs in here to use your machines: every machine of your account admits a signed-in app. Revoking one signs it out and has every machine turn it away (machines offline now do so when they next check in).',
             }),
             apps,
           ),
@@ -400,24 +359,14 @@
         const { apps } = await getJson('/v1/auth/apps')
         list.replaceChildren(...(apps.length ? [] : [emptyItem('No apps signed in.')]))
         for (const app of apps) {
-          const actions = element(
-            'span',
-            { className: 'row' },
-            action('Sign out', async () => {
+          const actions = action(
+            'Revoke',
+            async () => {
+              if (!confirm(`Revoke ${app.name}? It is signed out and can no longer reach any machine of your account, until it signs in again.`)) return
               await json('DELETE', `/v1/auth/apps/${encodeURIComponent(app.id)}`)
               await renderApps(list)
-            }),
-            app.clientId
-              ? action(
-                  'Revoke everywhere',
-                  async () => {
-                    if (!confirm(`Sign ${app.name} out and have every machine stop trusting it? Machines offline now do so when they next check in. The same app key can never be trusted again.`)) return
-                    await json('POST', `/v1/auth/apps/${encodeURIComponent(app.id)}/revoke`)
-                    await renderApps(list)
-                  },
-                  'danger compact',
-                )
-              : null,
+            },
+            'danger compact',
           )
           list.append(element('li', {}, element('div', { className: 'row spread' }, element('strong', { textContent: app.name }), actions), element('div', { className: 'muted small', textContent: usage(app) })))
         }
@@ -437,7 +386,7 @@
         }
       }
 
-      // ---- Topology: which apps reach which machines, and how ----
+      // ---- Topology: which apps reach which machines ----
 
       const SVG = 'http://www.w3.org/2000/svg'
       const svg = (tag, attributes = {}, ...children) => {
@@ -452,7 +401,6 @@
         return node
       }
       const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text)
-      const VIA = { local: 'This Mac', ssh: 'SSH', direct: 'Direct' }
 
       async function renderTopology() {
         const [{ apps }, { machines }] = await Promise.all([getJson('/v1/auth/apps'), getJson('/v1/machines')])
@@ -473,8 +421,6 @@
         const appY = (index) => top(nodes.length, index)
         const machineY = (index) => top(machines.length, index)
         const edges = svg('g')
-        const labels = svg('g')
-        const placed = []
         nodes.forEach((app, a) => {
           for (const connection of app.connections) {
             const m = machines.findIndex((machine) => machine.machineId === connection.machineId)
@@ -483,18 +429,9 @@
             const middle = (x1 + x2) / 2
             const title = svg('title')
             title.textContent = connection.connected
-              ? `${VIA[connection.via]}: connected now`
-              : `${VIA[connection.via]}: not connected${connection.lastConnectedAtMs ? ` · last ${ago(connection.lastConnectedAtMs)}` : ''}`
+              ? 'connected now'
+              : `not connected${connection.lastConnectedAtMs ? ` · last ${ago(connection.lastConnectedAtMs)}` : ''}`
             edges.append(svg('path', { class: `edge${connection.connected ? ' connected' : ''}`, d: `M ${x1} ${y1} C ${middle} ${y1}, ${middle} ${y2}, ${x2} ${y2}` }, title))
-            // The label sits on its own line, at the first point along it clear of the labels placed so far.
-            const along = (t) => {
-              const u = 1 - t
-              return [u * u * u * x1 + 3 * u * t * (u * middle + t * middle) + t * t * t * x2, u * u * u * y1 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y2]
-            }
-            const clear = ([x, y]) => placed.every(([px, py]) => Math.abs(px - x) > 64 || Math.abs(py - y) > 22)
-            const [lx, ly] = [0.5, 0.35, 0.65, 0.25, 0.75, 0.15, 0.85].map(along).find(clear) ?? along(0.5)
-            placed.push([lx, ly])
-            labels.append(svg('rect', { class: 'label', x: lx - 30, y: ly - 10, width: 60, height: 20, rx: 10 }), svgText(lx, ly + 4, VIA[connection.via], 'via', 'middle'))
           }
         })
         const appNodes = nodes.map((app, a) =>
@@ -518,7 +455,7 @@
             svgText(right + 12, machineY(m) + 35, clip(`${machine.online ? 'online' : 'offline'}${where}`, 36), 'sub'),
           )
         })
-        const picture = svg('svg', { class: 'topology', viewBox: `0 0 ${width} ${height}`, role: 'img', 'aria-label': 'Apps and the machines they reach' }, edges, labels, ...appNodes, ...machineNodes)
+        const picture = svg('svg', { class: 'topology', viewBox: `0 0 ${width} ${height}`, role: 'img', 'aria-label': 'Apps and the machines they reach' }, edges, ...appNodes, ...machineNodes)
         view.replaceChildren(
           section(
             heading('Topology', action('Refresh', renderTopology)),

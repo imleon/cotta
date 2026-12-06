@@ -2,10 +2,9 @@ import { removeStaleShimLogs } from './claude-cli/shim-child.js'
 import { createClaudeCodeApi, projectIdFromPath, projectPathFromId } from './claude-code-api.js'
 import { createClaudeSessionRegistry } from './claude-session-registry.js'
 import { ClientAuthenticator } from './client-auth.js'
-import { type DirectAddress, readMachineRecord, startCloudHeartbeat } from './cloud-registration.js'
+import { accountTrust, type DirectAddress, machineRecordReader, startCloudHeartbeat } from './cloud-registration.js'
 import { assertNoLegacyDatabase, cottaVersion } from './cotta-home.js'
 import { createCottaDatabase } from './database.js'
-import { DirectPairing } from './direct-pairing.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
 import { LiveRuntimeStore } from './live-runtime-store.js'
 import { LiveTurnManager } from './live-turn-manager.js'
@@ -25,7 +24,6 @@ import { TerminalRegistry } from './terminal-registry.js'
 import { SqliteTerminalStore } from './terminal-store.js'
 import { TokenUsageStore } from './token-usage-store.js'
 import type { TranscriptIndexStore } from './transcript-index-store.js'
-import { TrustedClientStore } from './trusted-clients.js'
 import { TurnMetaTranscriptStore } from './turn-meta-transcript.js'
 import { resolveTurnOptions, validateTurnOptions } from './turn-options.js'
 import { TurnOptionsStore } from './turn-options-store.js'
@@ -187,35 +185,21 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
   const requestLedger = new RequestLedger(cottaDb)
   requestLedger.prune()
   const machineIdentity = loadOrCreateMachineIdentity()
-  const trustedClients = new TrustedClientStore(cottaDb)
-  const clientAuthenticator = new ClientAuthenticator(trustedClients, machineIdentity)
-  const directPairing = new DirectPairing(cottaDb, trustedClients)
+  const machineRecord = machineRecordReader()
+  // The apps of this machine's account get in (see client-auth); a machine on no account admits none.
+  const clientAuthenticator = new ClientAuthenticator(() => accountTrust(machineRecord()), machineIdentity)
   // Where the direct listener is reachable; the host sets it once it runs the listener (see runServer).
   let directAddresses: () => DirectAddress[] = () => []
   console.log(`Machine identity ${machineIdentity.fingerprint}`)
   // Unregistered machines still run locally; registering (`cotta register`, or from Desktop) turns on cloud presence
   // at the next heartbeat, without a restart.
-  if (!readMachineRecord()) console.log('Machine is not registered with the cloud yet; run cotta register.')
+  if (!machineRecord()) console.log('Machine is not on a Cotta account yet, so no app can use it; run cotta register.')
   const stopCloudHeartbeat = startCloudHeartbeat({
     identity: machineIdentity,
-    record: () => readMachineRecord(),
+    record: machineRecord,
     version: cottaVersion(),
     addresses: () => directAddresses(),
-    clients: {
-      list: () =>
-        trustedClients.list({ includeRevoked: true }).map((client) => ({
-          clientId: client.clientId,
-          name: client.name,
-          fingerprint: client.fingerprint,
-          approvedAtMs: client.approvedAtMs,
-          revokedAtMs: client.revokedAtMs,
-        })),
-      revoke: (clientIds) => {
-        for (const client of trustedClients.revokeIds(clientIds)) console.log(`Client revoked from your Cotta account: ${client.name} (${client.clientId.slice(0, 12)})`)
-      },
-    },
   })
-  clientAuthenticator.clientsChanged = () => void stopCloudHeartbeat.beatNow()
   const sessionContextUsageStore = new SessionContextUsageStore(cottaDb)
   const sessionPinStore = new SessionPinStore(cottaDb)
   const turnMetaStore = new TurnMetaTranscriptStore(cottaDb, { settingsStore })
@@ -367,7 +351,6 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
     terminalRegistry,
     machineIdentity,
     clientAuthenticator,
-    directPairing,
     /** Tells the heartbeat where the direct listener is reachable now. */
     setDirectAddresses(source: () => DirectAddress[]): void {
       directAddresses = source

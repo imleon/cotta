@@ -1,7 +1,6 @@
 import { z } from 'zod'
 import {
   askUserQuestionDecisionRequestSchema,
-  authClientSchema,
   claudeCliStatusSchema,
   createTurnRequestSchema,
   createTurnResponseSchema,
@@ -94,8 +93,6 @@ export const subagentListV2Schema = listV2Schema(turnSubagentNodeSchema)
 export const subagentTimelineV2Schema = z.object({ agentId: z.string(), turns: z.array(turnV2Schema) })
 
 export const toolResultTextV2Schema = z.object({ text: z.string(), isError: z.boolean().optional() })
-
-export const authClientListV2Schema = listV2Schema(authClientSchema)
 
 /** `GET /api/v2/events`: what changed on the machine; clients re-read the lists concerned. */
 export const machineEventV2Schema = z.discriminatedUnion('type', [

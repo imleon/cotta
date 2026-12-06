@@ -1,18 +1,20 @@
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import {
+  type GrantKey,
+  type GrantRevocation,
+  grantKeySchema,
+  grantRevocationSchema,
   MACHINE_HEARTBEAT_INTERVAL_MS,
   MACHINE_HEARTBEAT_SIGNATURE_HEADER,
-  MAX_REPORTED_CLIENTS,
   type MachineHeartbeatRequest,
   machineHeartbeatMessage,
   machineHeartbeatResponseSchema,
   machineRegistrationMessage,
   machineRegistrationPollResponseSchema,
   machineRegistrationResponseSchema,
-  type ReportedClient,
 } from '@cotta/shared/cloud-protocol'
 import { z } from 'zod'
 import { identityDir, type MachineIdentity } from './machine-identity.js'
@@ -24,9 +26,28 @@ export function cloudUrl(override?: string): string {
   return (override ?? process.env.COTTA_CLOUD_URL ?? DEFAULT_CLOUD_URL).replace(/\/+$/, '')
 }
 
-const machineRecordSchema = z.object({ machineId: z.string().min(1), cloudUrl: z.string().min(1), registeredAtMs: z.number() })
+const machineRecordSchema = z.object({
+  machineId: z.string().min(1),
+  cloudUrl: z.string().min(1),
+  registeredAtMs: z.number(),
+  /** The account this machine belongs to, and what it needs to admit that account's apps (from the cloud). */
+  accountId: z.string().min(1).optional(),
+  grantKeys: z.array(grantKeySchema).optional(),
+  grantRevocations: z.array(grantRevocationSchema).optional(),
+})
 /** The cloud registration of this machine identity; it sits beside the key it was issued for. */
 export type MachineRecord = z.infer<typeof machineRecordSchema>
+
+/**
+ * Who may use this machine: the apps of `accountId`, with a grant signed by one of `grantKeys` and not revoked. Null
+ * while the machine is on no account (or its cloud has not yet sent the keys): then no app gets in.
+ */
+export type AccountTrust = { accountId: string; grantKeys: GrantKey[]; grantRevocations: GrantRevocation[] }
+
+export function accountTrust(record: MachineRecord | null): AccountTrust | null {
+  if (!record?.accountId || !record.grantKeys?.length) return null
+  return { accountId: record.accountId, grantKeys: record.grantKeys, grantRevocations: record.grantRevocations ?? [] }
+}
 
 export function machineRecordPath(dir = identityDir()): string {
   return join(dir, 'machine.json')
@@ -38,8 +59,25 @@ export function readMachineRecord(dir = identityDir()): MachineRecord | null {
   return machineRecordSchema.parse(JSON.parse(readFileSync(path, 'utf8')))
 }
 
+/**
+ * The machine record as a function, re-read only when the file changed: requests check the account trust on every
+ * call, and `cotta register` (another process) or the heartbeat may rewrite it at any time.
+ */
+export function machineRecordReader(dir = identityDir()): () => MachineRecord | null {
+  let cached: { key: string; record: MachineRecord | null } | null = null
+  return () => {
+    let key = 'absent'
+    try {
+      const stat = statSync(machineRecordPath(dir))
+      key = `${stat.mtimeMs}:${stat.size}:${stat.ino}`
+    } catch {}
+    if (cached?.key !== key) cached = { key, record: key === 'absent' ? null : readMachineRecord(dir) }
+    return cached.record
+  }
+}
+
 /** Written whole and renamed into place: the daemon's heartbeat reads it every minute, never half-written. */
-function writeMachineRecord(record: MachineRecord, dir = identityDir()): void {
+export function writeMachineRecord(record: MachineRecord, dir = identityDir()): void {
   const path = machineRecordPath(dir)
   const temporary = `${path}.${process.pid}.tmp`
   writeFileSync(temporary, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 })
@@ -114,7 +152,17 @@ export async function registerMachine(input: {
     if (!poll?.ok) continue
     const result = machineRegistrationPollResponseSchema.parse(await poll.json())
     if (result.status === 'approved') {
-      writeMachineRecord({ machineId: result.machineId, cloudUrl: input.cloudUrl, registeredAtMs: now() }, input.dir)
+      // The account and keys may be missing from an older cloud: the next heartbeat brings them.
+      writeMachineRecord(
+        {
+          machineId: result.machineId,
+          cloudUrl: input.cloudUrl,
+          registeredAtMs: now(),
+          ...(result.accountId ? { accountId: result.accountId } : {}),
+          ...(result.grantKeys ? { grantKeys: result.grantKeys } : {}),
+        },
+        input.dir,
+      )
       io.log(`Registered as ${result.machineId}.`)
       return 0
     }
@@ -127,28 +175,20 @@ export async function registerMachine(input: {
 /** Where clients can reach this daemon directly, with the certificate they pin (see direct-listener). */
 export type DirectAddress = { url: string; certificateFingerprint: string; interface?: string }
 
-/** What the heartbeat says about this machine's trusted clients, and does with the revocations the cloud sends back. */
-export type HeartbeatClients = {
-  /** Every client this machine trusts or has revoked; the newest are reported when there are more than fit. */
-  list(): ReportedClient[]
-  /** Clients the account revoked (for this machine or all of them); only ever narrows who may use this machine. */
-  revoke(clientIds: readonly string[]): void
-}
-
 /** One signed heartbeat. Returns the HTTP status (0 when the cloud could not be reached). */
 export async function sendHeartbeat(input: {
   identity: MachineIdentity
   record: MachineRecord
   version: string
   addresses?: () => DirectAddress[]
-  clients?: HeartbeatClients
   fetch?: typeof fetch
   now?: () => number
+  /** Where the machine record lives (tests). */
+  dir?: string
 }): Promise<number> {
   const reported = input.addresses?.() ?? []
   const addresses = reported.map(({ url, certificateFingerprint }) => ({ url, certificateFingerprint }))
   const directInterface = reported.find((address) => address.interface)?.interface
-  const clients = input.clients?.list().slice(-MAX_REPORTED_CLIENTS)
   // Sent only when there are some, so a machine without direct connections sends what any cloud version accepts.
   const body: MachineHeartbeatRequest = {
     timestampMs: (input.now ?? Date.now)(),
@@ -156,7 +196,6 @@ export async function sendHeartbeat(input: {
     platform: machinePlatform(),
     ...(addresses.length ? { addresses } : {}),
     ...(addresses.length && directInterface ? { directInterface } : {}),
-    ...(clients ? { clients } : {}),
   }
   const status = await postHeartbeat(input, body)
   // A cloud from before directInterface refuses the whole heartbeat: sent again without it.
@@ -167,7 +206,27 @@ export async function sendHeartbeat(input: {
   return status
 }
 
-async function postHeartbeat(input: { identity: MachineIdentity; record: MachineRecord; clients?: HeartbeatClients; fetch?: typeof fetch }, body: MachineHeartbeatRequest): Promise<number> {
+/**
+ * Keeps the machine record in step with what the cloud says: the account and its trust in a reply, and a machine the
+ * cloud no longer knows (removed from the account) loses its registration, so no app of that account gets in.
+ */
+function applyHeartbeatReply(record: MachineRecord, status: number, reply: unknown, dir?: string): void {
+  if (status === 404) {
+    if ((reply as { error?: unknown } | null)?.error !== 'machine_not_registered') return
+    // Only the registration the heartbeat was for: a newer one (registered again meanwhile) stays.
+    if (readMachineRecord(dir)?.machineId === record.machineId) rmSync(machineRecordPath(dir), { force: true })
+    return
+  }
+  if (status !== 200) return
+  const parsed = machineHeartbeatResponseSchema.safeParse(reply)
+  if (!parsed.success || !parsed.data.accountId || !parsed.data.grantKeys) return
+  const next: MachineRecord = { ...record, accountId: parsed.data.accountId, grantKeys: parsed.data.grantKeys, grantRevocations: parsed.data.grantRevocations ?? [] }
+  if (JSON.stringify(next) === JSON.stringify(record)) return
+  if (readMachineRecord(dir)?.machineId !== record.machineId) return
+  writeMachineRecord(next, dir)
+}
+
+async function postHeartbeat(input: { identity: MachineIdentity; record: MachineRecord; fetch?: typeof fetch; dir?: string }, body: MachineHeartbeatRequest): Promise<number> {
   const text = JSON.stringify(body)
   const signature = input.identity.sign(Buffer.from(machineHeartbeatMessage(input.record.machineId, createHash('sha256').update(text).digest('hex')))).toString('base64url')
   try {
@@ -177,10 +236,7 @@ async function postHeartbeat(input: { identity: MachineIdentity; record: Machine
       body: text,
       signal: AbortSignal.timeout(10_000),
     })
-    if (response.ok && input.clients) {
-      const reply = machineHeartbeatResponseSchema.safeParse(await response.json().catch(() => null))
-      if (reply.success && reply.data.revokeClients?.length) input.clients.revoke(reply.data.revokeClients)
-    }
+    applyHeartbeatReply(input.record, response.status, await response.json().catch(() => null), input.dir)
     return response.status
   } catch {
     return 0
@@ -198,7 +254,6 @@ export function startCloudHeartbeat(input: {
   record: () => MachineRecord | null
   version: string
   addresses?: () => DirectAddress[]
-  clients?: HeartbeatClients
   fetch?: typeof fetch
   intervalMs?: number
   log?: (message: string) => void
@@ -221,7 +276,7 @@ export function startCloudHeartbeat(input: {
     const status = await sendHeartbeat({ ...input, record })
     if (stopped || status === lastStatus) return
     if (status === 200) log(`Cloud heartbeat ok (${record.machineId})`)
-    else if (status === 404) log('Cloud no longer knows this machine; run cotta register again after resetting its identity.')
+    else if (status === 404) log('This machine is no longer on a Cotta account; no app can use it until it is registered again (cotta register).')
     else log(`Cloud heartbeat failed (${status === 0 ? 'unreachable' : status}); local operation continues.`)
     lastStatus = status
   }
@@ -232,7 +287,6 @@ export function startCloudHeartbeat(input: {
     stopped = true
     clearInterval(timer)
   }
-  // Out of turn, when something the cloud shows changed (the direct address moved, a client was trusted or revoked)
-  // and should not wait a minute.
+  // Out of turn, when something the cloud shows changed (the direct address moved) and should not wait a minute.
   return Object.assign(stop, { beatNow: () => (stopped ? Promise.resolve() : beat()) })
 }

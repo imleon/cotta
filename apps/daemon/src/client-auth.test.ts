@@ -1,21 +1,18 @@
-import { createPrivateKey, generateKeyPairSync, type KeyObject, sign } from 'node:crypto'
+import { createPrivateKey, generateKeyPairSync } from 'node:crypto'
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createAuth } from './auth.js'
-import { ClientAuthenticator, clientAuthMessage } from './client-auth.js'
-import { createCottaDatabase } from './database.js'
-import { keyFingerprint, keyId, loadOrCreateMachineIdentity, machineKeyPath, rawPublicKey, verifyEd25519 } from './machine-identity.js'
+import { ClientAuthenticator, verifyAccessGrant } from './client-auth.js'
+import type { AccountTrust } from './cloud-registration.js'
+import { clientKey, signChallenge, testCloud } from './grant-test-helpers.js'
+import { keyFingerprint, loadOrCreateMachineIdentity, machineKeyPath, verifyEd25519 } from './machine-identity.js'
 import { createTestApp } from './routes/project-routes-test-helpers.js'
-import { PAIRING_TTL_MS, PairingError, TrustedClientStore } from './trusted-clients.js'
 
 const roots: string[] = []
-const databases: DatabaseSync[] = []
 
 afterEach(async () => {
-  for (const db of databases.splice(0)) db.close()
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
 })
 
@@ -23,18 +20,6 @@ async function tempDir(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'cotta-client-auth-'))
   roots.push(root)
   return root
-}
-
-async function store(now: () => number = Date.now) {
-  const db = createCottaDatabase(join(await tempDir(), 'cotta.sqlite'))
-  databases.push(db)
-  return new TrustedClientStore(db, now)
-}
-
-function clientKey(): { privateKey: KeyObject; publicKey: string; clientId: string } {
-  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
-  const raw = rawPublicKey(publicKey)
-  return { privateKey, publicKey: raw, clientId: keyId(raw) }
 }
 
 describe('machine identity', () => {
@@ -65,172 +50,148 @@ describe('machine identity', () => {
   })
 })
 
-describe('TrustedClientStore', () => {
-  it('approves a pairing request into a trusted client with every capability', async () => {
-    const clients = await store()
+describe('account access grants', () => {
+  const now = 10_000_000
+
+  it('accepts a grant the cloud signed for this account, unexpired and not revoked', () => {
+    const cloud = testCloud()
     const key = clientKey()
-
-    const request = clients.requestPairing({ publicKey: key.publicKey, name: ' MacBook ' })
-    const again = clients.requestPairing({ publicKey: key.publicKey, name: 'MacBook' })
-    const client = clients.approvePairing(request.code.toLowerCase().replace(/^(.{4})/, '$1-'))
-
-    expect(again.code).toBe(request.code)
-    expect(request.code).toMatch(/^[0-9A-HJKMNP-TV-Z]{8}$/)
-    expect(client).toMatchObject({ clientId: key.clientId, name: 'MacBook', approvalMethod: 'local', revokedAtMs: null, capabilities: ['sessions', 'files', 'terminal', 'settings'] })
-    expect(clients.activeClient(key.clientId)).toEqual(client)
+    const result = verifyAccessGrant(cloud.grant(key, { now }), cloud.trust, now)
+    expect(result).toEqual({ payload: expect.objectContaining({ accountId: 'acct_test', clientId: key.clientId, clientPublicKey: key.publicKey, issuedAtMs: now }) })
   })
 
-  it('rejects invalid keys and names, expired requests, and floods of pending requests', async () => {
-    let now = 1_000
-    const clients = await store(() => now)
-
-    expect(() => clients.requestPairing({ publicKey: 'not-a-key', name: 'x' })).toThrow(PairingError)
-    expect(() => clients.requestPairing({ publicKey: clientKey().publicKey, name: '  ' })).toThrow('invalid_client_name')
-    const request = clients.requestPairing({ publicKey: clientKey().publicKey, name: 'late' })
-    now += PAIRING_TTL_MS
-    expect(() => clients.approvePairing(request.code)).toThrow('pairing_expired')
-    for (let index = 0; index < 20; index += 1) clients.requestPairing({ publicKey: clientKey().publicKey, name: `client ${index}` })
-    expect(() => clients.requestPairing({ publicKey: clientKey().publicKey, name: 'one too many' })).toThrow('too_many_pending_pairings')
+  it('refuses grants from another key or tampered, for another account, expired or from the future, and on no account', () => {
+    const cloud = testCloud()
+    const key = clientKey()
+    const refusal = (grant: string, trust: AccountTrust | null = cloud.trust) => {
+      const result = verifyAccessGrant(grant, trust, now)
+      return 'refusal' in result ? result.refusal : 'accepted'
+    }
+    expect(refusal(cloud.grant(key, { now, signingKey: generateKeyPairSync('ed25519').privateKey }))).toBe('grant_invalid')
+    expect(refusal(cloud.grant(key, { now, kid: 'g9' }))).toBe('grant_invalid')
+    const [payload, signature] = cloud.grant(key, { now }).split('.')
+    const tampered = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(payload ?? '', 'base64url').toString()), accountId: 'acct_other' })).toString('base64url')
+    expect(refusal(`${tampered}.${signature}`)).toBe('grant_invalid')
+    expect(refusal('not-a-grant')).toBe('grant_invalid')
+    // The key the grant names must be the key its client id stands for.
+    expect(refusal(cloud.grant(key, { now, clientPublicKey: clientKey().publicKey }))).toBe('grant_invalid')
+    expect(refusal(cloud.grant(key, { now, accountId: 'acct_other' }))).toBe('wrong_account')
+    expect(refusal(cloud.grant(key, { issuedAtMs: now - 2000, expiresAtMs: now }))).toBe('grant_expired')
+    expect(refusal(cloud.grant(key, { issuedAtMs: now + 10 * 60 * 1000 }))).toBe('grant_expired')
+    expect(refusal(cloud.grant(key, { now }), null)).toBe('machine_not_registered')
   })
 
-  it('refuses a pairing request made before its client was revoked, on every try, without marking it approved', async () => {
-    const clients = await store()
+  it('refuses grants issued up to a revocation of their app, and accepts ones issued after it', () => {
+    const cloud = testCloud()
     const key = clientKey()
-    clients.approvePairing(clients.requestPairing({ publicKey: key.publicKey, name: 'Phone' }).code)
-    const pending = clients.requestPairing({ publicKey: key.publicKey, name: 'Phone again' })
-    clients.revoke(key.clientId)
-
-    expect(() => clients.approvePairing(pending.code)).toThrow('client_revoked')
-    expect(() => clients.approvePairing(pending.code)).toThrow('client_revoked')
-    expect(clients.pairing(pending.code)?.approvedAtMs).toBeNull()
-    expect(clients.activeClient(key.clientId)).toBeNull()
-  })
-
-  it('revokes by unambiguous prefix and never re-trusts a revoked key', async () => {
-    const clients = await store()
-    const key = clientKey()
-    clients.approvePairing(clients.requestPairing({ publicKey: key.publicKey, name: 'Phone' }).code)
-
-    expect(clients.revoke(key.clientId.slice(0, 7))).toBeNull()
-    expect(clients.revoke(key.clientId.slice(0, 8))?.revokedAtMs).not.toBeNull()
-    expect(clients.activeClient(key.clientId)).toBeNull()
-    expect(() => clients.requestPairing({ publicKey: key.publicKey, name: 'Phone' })).toThrow('client_revoked')
-    expect(clients.list()).toEqual([])
-    expect(clients.list({ includeRevoked: true })).toHaveLength(1)
+    const trust: AccountTrust = { ...cloud.trust, grantRevocations: [{ clientId: key.clientId, revokedAtMs: now }] }
+    const verdict = (issuedAtMs: number) => ('refusal' in verifyAccessGrant(cloud.grant(key, { issuedAtMs }), trust, now + 1) ? 'refused' : 'accepted')
+    expect(verdict(now - 1)).toBe('refused')
+    expect(verdict(now)).toBe('refused')
+    expect(verdict(now + 1)).toBe('accepted')
   })
 })
 
 describe('client authentication over HTTP', () => {
   async function setup() {
-    const clients = await store()
+    let current = 10_000_000
+    const cloud = testCloud()
+    let trust: AccountTrust | null = cloud.trust
     const machine = loadOrCreateMachineIdentity(join(await tempDir(), 'identity'))
-    const authenticator = new ClientAuthenticator(clients, machine)
+    const authenticator = new ClientAuthenticator(
+      () => trust,
+      machine,
+      () => current,
+    )
     const app = createTestApp({}, undefined, {
       auth: createAuth({ clientAuthenticator: authenticator }),
       clientAuthenticator: authenticator,
     })
     const json = (path: string, body: unknown) => app.request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-    return { app, clients, machine, json, authenticator }
+    return {
+      app,
+      cloud,
+      machine,
+      json,
+      now: () => current,
+      advance: (ms: number) => {
+        current += ms
+      },
+      setTrust: (next: AccountTrust | null) => {
+        trust = next
+      },
+    }
   }
 
-  async function signIn(context: Awaited<ReturnType<typeof setup>>, key: ReturnType<typeof clientKey>, machineFingerprint = context.machine.fingerprint) {
+  async function openSession(context: Awaited<ReturnType<typeof setup>>, key = clientKey(), options: { grant?: string; machineFingerprint?: string } = {}) {
     const challenge = (await (await context.json('/api/v2/auth/challenge', { clientId: key.clientId })).json()) as { nonce: string }
-    const signature = sign(null, clientAuthMessage(machineFingerprint, key.clientId, challenge.nonce), key.privateKey).toString('base64url')
-    return context.json('/api/v2/auth/session', { clientId: key.clientId, nonce: challenge.nonce, signature })
+    const signature = signChallenge(key, options.machineFingerprint ?? context.machine.fingerprint, challenge.nonce)
+    return context.json('/api/v2/auth/session', { clientId: key.clientId, nonce: challenge.nonce, signature, grant: options.grant ?? context.cloud.grant(key, { now: context.now() }) })
   }
 
-  it('pairs, approves locally, signs a challenge and then reaches protected routes until revoked', async () => {
+  it('admits an app of the account with its grant and a signed challenge, until the account revokes it', async () => {
     const context = await setup()
     const key = clientKey()
     expect((await context.app.request('/api/v2/projects')).status).toBe(401)
 
-    const pairing = await context.json('/api/v2/auth/pairings', { publicKey: key.publicKey, name: 'Desktop' })
-    expect(pairing.status).toBe(201)
-    const paired = (await pairing.json()) as { code: string; clientId: string; machine: { fingerprint: string } }
-    expect(paired).toMatchObject({ clientId: key.clientId, machine: { fingerprint: context.machine.fingerprint } })
-    expect(await (await context.app.request(`/api/v2/auth/pairings/${paired.code}`)).json()).toMatchObject({ status: 'pending' })
-    expect((await context.json('/api/v2/auth/challenge', { clientId: key.clientId })).status).toBe(403)
-
-    context.clients.approvePairing(paired.code)
-    expect(await (await context.app.request(`/api/v2/auth/pairings/${paired.code}`)).json()).toMatchObject({ status: 'approved' })
-    const session = await signIn(context, key)
+    const session = await openSession(context, key)
     expect(session.status).toBe(200)
-    const { token } = (await session.json()) as { token: string }
+    const { token, expiresAtMs } = (await session.json()) as { token: string; expiresAtMs: number }
+    expect(expiresAtMs).toBe(context.now() + 12 * 60 * 60 * 1000)
     const authorized = { headers: { Authorization: `Bearer ${token}` } }
     expect((await context.app.request('/api/v2/projects', authorized)).status).toBe(200)
-    expect(await (await context.app.request('/api/v2/auth/session', authorized)).json()).toMatchObject({ client: { clientId: key.clientId, name: 'Desktop' } })
+    expect(await (await context.app.request('/api/v2/auth/session', authorized)).json()).toMatchObject({ client: { clientId: key.clientId }, accountId: 'acct_test' })
 
-    context.clients.revoke(key.clientId)
-    expect((await context.app.request('/api/v2/auth/session', authorized)).status).toBe(401)
-    expect((await context.app.request('/api/v2/projects', authorized)).status).toBe(401)
-    expect((await context.json('/api/v2/auth/challenge', { clientId: key.clientId })).status).toBe(403)
-  })
-
-  it("lists this machine's clients over v2 and revokes one for good, telling the heartbeat", async () => {
-    const context = await setup()
-    let changed = 0
-    const desktop = clientKey()
-    const laptop = clientKey()
-    context.clients.approvePairing(context.clients.requestPairing({ publicKey: desktop.publicKey, name: 'Desktop' }).code)
-    context.clients.approvePairing(context.clients.requestPairing({ publicKey: laptop.publicKey, name: 'Laptop' }).code)
-    context.authenticator.clientsChanged = () => {
-      changed += 1
-    }
-    const { token } = (await (await signIn(context, desktop)).json()) as { token: string }
-    const authorized = { headers: { Authorization: `Bearer ${token}` } }
-    expect((await context.app.request('/api/v2/auth/clients')).status).toBe(401)
-
-    const listed = (await (await context.app.request('/api/v2/auth/clients', authorized)).json()) as {
-      items: Array<{ clientId: string; name: string; current: boolean; revokedAtMs: number | null }>
-    }
-    expect(listed.items.map((client) => [client.name, client.current, client.revokedAtMs])).toEqual([
-      ['Desktop', true, null],
-      ['Laptop', false, null],
-    ])
-
-    expect((await context.app.request(`/api/v2/auth/clients/${laptop.clientId.slice(0, 12)}`, { ...authorized, method: 'DELETE' })).status).toBe(404)
-    expect((await context.app.request(`/api/v2/auth/clients/${laptop.clientId}`, { ...authorized, method: 'DELETE' })).status).toBe(200)
-    expect(changed).toBe(1)
-    // Again changes nothing; the key can never pair again.
-    expect((await context.app.request(`/api/v2/auth/clients/${laptop.clientId}`, { ...authorized, method: 'DELETE' })).status).toBe(200)
-    expect(changed).toBe(1)
-    expect((await context.json('/api/v2/auth/pairings', { publicKey: laptop.publicKey, name: 'Laptop' })).status).toBe(403)
-    const after = (await (await context.app.request('/api/v2/auth/clients', authorized)).json()) as { items: Array<{ name: string; revokedAtMs: number | null }> }
-    expect(after.items.find((client) => client.name === 'Laptop')?.revokedAtMs).not.toBeNull()
-
-    // A client may revoke itself; its session ends there.
-    expect((await context.app.request(`/api/v2/auth/clients/${desktop.clientId}`, { ...authorized, method: 'DELETE' })).status).toBe(200)
-    // v2 says why: this client is no longer trusted (pair again), not merely signed out.
-    const refused = await context.app.request('/api/v2/auth/clients', authorized)
+    // The heartbeat brings a revocation of this app: its session ends at once, and its old grant opens no new one.
+    context.advance(1000)
+    context.setTrust({ ...context.cloud.trust, grantRevocations: [{ clientId: key.clientId, revokedAtMs: context.now() }] })
+    const refused = await context.app.request('/api/v2/projects', authorized)
     expect(refused.status).toBe(401)
-    expect(await refused.json()).toMatchObject({ error: { code: 'client_not_trusted' } })
-    const unknown = await context.app.request('/api/v2/auth/clients', { headers: { Authorization: `Bearer ${'x'.repeat(43)}` } })
-    expect(await unknown.json()).toMatchObject({ error: { code: 'session_expired' } })
-    expect(await (await context.app.request('/api/v2/auth/clients')).json()).toMatchObject({ error: { code: 'unauthorized' } })
+    expect(await refused.json()).toMatchObject({ error: { code: 'access_revoked' } })
+    const stale = await openSession(context, key, { grant: context.cloud.grant(key, { issuedAtMs: context.now() - 1000 }) })
+    expect(await stale.json()).toMatchObject({ error: { code: 'grant_revoked' } })
+    // Signed in again, the app has a newer grant.
+    context.advance(1000)
+    expect((await openSession(context, key)).status).toBe(200)
   })
 
-  it('revokes exactly the ids the account sends, only those still trusted', async () => {
-    const clients = await store()
-    const kept = clientKey()
-    const gone = clientKey()
-    clients.approvePairing(clients.requestPairing({ publicKey: kept.publicKey, name: 'Kept' }).code)
-    clients.approvePairing(clients.requestPairing({ publicKey: gone.publicKey, name: 'Gone' }).code)
-    expect(clients.revokeIds([gone.clientId.slice(0, 12), 'unknown']).map((client) => client.name)).toEqual([])
-    expect(clients.revokeIds([gone.clientId, gone.clientId]).map((client) => client.name)).toEqual(['Gone'])
-    expect(clients.revokeIds([gone.clientId])).toEqual([])
-    expect(clients.list().map((client) => client.name)).toEqual(['Kept'])
+  it('admits no one once the machine leaves its account, and ends open sessions', async () => {
+    const context = await setup()
+    const { token } = (await (await openSession(context)).json()) as { token: string }
+    context.setTrust(null)
+    expect(await (await context.app.request('/api/v2/projects', { headers: { Authorization: `Bearer ${token}` } })).json()).toMatchObject({ error: { code: 'access_revoked' } })
+    const challenge = await context.json('/api/v2/auth/challenge', { clientId: clientKey().clientId })
+    expect(challenge.status).toBe(403)
+    expect(await challenge.json()).toMatchObject({ error: { code: 'machine_not_registered' } })
   })
 
-  it('rejects signatures bound to another machine, replayed nonces and unknown tokens', async () => {
+  it('ends a session with its grant, and says so: the app opens a new one', async () => {
     const context = await setup()
     const key = clientKey()
-    context.clients.approvePairing(context.clients.requestPairing({ publicKey: key.publicKey, name: 'Desktop' }).code)
+    const { token } = (await (await openSession(context, key, { grant: context.cloud.grant(key, { issuedAtMs: context.now(), expiresAtMs: context.now() + 60_000 }) })).json()) as { token: string }
+    context.advance(60_000)
+    expect(await (await context.app.request('/api/v2/projects', { headers: { Authorization: `Bearer ${token}` } })).json()).toMatchObject({ error: { code: 'session_expired' } })
+  })
 
-    expect((await signIn(context, key, 'SHA256:another-machine')).status).toBe(401)
+  it("rejects signatures bound to another machine, another app's grant, replayed nonces and unknown tokens", async () => {
+    const context = await setup()
+    const key = clientKey()
+    expect((await openSession(context, key, { machineFingerprint: 'SHA256:another-machine' })).status).toBe(401)
+    // A grant intercepted from another app is useless without that app's key.
+    const other = clientKey()
+    const theirs = await openSession(context, key, { grant: context.cloud.grant(other, { now: context.now() }) })
+    expect(await theirs.json()).toMatchObject({ error: { code: 'client_authentication_failed' } })
+
     const challenge = (await (await context.json('/api/v2/auth/challenge', { clientId: key.clientId })).json()) as { nonce: string }
-    const signature = sign(null, clientAuthMessage(context.machine.fingerprint, key.clientId, challenge.nonce), key.privateKey).toString('base64url')
-    expect((await context.json('/api/v2/auth/session', { clientId: key.clientId, nonce: challenge.nonce, signature })).status).toBe(200)
-    expect((await context.json('/api/v2/auth/session', { clientId: key.clientId, nonce: challenge.nonce, signature })).status).toBe(401)
-    expect((await context.app.request('/api/v2/projects', { headers: { Authorization: 'Bearer abcdefghijklmnopqrstuvwxyz' } })).status).toBe(401)
+    const body = {
+      clientId: key.clientId,
+      nonce: challenge.nonce,
+      signature: signChallenge(key, context.machine.fingerprint, challenge.nonce),
+      grant: context.cloud.grant(key, { now: context.now() }),
+    }
+    expect((await context.json('/api/v2/auth/session', body)).status).toBe(200)
+    expect((await context.json('/api/v2/auth/session', body)).status).toBe(401)
+    expect(await (await context.app.request('/api/v2/projects', { headers: { Authorization: 'Bearer abcdefghijklmnopqrstuvwxyz' } })).json()).toMatchObject({ error: { code: 'session_expired' } })
+    expect(await (await context.app.request('/api/v2/projects')).json()).toMatchObject({ error: { code: 'unauthorized' } })
   })
 })

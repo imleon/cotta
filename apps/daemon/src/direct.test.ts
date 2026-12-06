@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { generateKeyPairSync, type KeyObject, randomBytes, sign } from 'node:crypto'
+import { generateKeyPairSync } from 'node:crypto'
 import { utimesSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { request as httpsRequest } from 'node:https'
@@ -12,15 +12,14 @@ import { connect } from 'node:tls'
 import { promisify } from 'node:util'
 import { Hono } from 'hono'
 import { afterEach, describe, expect, it } from 'vitest'
-import { ClientAuthenticator, clientAuthMessage } from './client-auth.js'
+import { ClientAuthenticator } from './client-auth.js'
 import { createCottaDatabase } from './database.js'
 import { currentInterfaceAddress, DirectListener, directGuard, interfaceFor, loadOrCreateDirectCertificate, readDirectStatus, resolveAddress, writeDirectConfig } from './direct-listener.js'
-import { DIRECT_PAIR_CODE_TTL_MS, DirectPairError, DirectPairing, directPairProofs, registerDirectPairRoute } from './direct-pairing.js'
+import { clientKey, signChallenge, testCloud } from './grant-test-helpers.js'
 import { createApp } from './index.js'
-import { keyId, rawPublicKey } from './machine-identity.js'
+import { rawPublicKey } from './machine-identity.js'
 import { certificateFingerprint, createSelfSignedCertificate } from './self-signed-certificate.js'
 import { SqliteSettingsStore } from './settings-store.js'
-import { TrustedClientStore } from './trusted-clients.js'
 
 const roots: string[] = []
 const databases: DatabaseSync[] = []
@@ -44,87 +43,12 @@ async function database(): Promise<DatabaseSync> {
   return db
 }
 
-function clientKey(): { privateKey: KeyObject; publicKey: string; clientId: string } {
-  const { privateKey, publicKey } = generateKeyPairSync('ed25519')
-  const raw = rawPublicKey(publicKey)
-  return { privateKey, publicKey: raw, clientId: keyId(raw) }
-}
-
-const newCode = () => randomBytes(16).toString('base64url')
 const machine = { machineId: 'm_test', publicKey: rawPublicKey(generateKeyPairSync('ed25519').publicKey), fingerprint: 'SHA256:machine' }
-
-/** What a client sends, having seen `certificateFingerprint`, and the daemon proof it then expects. */
-function pairRequest(code: string, certificateFingerprint: string, client = clientKey()) {
-  const nonce = randomBytes(16).toString('base64url')
-  const proofs = directPairProofs(code, { certificateFingerprint, clientPublicKey: client.publicKey, nonce, machinePublicKey: machine.publicKey })
-  return { client, request: { publicKey: client.publicKey, name: 'Test Mac', nonce, proof: proofs.client }, expectedDaemonProof: proofs.daemon }
-}
-
-describe('direct pairing', () => {
-  const certificate = `sha256:${'a'.repeat(64)}`
-
-  it('trusts the client that proves the code for this certificate, and proves the code back', async () => {
-    const db = await database()
-    const pairing = new DirectPairing(db, new TrustedClientStore(db))
-    const code = newCode()
-    pairing.addCode(code)
-    const { client, request, expectedDaemonProof } = pairRequest(code, certificate)
-
-    const response = pairing.pair(request, { certificateFingerprint: certificate, machine })
-
-    expect(response).toEqual({ clientId: client.clientId, machine, proof: expectedDaemonProof })
-    expect(new TrustedClientStore(db).activeClient(client.clientId)?.name).toBe('Test Mac')
-    expect(pairing.pendingCount()).toBe(0)
-  })
-
-  it('leaves the key untrusted when spending its code fails (both happen, or neither)', async () => {
-    const db = await database()
-    const pairing = new DirectPairing(db, new TrustedClientStore(db))
-    const code = newCode()
-    pairing.addCode(code)
-    const { client, request } = pairRequest(code, certificate)
-    db.exec(`CREATE TEMP TRIGGER fail_spend BEFORE UPDATE ON direct_pair_codes BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
-
-    expect(() => pairing.pair(request, { certificateFingerprint: certificate, machine })).toThrow('disk full')
-    expect(new TrustedClientStore(db).activeClient(client.clientId)).toBeNull()
-    expect(pairing.pendingCount()).toBe(1)
-  })
-
-  it('refuses a client that saw another certificate (a machine in the middle), a spent code, and an expired one', async () => {
-    const db = await database()
-    let now = 1_000_000
-    const pairing = new DirectPairing(db, new TrustedClientStore(db, () => now), () => now)
-    const code = newCode()
-    pairing.addCode(code)
-
-    expect(() => pairing.pair(pairRequest(code, `sha256:${'b'.repeat(64)}`).request, { certificateFingerprint: certificate, machine })).toThrow(DirectPairError)
-    pairing.pair(pairRequest(code, certificate).request, { certificateFingerprint: certificate, machine })
-    expect(() => pairing.pair(pairRequest(code, certificate).request, { certificateFingerprint: certificate, machine })).toThrow('pairing_failed')
-
-    const later = newCode()
-    pairing.addCode(later)
-    now += DIRECT_PAIR_CODE_TTL_MS + 1
-    expect(() => pairing.pair(pairRequest(later, certificate).request, { certificateFingerprint: certificate, machine })).toThrow('pairing_failed')
-  })
-
-  it('rejects malformed codes and slows down guessing', async () => {
-    const db = await database()
-    const pairing = new DirectPairing(db, new TrustedClientStore(db))
-    expect(() => pairing.addCode('short')).toThrow('invalid_pair_code')
-    pairing.addCode(newCode())
-    for (let attempt = 0; attempt < 30; attempt++) {
-      expect(() => pairing.pair(pairRequest(newCode(), certificate).request, { certificateFingerprint: certificate, machine })).toThrow('pairing_failed')
-    }
-    expect(() => pairing.pair(pairRequest(newCode(), certificate).request, { certificateFingerprint: certificate, machine })).toThrow('too_many_attempts')
-  })
-})
 
 describe('direct listener guard', () => {
   async function app() {
-    const db = await database()
-    const clients = new TrustedClientStore(db)
-    const authenticator = new ClientAuthenticator(clients, machine)
-    const pairing = new DirectPairing(db, clients)
+    const cloud = testCloud()
+    const authenticator = new ClientAuthenticator(() => cloud.trust, machine)
     const created = createApp({
       transcriptIndex: {
         getSession: () => null,
@@ -134,23 +58,25 @@ describe('direct listener guard', () => {
       },
       timelineVersionReader: () => 'timeline',
       clientAuthenticator: authenticator,
-      direct: { pairing, certificateFingerprint: () => `sha256:${'c'.repeat(64)}`, machine: () => machine },
     })
     const token = () => {
       const client = clientKey()
-      clients.approveKey({ publicKey: client.publicKey, name: 'Test Mac' })
-      const challenge = authenticator.challenge(client.clientId)!
-      return authenticator.openSession({
+      const challenge = authenticator.challenge(client.clientId)
+      if (!('nonce' in challenge)) throw new Error(challenge.refusal)
+      const session = authenticator.openSession({
         clientId: client.clientId,
         nonce: challenge.nonce,
-        signature: sign(null, clientAuthMessage(machine.fingerprint, client.clientId, challenge.nonce), client.privateKey).toString('base64url'),
-      })!.token
+        signature: signChallenge(client, machine.fingerprint, challenge.nonce),
+        grant: cloud.grant(client),
+      })
+      if (!('token' in session)) throw new Error(session.refusal)
+      return session.token
     }
-    return { app: created, token, pairing }
+    return { app: created, token }
   }
   const direct = { direct: true }
 
-  it('serves only health, pairing and the challenge without a token', async () => {
+  it('serves only health and the session handshake without a token', async () => {
     const { app: created } = await app()
     for (const path of ['/', '/api/v2/auth/session', '/api/v2/projects', '/api/v2/machine/settings']) {
       expect((await created.request(path, {}, direct)).status, path).toBe(401)
@@ -159,20 +85,10 @@ describe('direct listener guard', () => {
     expect((await created.request('/api/v2/auth/challenge', { method: 'POST', body: '{}', headers: { 'Content-Type': 'application/json' } }, direct)).status).toBe(400)
   })
 
-  it("lets a trusted client's token through on the direct listener", async () => {
+  it("lets an account app's token through on the direct listener", async () => {
     const { app: created, token } = await app()
     const response = await created.request('/api/v2/projects', { headers: { Authorization: `Bearer ${token()}` } }, direct)
     expect(response.status).toBe(200)
-  })
-
-  it('answers pairing only on the direct listener', async () => {
-    const { app: created, pairing } = await app()
-    const code = newCode()
-    pairing.addCode(code)
-    const { request } = pairRequest(code, `sha256:${'c'.repeat(64)}`)
-    const init = { method: 'POST', body: JSON.stringify(request), headers: { 'Content-Type': 'application/json' } }
-    expect((await created.request('/api/v2/auth/direct/pair', init)).status).toBe(404)
-    expect((await created.request('/api/v2/auth/direct/pair', init, direct)).status).toBe(200)
   })
 
   it('denies everything but the public paths when the app has no client authentication', async () => {
@@ -306,14 +222,16 @@ describe('DirectListener', () => {
     expect(changes).toBe(4)
   })
 
-  it('pairs over TLS end to end: the client pins what it saw, the daemon trusts the client', async () => {
+  it('opens a session over TLS end to end: the app signs the challenge for the machine it pinned', async () => {
     const db = await database()
     const settings = new SqliteSettingsStore(db)
-    const clients = new TrustedClientStore(db)
-    const pairing = new DirectPairing(db, clients)
+    const cloud = testCloud()
+    const authenticator = new ClientAuthenticator(() => cloud.trust, machine)
     const certificate = createSelfSignedCertificate()
     const app = new Hono()
-    registerDirectPairRoute(app, { pairing, certificateFingerprint: () => certificate.fingerprint, machine: () => machine, isDirect: (c) => (c.env as { direct?: boolean }).direct === true })
+    app.use('*', directGuard(authenticator))
+    authenticator.registerRoutes(app)
+    app.get('/api/v2/projects', (c) => c.json({ items: [] }))
     const listener = new DirectListener({
       app,
       settings,
@@ -325,27 +243,34 @@ describe('DirectListener', () => {
     const port = await freePort()
     writeDirectConfig(settings, { enabled: true, address: '127.0.0.1', interface: 'lo0', family: 'IPv4', port })
     await listener.reconcile()
-    const code = newCode()
-    pairing.addCode(code)
 
-    const seen = (await getOverTls(port, '/')).fingerprint
-    const { client, request, expectedDaemonProof } = pairRequest(code, seen)
-    const response = await new Promise<{ status: number; body: string }>((resolve, reject) => {
-      const outgoing = httpsRequest(
-        { host: '127.0.0.1', port, path: '/api/v2/auth/direct/pair', method: 'POST', rejectUnauthorized: false, headers: { 'Content-Type': 'application/json' } },
-        (incoming) => {
-          let body = ''
-          incoming.on('data', (chunk) => (body += chunk))
-          incoming.on('end', () => resolve({ status: incoming.statusCode ?? 0, body }))
-        },
-      )
-      outgoing.on('error', reject)
-      outgoing.end(JSON.stringify(request))
+    const call = (method: string, path: string, body?: unknown, token?: string) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const outgoing = httpsRequest(
+          { host: '127.0.0.1', port, path, method, rejectUnauthorized: false, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) } },
+          (incoming) => {
+            let text = ''
+            incoming.on('data', (chunk) => (text += chunk))
+            incoming.on('end', () => resolve({ status: incoming.statusCode ?? 0, body: text }))
+          },
+        )
+        outgoing.on('error', reject)
+        outgoing.end(body === undefined ? undefined : JSON.stringify(body))
+      })
+    expect((await getOverTls(port, '/')).fingerprint).toBe(certificate.fingerprint)
+    const client = clientKey()
+    const challenge = JSON.parse((await call('POST', '/api/v2/auth/challenge', { clientId: client.clientId })).body) as { nonce: string; machine: { fingerprint: string } }
+    expect(challenge.machine.fingerprint).toBe(machine.fingerprint)
+    const session = await call('POST', '/api/v2/auth/session', {
+      clientId: client.clientId,
+      nonce: challenge.nonce,
+      signature: signChallenge(client, challenge.machine.fingerprint, challenge.nonce),
+      grant: cloud.grant(client),
     })
-
-    expect(response.status).toBe(200)
-    expect(JSON.parse(response.body)).toEqual({ clientId: client.clientId, machine, proof: expectedDaemonProof })
-    expect(clients.activeClient(client.clientId)).not.toBeNull()
+    expect(session.status).toBe(200)
+    const { token } = JSON.parse(session.body) as { token: string }
+    expect((await call('GET', '/api/v2/projects', undefined, token)).status).toBe(200)
+    expect((await call('GET', '/api/v2/projects')).status).toBe(401)
   })
 })
 

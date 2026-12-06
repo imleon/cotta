@@ -67,3 +67,9 @@ export function loadOrCreateMachineIdentity(dir = identityDir()): MachineIdentit
   const publicKey = rawPublicKey(createPublicKey(privateKey))
   return { publicKey, fingerprint: keyFingerprint(publicKey), sign: (data) => signData(null, data, privateKey) }
 }
+
+/** `cotta identity`: prints this machine's key fingerprint, creating the identity on first use. */
+export function identityCommand(io: { log(message: string): void }): number {
+  io.log(`Machine fingerprint: ${loadOrCreateMachineIdentity().fingerprint}`)
+  return 0
+}

@@ -10,7 +10,7 @@ const MAX_COLS = 1000
 const MAX_ROWS = 1000
 const SOCKET_PATH = /^\/api\/terminals\/([0-9a-f-]{36})\/socket$/
 
-/** Whether an `Authorization` header belongs to a trusted client (an app such as Desktop, never a browser). */
+/** Whether an `Authorization` header carries a session of an app of the account (Desktop, never a browser). */
 export type TrustedClientCheck = (authorization: string | undefined) => boolean
 
 const dimensionsSchema = z.object({ cols: z.number().int().min(1).max(MAX_COLS), rows: z.number().int().min(1).max(MAX_ROWS) })
@@ -18,7 +18,7 @@ const createSchema = z.strictObject({ cwd: z.string().min(1).nullable().optional
 const messageSchema = z.discriminatedUnion('type', [z.object({ type: z.literal('resize') }).extend(dimensionsSchema.shape), z.object({ type: z.literal('input'), data: z.string() })])
 
 /**
- * Terminals are for trusted clients only (stage 4: the Web offers no terminal). A browser cannot set `Authorization`
+ * Terminals are for the account's apps only (stage 4: the Web offers no terminal). A browser cannot set `Authorization`
  * on a WebSocket, and a request from a page carries `Origin`; both are refused, so a page can never reach a shell.
  */
 function trusted(check: TrustedClientCheck, headers: { authorization?: string; origin?: string }): boolean {

@@ -43,18 +43,7 @@ function columns(db: DatabaseSync, table: string): string[] {
   return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((row) => row.name)
 }
 
-const STATE_TABLES = [
-  'client_pairing_requests',
-  'direct_pair_codes',
-  'live_runtimes',
-  'request_receipts',
-  'session_pins',
-  'session_settings',
-  'settings',
-  'terminals',
-  'trusted_clients',
-  'turn_meta_live',
-]
+const STATE_TABLES = ['live_runtimes', 'request_receipts', 'session_pins', 'session_settings', 'settings', 'terminals', 'turn_meta_live']
 const CACHE_TABLES = [
   'project_index',
   'session_index',
@@ -94,7 +83,7 @@ describe('Cotta database', () => {
 
     expect((await stat(path)).mode & 0o777).toBe(0o600)
     expect((await stat(cacheDatabasePath(path))).mode & 0o777).toBe(0o600)
-    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 52 })
+    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 53 })
     expect(db.prepare('PRAGMA cache.user_version').get()).toEqual({ user_version: 1 })
     expect(names(db, 'main', 'table')).toEqual(STATE_TABLES)
     expect(names(db, 'cache', 'table')).toEqual(CACHE_TABLES)
@@ -168,7 +157,7 @@ describe('Cotta database', () => {
     const path = await databasePath()
     oldDatabase(path, version, 'CREATE TABLE stale_table (id INTEGER PRIMARY KEY);')
     expect(() => createCottaDatabase(path)).toThrow(
-      `Unsupported Cotta database schema version ${version}; preserve the database and apply a one-time transactional migration to version 52 based on the actual DDL differences`,
+      `Unsupported Cotta database schema version ${version}; preserve the database and apply a one-time transactional migration to version 53 based on the actual DDL differences`,
     )
   })
 
@@ -198,19 +187,8 @@ describe('Cotta database', () => {
     )
 
     const db = createCottaDatabase(path)
-    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 52 })
-    expect(names(db, 'main', 'table')).toEqual([
-      'client_pairing_requests',
-      'direct_pair_codes',
-      'live_runtimes',
-      'request_receipts',
-      'session_pins',
-      'session_settings',
-      'settings',
-      'terminals',
-      'trusted_clients',
-      'turn_meta_live',
-    ])
+    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 53 })
+    expect(names(db, 'main', 'table')).toEqual(['live_runtimes', 'request_receipts', 'session_pins', 'session_settings', 'settings', 'terminals', 'turn_meta_live'])
     expect(db.prepare('SELECT * FROM session_settings').all()).toEqual([
       {
         session_id: 'a',
@@ -225,7 +203,6 @@ describe('Cotta database', () => {
       },
     ])
     expect(db.prepare('SELECT session_id FROM session_pins').all()).toEqual([{ session_id: 'a' }])
-    expect(db.prepare('SELECT client_id FROM trusted_clients').all()).toEqual([{ client_id: 'kept' }])
     // The cache starts empty and is filled from the transcripts.
     expect(db.prepare('SELECT count(*) AS n FROM session_raw_transcript_lines').get()).toEqual({ n: 0 })
     db.close()
@@ -247,7 +224,7 @@ describe('Cotta database', () => {
     const results = await Promise.all([run(), run(), run(), run()])
     expect(results.map(({ stdout }) => stdout)).toEqual(['ok', 'ok', 'ok', 'ok'])
     const db = createCottaDatabase(path, { cache: false })
-    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 52 })
+    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 53 })
     db.close()
   }, 30_000)
 
@@ -258,7 +235,7 @@ describe('Cotta database', () => {
     raw.exec("DROP TABLE live_runtimes; DROP TABLE terminals; PRAGMA user_version = 50; INSERT INTO session_pins VALUES ('kept', 1);")
     raw.close()
     const db = createCottaDatabase(path)
-    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 52 })
+    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 53 })
     expect(names(db, 'main', 'table')).toEqual(STATE_TABLES)
     expect(db.prepare('SELECT session_id FROM session_pins').all()).toEqual([{ session_id: 'kept' }])
     db.close()
@@ -274,9 +251,27 @@ describe('Cotta database', () => {
     )
     raw.close()
     const db = createCottaDatabase(path)
-    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 52 })
+    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 53 })
     expect(names(db, 'main', 'table')).toEqual(STATE_TABLES)
     expect(db.prepare('SELECT session_id FROM live_runtimes').all()).toEqual([{ session_id: 'kept' }])
+    db.close()
+  })
+
+  it('drops the trusted clients and pairing codes of a version 52 database, keeping its terminals', async () => {
+    const path = await databasePath()
+    createCottaDatabase(path).close()
+    const raw = new DatabaseSync(path)
+    raw.exec(`
+      PRAGMA user_version = 52;
+      CREATE TABLE trusted_clients (client_id TEXT); INSERT INTO trusted_clients VALUES ('gone');
+      CREATE TABLE client_pairing_requests (code TEXT); CREATE TABLE direct_pair_codes (code TEXT);
+      INSERT INTO terminals (id, cwd, socket_path, created_at_ms) VALUES ('${'0'.repeat(8)}-0000-0000-0000-${'0'.repeat(12)}', '/', '/s', 1);
+    `)
+    raw.close()
+    const db = createCottaDatabase(path)
+    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 53 })
+    expect(names(db, 'main', 'table')).toEqual(STATE_TABLES)
+    expect(db.prepare('SELECT count(*) AS n FROM terminals').get()).toEqual({ n: 1 })
     db.close()
   })
 
@@ -289,22 +284,21 @@ describe('Cotta database', () => {
       48,
       "CREATE TABLE settings (scope TEXT, key TEXT, value_json TEXT, updated_at_ms INTEGER, PRIMARY KEY (scope, key)); INSERT INTO settings VALUES ('secrets', 'sessionSecret', '\"s\"', 1); CREATE TABLE shares (token TEXT);",
     ],
-  ])('migrates a version %s database to 51', async (version, sql) => {
+  ])('migrates a version %s database to 53', async (version, sql) => {
     const path = await databasePath()
     oldDatabase(path, version, sql)
     const db = createCottaDatabase(path)
-    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 52 })
+    expect(db.prepare('PRAGMA main.user_version').get()).toEqual({ user_version: 53 })
     // Each step adds what the versions after it introduced; the minimal databases here hold only what the test reads.
     expect(names(db, 'main', 'table')).toContain('session_settings')
-    if (version <= 47) expect(names(db, 'main', 'table')).toContain('direct_pair_codes')
-    if (version <= 46) expect(names(db, 'main', 'table')).toContain('trusted_clients')
+    // Apps are admitted by account grants now: no trusted clients or pairing codes are kept.
+    for (const gone of ['trusted_clients', 'client_pairing_requests', 'direct_pair_codes']) expect(names(db, 'main', 'table')).not.toContain(gone)
     if (version <= 45) expect(names(db, 'main', 'table')).toContain('request_receipts')
     expect(names(db, 'main', 'table')).not.toContain('session_index')
     expect(names(db, 'main', 'table')).not.toContain('shares')
     if (version === 43) expect(db.prepare('SELECT session_id, permission_mode FROM session_settings').all()).toEqual([{ session_id: 'kept', permission_mode: 'plan' }])
     if (version === 45) expect(db.prepare('SELECT session_id, pre_plan_permission_mode FROM session_settings').all()).toEqual([{ session_id: 'kept', pre_plan_permission_mode: 'plan' }])
     if (version === 46) expect(db.prepare('SELECT request_key FROM request_receipts').all()).toEqual([{ request_key: 'kept' }])
-    if (version === 47) expect(db.prepare('SELECT client_id FROM trusted_clients').all()).toEqual([{ client_id: 'kept' }])
     if (version === 48) expect(db.prepare("SELECT key FROM settings WHERE scope = 'secrets'").all()).toEqual([])
     db.close()
   })

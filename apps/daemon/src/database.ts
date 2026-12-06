@@ -5,13 +5,13 @@ import { databasePath } from './cotta-home.js'
 
 /**
  * Cotta keeps two SQLite files side by side:
- * - the state database (`dbPath`, `cotta.sqlite`): what Cotta alone knows and must keep (settings, pins, trusted
- *   clients and pairing, request receipts, per-session settings, live turn results). Migrated with care.
+ * - the state database (`dbPath`, `cotta.sqlite`): what Cotta alone knows and must keep (settings, pins, request
+ *   receipts, per-session settings, live turn results, terminals). Migrated with care.
  * - the cache database (`cache.sqlite`, attached as `cache`): the copy of Claude Code's transcripts and everything
  *   derived from them. Deleted and rebuilt from `~/.claude` whenever its schema changes; never migrated.
  * Queries use unqualified table names, which SQLite resolves across both.
  */
-const STATE_SCHEMA_VERSION = 52
+const STATE_SCHEMA_VERSION = 53
 const CACHE_SCHEMA_VERSION = 1
 /** After a checkpoint the WAL is cut back to this size instead of keeping its largest. */
 const JOURNAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024
@@ -489,41 +489,12 @@ function createRequestReceiptTables(db: DatabaseSync): void {
   `)
 }
 
-/** The daemon's trusted clients (its `authorized_keys`) and pairing requests awaiting approval on this machine. */
-function createTrustedClientTables(db: DatabaseSync): void {
+/** Apps are admitted by account access grants since 53: the per-machine trusted clients and pairing codes are gone. */
+function dropClientPairing(db: DatabaseSync): void {
   db.exec(`
-    CREATE TABLE trusted_clients (
-      client_id TEXT PRIMARY KEY,
-      public_key TEXT NOT NULL UNIQUE,
-      name TEXT NOT NULL,
-      capabilities_json TEXT NOT NULL CHECK (json_valid(capabilities_json)),
-      approval_method TEXT NOT NULL CHECK (approval_method IN ('local')),
-      approved_at_ms INTEGER NOT NULL CHECK (approved_at_ms >= 0),
-      revoked_at_ms INTEGER CHECK (revoked_at_ms IS NULL OR revoked_at_ms >= approved_at_ms)
-    );
-
-    CREATE TABLE client_pairing_requests (
-      code TEXT PRIMARY KEY,
-      public_key TEXT NOT NULL,
-      name TEXT NOT NULL,
-      created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-      expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > created_at_ms),
-      approved_at_ms INTEGER CHECK (approved_at_ms IS NULL OR approved_at_ms >= created_at_ms)
-    );
-    CREATE INDEX client_pairing_requests_by_key ON client_pairing_requests(public_key);
-  `)
-}
-
-/** One-time codes for direct connections, put there by `cotta connect --pair` and used once by the client that made them. */
-function createDirectPairTables(db: DatabaseSync): void {
-  db.exec(`
-    CREATE TABLE direct_pair_codes (
-      code TEXT PRIMARY KEY,
-      created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-      expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > created_at_ms),
-      used_at_ms INTEGER CHECK (used_at_ms IS NULL OR used_at_ms >= created_at_ms),
-      client_id TEXT
-    );
+    DROP TABLE IF EXISTS client_pairing_requests;
+    DROP TABLE IF EXISTS direct_pair_codes;
+    DROP TABLE IF EXISTS trusted_clients;
   `)
 }
 
@@ -544,7 +515,7 @@ function initializeStateSchema(db: DatabaseSync, dbPath: string): void {
   const backup = `${dbPath}.pre-split`
   if (migrating && dbPath !== ':memory:' && !existsSync(backup)) {
     db.prepare('VACUUM INTO ?').run(backup)
-    // It holds what the database holds (trusted clients, settings): as private as the database itself.
+    // It holds what the database holds (settings, session state): as private as the database itself.
     chmodSync(backup, 0o600)
   }
 
@@ -563,18 +534,15 @@ function initializeStateSchema(db: DatabaseSync, dbPath: string): void {
       createSessionPinTables(db)
       createSessionSettingsTables(db)
       createRequestReceiptTables(db)
-      createTrustedClientTables(db)
-      createDirectPairTables(db)
       createLiveRuntimeTables(db)
       createTerminalTables(db)
     } else {
       if (version <= 45) createRequestReceiptTables(db)
-      if (version <= 46) createTrustedClientTables(db)
-      if (version <= 47) createDirectPairTables(db)
       if (version <= 48) dropRemovedFeatures(db)
       if (version < 50) splitIntoStateDatabase(db)
       if (version <= 50) createLiveRuntimeTables(db)
-      createTerminalTables(db)
+      if (version <= 51) createTerminalTables(db)
+      dropClientPairing(db)
     }
     db.exec(`PRAGMA user_version = ${STATE_SCHEMA_VERSION};`)
     db.exec('COMMIT')

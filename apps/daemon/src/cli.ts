@@ -30,11 +30,10 @@ Commands:
   restart                                          Restart the server in the background
   status [--json]                                  Show whether the server is running (--json: for clients such as Desktop)
   identity                                         Show this machine's identity fingerprint
-  clients list|approve|revoke                      Manage clients trusted to use this machine
   register [--cloud <url>] [--name <name>] [--replace]
                                                    Register this machine to your Cotta cloud account (--replace: again,
                                                    when the account no longer has it; the old record stays until then)
-  connect --listen <address> [--pair <code>]       Let a Cotta app reach this machine directly (the app gives the command)
+  connect --listen <address> [--port <port>]       Let your Cotta apps reach this machine directly at <address>
   listen [status|off]                              Show or stop direct connections
   env [detect|show]                                Detect the PATH the server runs tools with (from your login shell)
   service install|uninstall|status                 Run the server as your login service (LaunchAgent / systemd user unit)
@@ -201,7 +200,13 @@ async function statusJson(): Promise<number> {
       running: answering,
       url: record && answering ? serverUrl(record) : null,
       pid: record?.pid ?? null,
-      machine: { publicKey: identity.publicKey, fingerprint: identity.fingerprint, machineId: registration?.machineId ?? null, cloudUrl: registration?.cloudUrl ?? null },
+      machine: {
+        publicKey: identity.publicKey,
+        fingerprint: identity.fingerprint,
+        machineId: registration?.machineId ?? null,
+        cloudUrl: registration?.cloudUrl ?? null,
+        accountId: registration?.accountId ?? null,
+      },
       database: databasePath(),
       direct,
     }),
@@ -325,12 +330,10 @@ export async function main(argv: string[]): Promise<number> {
     options: {
       foreground: { type: 'boolean', short: 'f' },
       yes: { type: 'boolean', short: 'y' },
-      all: { type: 'boolean', short: 'a' },
       cloud: { type: 'string' },
       name: { type: 'string' },
       replace: { type: 'boolean' },
       listen: { type: 'string' },
-      pair: { type: 'string' },
       port: { type: 'string' },
       json: { type: 'boolean' },
       version: { type: 'boolean', short: 'v' },
@@ -354,7 +357,7 @@ export async function main(argv: string[]): Promise<number> {
     case 'uninstall':
       return uninstall(values.yes ?? false)
     case 'identity':
-      return (await import('./cli-clients.js')).identityCommand(console)
+      return (await import('./machine-identity.js')).identityCommand(console)
     case 'register': {
       const [{ registerMachine, cloudUrl }, { loadOrCreateMachineIdentity }, environment] = await Promise.all([
         import('./cloud-registration.js'),
@@ -373,18 +376,13 @@ export async function main(argv: string[]): Promise<number> {
       })
     }
     case 'connect':
-      return (await import('./cli-direct.js')).connectCommand(
-        { listen: values.listen, pair: values.pair, port: values.port },
-        { log: console.log, error: console.error, sleep, running: () => runningServer() !== null },
-      )
+      return (await import('./cli-direct.js')).connectCommand({ listen: values.listen, port: values.port }, { log: console.log, error: console.error, sleep, running: () => runningServer() !== null })
     case 'listen':
       return (await import('./cli-direct.js')).listenCommand(positionals.slice(1), { log: console.log, error: console.error })
     case 'env':
       return (await import('./cli-env.js')).envCommand(positionals.slice(1), { log: console.log, error: console.error })
     case 'service':
       return serviceCommand(positionals.slice(1))
-    case 'clients':
-      return (await import('./cli-clients.js')).clientsCommand(positionals.slice(1), { yes: values.yes ?? false, all: values.all ?? false }, { log: console.log, error: console.error, confirm })
     case undefined:
     case 'help':
       console.log(HELP)

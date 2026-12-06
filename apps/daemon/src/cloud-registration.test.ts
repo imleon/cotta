@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MACHINE_HEARTBEAT_SIGNATURE_HEADER, machineHeartbeatMessage, machineRegistrationMessage } from '@cotta/shared/cloud-protocol'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { machineRecordPath, readMachineRecord, registerMachine, sendHeartbeat, startCloudHeartbeat } from './cloud-registration.js'
+import { accountTrust, machineRecordPath, machineRecordReader, readMachineRecord, registerMachine, sendHeartbeat, startCloudHeartbeat, writeMachineRecord } from './cloud-registration.js'
 import { loadOrCreateMachineIdentity, verifyEd25519 } from './machine-identity.js'
 
 const roots: string[] = []
@@ -58,7 +58,8 @@ function fakeCloud(identity: { publicKey: string }, polls: Array<Record<string, 
 describe('cotta register', () => {
   it('proves the machine key, prints the code, and records the machine once approved', async () => {
     const { dir, identity } = await identityFixture()
-    const cloud = fakeCloud(identity, [{ status: 'pending' }, { status: 'approved', machineId: 'm_1' }])
+    const grantKeys = [{ kid: 'g1', publicKey: 'k'.repeat(43) }]
+    const cloud = fakeCloud(identity, [{ status: 'pending' }, { status: 'approved', machineId: 'm_1', accountId: 'acct_1', grantKeys }])
     const output = io()
 
     const code = await registerMachine({ identity, cloudUrl: 'http://cloud.test', name: 'mac-mini', io: output, fetch: cloud.fetchImpl, dir })
@@ -67,6 +68,8 @@ describe('cotta register', () => {
     expect(output.lines.join('\n')).toContain('http://cloud.test/activate?code=ABCD-EFGH')
     expect(output.lines.join('\n')).toContain(identity.fingerprint)
     expect(readMachineRecord(dir)).toMatchObject({ machineId: 'm_1', cloudUrl: 'http://cloud.test' })
+    // From then on the apps of that account can use the machine.
+    expect(accountTrust(readMachineRecord(dir))).toEqual({ accountId: 'acct_1', grantKeys, grantRevocations: [] })
     expect((await stat(machineRecordPath(dir))).mode & 0o777).toBe(0o600)
     expect(JSON.parse(cloud.requests[0]?.body ?? '{}')).toMatchObject({ name: 'mac-mini', publicKey: identity.publicKey })
   })
@@ -113,25 +116,45 @@ describe('cloud heartbeat', () => {
     expect(await sendHeartbeat({ identity, record, version: '0.2.0', fetch: (async () => Promise.reject(new Error('offline'))) as typeof fetch })).toBe(0)
   })
 
-  it('reports its clients and carries out the revocations the cloud sends back', async () => {
-    const { identity } = await identityFixture()
+  it('keeps the account and its trust from the cloud, and loses the registration when the cloud no longer knows the machine', async () => {
+    const { dir, identity } = await identityFixture()
     const record = { machineId: 'm_1', cloudUrl: 'http://cloud.test', registeredAtMs: 0 }
-    const client = { clientId: 'a'.repeat(43), name: 'Desktop', fingerprint: 'SHA256:a', approvedAtMs: 1, revokedAtMs: null }
-    const bodies: unknown[] = []
-    const reply = (body: unknown) =>
-      (async (_url: string, init?: RequestInit) => {
-        bodies.push(JSON.parse(String(init?.body)))
-        return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
-      }) as unknown as typeof fetch
-    const revoked: string[][] = []
-    const clients = { list: () => [client], revoke: (ids: readonly string[]) => void revoked.push([...ids]) }
+    writeMachineRecord(record, dir)
+    const reply = (status: number, body: unknown) => (async () => Response.json(body, { status })) as unknown as typeof fetch
+    const trust = { accountId: 'acct_1', grantKeys: [{ kid: 'g1', publicKey: 'k'.repeat(43) }], grantRevocations: [{ clientId: 'c'.repeat(43), revokedAtMs: 5 }] }
+    expect(accountTrust(readMachineRecord(dir))).toBeNull()
 
-    await sendHeartbeat({ identity, record, version: '0.2.0', clients, fetch: reply({ ok: true, serverTimeMs: 1 }) })
-    await sendHeartbeat({ identity, record, version: '0.2.0', clients, fetch: reply({ ok: true, serverTimeMs: 1, revokeClients: [client.clientId] }) })
-    // A malformed reply is ignored, not half-applied.
-    await sendHeartbeat({ identity, record, version: '0.2.0', clients, fetch: reply({ ok: true, serverTimeMs: 1, revokeClients: ['short'] }) })
-    expect(bodies[0]).toMatchObject({ clients: [client] })
-    expect(revoked).toEqual([[client.clientId]])
+    // An older cloud says nothing of the account: the machine admits no one yet.
+    await sendHeartbeat({ identity, record, version: '0.2.0', dir, fetch: reply(200, { ok: true, serverTimeMs: 1 }) })
+    expect(accountTrust(readMachineRecord(dir))).toBeNull()
+    await sendHeartbeat({ identity, record, version: '0.2.0', dir, fetch: reply(200, { ok: true, serverTimeMs: 1, ...trust }) })
+    expect(accountTrust(readMachineRecord(dir))).toEqual(trust)
+    // A malformed reply changes nothing.
+    await sendHeartbeat({
+      identity,
+      record: readMachineRecord(dir) ?? record,
+      version: '0.2.0',
+      dir,
+      fetch: reply(200, { ok: true, serverTimeMs: 1, accountId: 'acct_2', grantKeys: [{ kid: 'g1' }] }),
+    })
+    expect(readMachineRecord(dir)?.accountId).toBe('acct_1')
+
+    // Another 404 (a wrong cloud URL) keeps the registration; the cloud saying it does not know the machine ends it.
+    await sendHeartbeat({ identity, record, version: '0.2.0', dir, fetch: reply(404, { error: 'not_found' }) })
+    expect(readMachineRecord(dir)).not.toBeNull()
+    await sendHeartbeat({ identity, record, version: '0.2.0', dir, fetch: reply(404, { error: 'machine_not_registered' }) })
+    expect(readMachineRecord(dir)).toBeNull()
+  })
+
+  it('reads the machine record again only when the file changed', async () => {
+    const { dir } = await identityFixture()
+    const read = machineRecordReader(dir)
+    expect(read()).toBeNull()
+    writeMachineRecord({ machineId: 'm_1', cloudUrl: 'http://cloud.test', registeredAtMs: 0 }, dir)
+    expect(read()?.machineId).toBe('m_1')
+    expect(read()).toBe(read())
+    writeMachineRecord({ machineId: 'm_1', cloudUrl: 'http://cloud.test', registeredAtMs: 0, accountId: 'acct_1' }, dir)
+    expect(read()?.accountId).toBe('acct_1')
   })
 
   it('names the direct listener interface, and leaves it out for a cloud that refuses it', async () => {

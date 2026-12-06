@@ -1,5 +1,3 @@
-import { hostname } from 'node:os'
-import type { DirectPairResponse } from '@cotta/shared'
 import { createAdaptorServer } from '@hono/node-server'
 import { Hono } from 'hono'
 import { requestId } from 'hono/request-id'
@@ -10,11 +8,9 @@ import { type ClaudeCliReadiness, claudeCliReadiness } from './claude-cli/readin
 import { type ClaudeCodeApi, createClaudeCodeApi } from './claude-code-api.js'
 import type { createClaudeSessionRegistry } from './claude-session-registry.js'
 import type { ClientAuthenticator } from './client-auth.js'
-import { readMachineRecord } from './cloud-registration.js'
 import { createCottaCore, createSessionMutationTarget } from './core.js'
 import { acquireServerLock, cottaVersion, serverUrl, writePidRecord } from './cotta-home.js'
-import { DirectListener, directGuard, isDirectRequest, loadOrCreateDirectCertificate } from './direct-listener.js'
-import { type DirectPairing, registerDirectPairRoute } from './direct-pairing.js'
+import { DirectListener, directGuard, loadOrCreateDirectCertificate } from './direct-listener.js'
 import { loadEnvironmentAtStart } from './environment.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
 import { LiveTurnManager } from './live-turn-manager.js'
@@ -68,10 +64,8 @@ type CreateAppOptions = {
   requestLedger?: RequestLedger
   /** Gate on this machine's Claude Code CLI before starting a turn; absent in tests that do not exercise it. */
   claudeCli?: ClaudeCliReadiness
-  /** Trusted-client pairing and challenge routes; absent in tests that do not exercise client trust. */
+  /** The challenge and session routes for the account's apps; absent in tests that do not exercise access. */
   clientAuthenticator?: ClientAuthenticator
-  /** Direct connections: pairing over the direct listener (see direct-listener). */
-  direct?: { pairing: DirectPairing; certificateFingerprint: () => string; machine: () => DirectPairResponse['machine'] }
 }
 
 type CreateAppInput =
@@ -104,7 +98,7 @@ export function createApp(input: CreateAppInput): Hono {
   const settingsStore = input.settingsStore
   const auth = input.auth ?? (process.env.NODE_ENV === 'test' ? noopAuth() : createAuth())
   app.use('*', requestId())
-  // First: the direct listener serves only trusted clients.
+  // First: the direct listener serves only the account's apps.
   app.use('*', directGuard(input.clientAuthenticator ?? { check: () => ({ failure: 'session_expired' as const }) }))
   app.use('*', auth.middleware)
   app.onError((error, c) => {
@@ -121,7 +115,6 @@ export function createApp(input: CreateAppInput): Hono {
     return c.json({ error: 'internal_server_error', requestId }, 500)
   })
   input.clientAuthenticator?.registerRoutes(app)
-  if (input.direct) registerDirectPairRoute(app, { ...input.direct, isDirect: isDirectRequest })
   const updater = createMachineUpdater()
   if (input.terminalRegistry) registerTerminalRoutes(app, { registry: input.terminalRegistry, trustedClient: auth.trustedClient })
   const projectRoutesInput = {
@@ -250,11 +243,6 @@ export async function runServer(): Promise<boolean> {
     ...core.appInput,
     auth,
     claudeCli: claudeCliReadiness,
-    direct: {
-      pairing: core.directPairing,
-      certificateFingerprint: () => directCertificate().fingerprint,
-      machine: () => ({ machineId: readMachineRecord()?.machineId ?? null, publicKey: core.machineIdentity.publicKey, fingerprint: core.machineIdentity.fingerprint, name: hostname() }),
-    },
   })
   // Direct connections (`cotta connect`): a TLS listener on the interface the user connects to, reported in heartbeats.
   const terminalSockets = (server: Pick<import('node:http').Server, 'on'>) =>

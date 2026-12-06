@@ -16,7 +16,7 @@ import { certificateFingerprint, createSelfSignedCertificate } from './self-sign
 /**
  * Direct connections: a second, TLS-only listener on one network interface of this machine, for clients that cannot
  * reach the daemon over SSH. The user picks the interface by the address they connect to; when that interface's
- * address changes, the listener moves to the new one. It serves only what a trusted client needs (see `directGuard`).
+ * address changes, the listener moves to the new one. It serves only what the account's apps need (see `directGuard`).
  */
 
 export const DIRECT_SETTINGS_SCOPE = 'direct'
@@ -155,10 +155,10 @@ export function isDirectRequest(c: Context): boolean {
 }
 
 /** Paths the direct listener serves before a client holds a token. */
-const DIRECT_PUBLIC_PATHS = new Set(['/api/v2/machine/health', '/api/v2/auth/direct/pair', '/api/v2/auth/challenge'])
+const DIRECT_PUBLIC_PATHS = new Set(['/api/v2/machine/health', '/api/v2/auth/challenge'])
 
 /**
- * On the direct listener everything but pairing, the challenge and health needs a trusted client's token: no cookie
+ * On the direct listener everything but the challenge and health needs a session token of an app of the account: no cookie
  * login, no anonymous share or detail pages, no web app. Requests on the local listener pass through untouched.
  */
 export function directGuard(clientAuthenticator: Pick<ClientAuthenticator, 'check'>) {

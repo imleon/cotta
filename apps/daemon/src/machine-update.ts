@@ -5,8 +5,8 @@ import { z } from 'zod'
 import { cottaHome } from './cotta-home.js'
 
 /**
- * Updating this machine from a client (stage 4): a trusted client asks for a release version, and the daemon runs the
- * same install.sh a user would, detached, so it outlives the restart it ends with. It adds no power a trusted client
+ * Updating this machine from a client (stage 4): an app of the account asks for a release version, and the daemon runs the
+ * same install.sh a user would, detached, so it outlives the restart it ends with. It adds no power such an app
  * lacks (it can already run any command through Claude Code), and only installs official GitHub releases.
  */
 

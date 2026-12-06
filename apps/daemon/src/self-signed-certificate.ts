@@ -1,8 +1,8 @@
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
 
 /**
- * A self-signed TLS certificate for the direct listener. Clients pin it by fingerprint (paired through the one-time code
- * the user carries to the machine), so it needs no CA, host name or extensions: a minimal X.509 v1 certificate over an
+ * A self-signed TLS certificate for the direct listener. Apps pin it by fingerprint (the machine reports it to the
+ * cloud with its signed heartbeat), so it needs no CA, host name or extensions: a minimal X.509 v1 certificate over an
  * ECDSA P-256 key, which every TLS stack accepts. Node has no API to create certificates, hence the few DER helpers.
  */
 export type SelfSignedCertificate = { keyPem: string; certificatePem: string; fingerprint: string }

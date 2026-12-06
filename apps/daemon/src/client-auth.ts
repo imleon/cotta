@@ -1,14 +1,14 @@
 import { randomBytes } from 'node:crypto'
-import { type AuthClient, clientAuthMessageText } from '@cotta/shared'
+import { clientAuthMessageText } from '@cotta/shared'
+import { type AccessGrantPayload, accessGrantMessage, accessGrantPayloadSchema, CLOUD_SIGNATURE_MAX_SKEW_MS, splitAccessGrant } from '@cotta/shared/cloud-protocol'
 import type { Hono } from 'hono'
 import { z } from 'zod'
+import type { AccountTrust } from './cloud-registration.js'
 import type { MachineIdentity } from './machine-identity.js'
-import { verifyEd25519 } from './machine-identity.js'
-import { formatPairingCode, PairingError, type TrustedClient, type TrustedClientStore } from './trusted-clients.js'
+import { keyId, verifyEd25519 } from './machine-identity.js'
 import { v2Error } from './v2/api-error.js'
 
 const CHALLENGE_TTL_MS = 60 * 1000
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000
 const MAX_OUTSTANDING_CHALLENGES = 1000
 
 /** Domain-separated bytes a client signs to prove key possession to this specific machine. */
@@ -16,33 +16,75 @@ export function clientAuthMessage(machineFingerprint: string, clientId: string, 
   return Buffer.from(clientAuthMessageText(machineFingerprint, clientId, nonce), 'utf8')
 }
 
-const pairingRequestSchema = z.strictObject({ publicKey: z.string(), name: z.string() })
-const challengeRequestSchema = z.strictObject({ clientId: z.string().min(1).max(64) })
-const sessionRequestSchema = z.strictObject({ clientId: z.string().min(1).max(64), nonce: z.string().min(1).max(128), signature: z.string().min(1).max(256) })
+const clientIdSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/)
+const challengeRequestSchema = z.strictObject({ clientId: clientIdSchema })
+const sessionRequestSchema = z.strictObject({
+  clientId: clientIdSchema,
+  nonce: z.string().min(1).max(128),
+  signature: z.string().min(1).max(256),
+  /** The app's account access grant from the cloud (`POST /v1/auth/apps/grant`). */
+  grant: z.string().min(1).max(4096),
+})
 
 /** Paths a client must reach before it holds a session token. */
 export function isClientAuthPublicPath(path: string, method = 'POST'): boolean {
   // `GET /api/v2/auth/session` tells a client whether its token still works, so it needs one.
-  return path === '/api/v2/auth/pairings' || path.startsWith('/api/v2/auth/pairings/') || path === '/api/v2/auth/challenge' || (path === '/api/v2/auth/session' && method === 'POST')
+  return path === '/api/v2/auth/challenge' || (path === '/api/v2/auth/session' && method === 'POST')
 }
 
-/** Why a request carries no working session (Machine API v2 error codes): sign the challenge again, or pair again. */
-export type AuthFailure = 'unauthorized' | 'session_expired' | 'client_not_trusted'
+/**
+ * Why a request carries no working session (Machine API v2 error codes): `session_expired` — open a new one with the
+ * grant; `access_revoked` — the app was revoked from the account, or the machine left it.
+ */
+export type AuthFailure = 'unauthorized' | 'session_expired' | 'access_revoked'
+
+/** Why a grant opens no session (the error code of `POST /api/v2/auth/session`). */
+export type GrantRefusal = 'machine_not_registered' | 'grant_invalid' | 'grant_expired' | 'grant_revoked' | 'wrong_account'
+
+/** An open session: the app behind it and the grant it came with, re-checked against the account on every request. */
+export type ClientSession = { clientId: string; accountId: string; grantIssuedAtMs: number; expiresAtMs: number }
 
 /**
- * Challenge-response authentication of trusted clients, the way SSH authenticates a user key: the daemon issues a nonce,
- * the client signs it (bound to this machine's fingerprint) with its private key, and the daemon verifies against the
- * key it approved. A short-lived bearer token then carries the authenticated client; the client's trust is re-checked
- * on every request, so a revoke takes effect immediately. Tokens live in memory and do not survive a daemon restart.
+ * Checks an account access grant against this machine's account trust: signed by a current grant key, for this
+ * machine's account, unexpired, and issued after any revocation of its app.
+ */
+export function verifyAccessGrant(grant: string, trust: AccountTrust | null, now: number): { payload: AccessGrantPayload } | { refusal: GrantRefusal } {
+  if (!trust) return { refusal: 'machine_not_registered' }
+  const parts = splitAccessGrant(grant)
+  if (!parts) return { refusal: 'grant_invalid' }
+  let payload: AccessGrantPayload
+  try {
+    payload = accessGrantPayloadSchema.parse(JSON.parse(Buffer.from(parts.encodedPayload, 'base64url').toString('utf8')))
+  } catch {
+    return { refusal: 'grant_invalid' }
+  }
+  const key = trust.grantKeys.find((candidate) => candidate.kid === payload.kid)
+  if (!key || !verifyEd25519(key.publicKey, Buffer.from(accessGrantMessage(parts.encodedPayload), 'utf8'), Buffer.from(parts.signature, 'base64url'))) return { refusal: 'grant_invalid' }
+  if (keyId(payload.clientPublicKey) !== payload.clientId) return { refusal: 'grant_invalid' }
+  if (payload.accountId !== trust.accountId) return { refusal: 'wrong_account' }
+  // A clock running ahead on the cloud is tolerated as heartbeats tolerate it; a grant from the future beyond that is not.
+  if (payload.expiresAtMs <= now || payload.issuedAtMs > now + CLOUD_SIGNATURE_MAX_SKEW_MS) return { refusal: 'grant_expired' }
+  if (revokedSince(trust, payload.clientId, payload.issuedAtMs)) return { refusal: 'grant_revoked' }
+  return { payload }
+}
+
+/** Whether the account revoked this app at or after a grant was issued. */
+function revokedSince(trust: AccountTrust, clientId: string, issuedAtMs: number): boolean {
+  return trust.grantRevocations.some((revocation) => revocation.clientId === clientId && revocation.revokedAtMs >= issuedAtMs)
+}
+
+/**
+ * Admits the apps of this machine's account. The app brings an account access grant signed by the cloud and signs a
+ * nonce bound to this machine's fingerprint with the key the grant names, so a grant alone, intercepted, is useless. A
+ * short-lived bearer token then carries the session; every request re-checks it against the account trust, so a
+ * revocation or the machine leaving its account takes effect at once. Tokens live in memory and end with the daemon.
  */
 export class ClientAuthenticator {
   private readonly challenges = new Map<string, { clientId: string; expiresAtMs: number }>()
-  private readonly sessions = new Map<string, { clientId: string; expiresAtMs: number }>()
-  /** Called after a client is revoked here, so the cloud hears of it without waiting for the next heartbeat. */
-  clientsChanged: () => void = () => {}
+  private readonly sessions = new Map<string, ClientSession>()
 
   constructor(
-    private readonly store: TrustedClientStore,
+    private readonly trust: () => AccountTrust | null,
     private readonly machine: Pick<MachineIdentity, 'fingerprint' | 'publicKey'>,
     private readonly now: () => number = Date.now,
   ) {}
@@ -53,136 +95,88 @@ export class ClientAuthenticator {
     for (const [token, session] of this.sessions) if (session.expiresAtMs <= now) this.sessions.delete(token)
   }
 
-  /** A single-use nonce. Issued only for a trusted client, so unknown keys learn nothing beyond "not trusted". */
-  challenge(clientId: string): { nonce: string; expiresAtMs: number } | null {
+  /** A single-use nonce, or null when the machine admits no one (it is on no account) or too many are outstanding. */
+  challenge(clientId: string): { nonce: string; expiresAtMs: number } | { refusal: 'machine_not_registered' | 'too_many_challenges' } {
     this.sweep()
-    if (!this.store.activeClient(clientId) || this.challenges.size >= MAX_OUTSTANDING_CHALLENGES) return null
+    if (!this.trust()) return { refusal: 'machine_not_registered' }
+    if (this.challenges.size >= MAX_OUTSTANDING_CHALLENGES) return { refusal: 'too_many_challenges' }
     const nonce = randomBytes(32).toString('base64url')
     const expiresAtMs = this.now() + CHALLENGE_TTL_MS
     this.challenges.set(nonce, { clientId, expiresAtMs })
     return { nonce, expiresAtMs }
   }
 
-  /** Verifies a signed challenge and opens a session. The nonce is consumed whether or not the signature is valid. */
-  openSession(input: { clientId: string; nonce: string; signature: string }): { token: string; expiresAtMs: number } | null {
+  /** Opens a session for a signed challenge and a grant. The nonce is consumed whether or not the rest holds. */
+  openSession(input: z.infer<typeof sessionRequestSchema>): { token: string; expiresAtMs: number } | { refusal: GrantRefusal | 'client_authentication_failed' } {
     const challenge = this.challenges.get(input.nonce)
     this.challenges.delete(input.nonce)
-    if (!challenge || challenge.clientId !== input.clientId || challenge.expiresAtMs <= this.now()) return null
-    const client = this.store.activeClient(input.clientId)
-    if (!client) return null
+    const now = this.now()
+    if (!challenge || challenge.clientId !== input.clientId || challenge.expiresAtMs <= now) return { refusal: 'client_authentication_failed' }
+    const verified = verifyAccessGrant(input.grant, this.trust(), now)
+    if ('refusal' in verified) return verified
+    if (verified.payload.clientId !== input.clientId) return { refusal: 'client_authentication_failed' }
     const signature = Buffer.from(input.signature, 'base64url')
-    if (!verifyEd25519(client.publicKey, clientAuthMessage(this.machine.fingerprint, client.clientId, input.nonce), signature)) return null
+    if (!verifyEd25519(verified.payload.clientPublicKey, clientAuthMessage(this.machine.fingerprint, input.clientId, input.nonce), signature)) return { refusal: 'client_authentication_failed' }
     const token = randomBytes(32).toString('base64url')
-    const expiresAtMs = this.now() + SESSION_TTL_MS
-    this.sessions.set(token, { clientId: client.clientId, expiresAtMs })
-    return { token, expiresAtMs }
+    const session: ClientSession = { clientId: input.clientId, accountId: verified.payload.accountId, grantIssuedAtMs: verified.payload.issuedAtMs, expiresAtMs: verified.payload.expiresAtMs }
+    this.sessions.set(token, session)
+    return { token, expiresAtMs: session.expiresAtMs }
   }
 
-  /** Whether a client is still trusted (not revoked), whatever became of its tokens. */
-  stillTrusted(clientId: string): boolean {
-    return this.store.activeClient(clientId) !== null
+  /** Whether a session's app may still use this machine: same account, not revoked since its grant. Ignores its expiry. */
+  stillAllowed(session: ClientSession): boolean {
+    const trust = this.trust()
+    return trust !== null && trust.accountId === session.accountId && !revokedSince(trust, session.clientId, session.grantIssuedAtMs)
   }
 
-  /** The trusted client behind a bearer token, or null when the token is unknown, expired or its client was revoked. */
-  authenticate(token: string): TrustedClient | null {
+  /** The session behind a bearer token, or null when it is unknown, expired or no longer allowed. */
+  authenticate(token: string): ClientSession | null {
     const result = this.check(token)
-    return 'client' in result ? result.client : null
+    return 'session' in result ? result.session : null
   }
 
   /**
-   * The client behind a token, or why there is none. A token this daemon does not know (it expired, or the daemon
-   * restarted) is `session_expired`: the client signs a new challenge. A revoked client's token is `client_not_trusted`.
+   * The session behind a token, or why there is none. A token this daemon does not know (it expired with its grant, or
+   * the daemon restarted) is `session_expired`: the client opens a new one. One whose app lost access is `access_revoked`.
    */
-  check(token: string): { client: TrustedClient } | { failure: Exclude<AuthFailure, 'unauthorized'> } {
+  check(token: string): { session: ClientSession } | { failure: Exclude<AuthFailure, 'unauthorized'> } {
     const session = this.sessions.get(token)
     if (!session) return { failure: 'session_expired' }
     if (session.expiresAtMs <= this.now()) {
       this.sessions.delete(token)
       return { failure: 'session_expired' }
     }
-    const client = this.store.activeClient(session.clientId)
-    if (!client) {
+    if (!this.stillAllowed(session)) {
       this.sessions.delete(token)
-      return { failure: 'client_not_trusted' }
+      return { failure: 'access_revoked' }
     }
-    return { client }
-  }
-
-  private authClients(currentToken: string | null): AuthClient[] {
-    const current = currentToken ? this.authenticate(currentToken)?.clientId : undefined
-    return this.store.list({ includeRevoked: true }).map((client) => ({
-      clientId: client.clientId,
-      name: client.name,
-      fingerprint: client.fingerprint,
-      approvalMethod: client.approvalMethod,
-      approvedAtMs: client.approvedAtMs,
-      revokedAtMs: client.revokedAtMs,
-      current: client.clientId === current,
-    }))
-  }
-
-  /** Revokes a client for good; false when this machine never knew it. */
-  private revokeClient(clientId: string): boolean {
-    if (!this.store.client(clientId)) return false
-    const [revoked] = this.store.revokeIds([clientId])
-    if (revoked) {
-      console.log(`Client revoked: ${revoked.name} (${revoked.clientId.slice(0, 12)})`)
-      this.clientsChanged()
-    }
-    return true
-  }
-
-  private pairingStatus(code: string) {
-    const request = this.store.pairing(code)
-    if (!request) return null
-    const status = request.approvedAtMs !== null ? (this.store.activeClient(request.clientId) ? 'approved' : 'revoked') : request.expiresAtMs <= this.now() ? 'expired' : 'pending'
-    return { status, clientId: request.clientId }
+    return { session }
   }
 
   /** Machine API v2 auth routes (`/api/v2/auth/*`); errors are `{ error: { code, message } }`. */
   registerRoutes(app: Hono): void {
     const machine = { publicKey: this.machine.publicKey, fingerprint: this.machine.fingerprint }
 
-    app.post('/api/v2/auth/pairings', async (c) => {
-      const parsed = pairingRequestSchema.safeParse(await c.req.json().catch(() => null))
-      if (!parsed.success) return v2Error(c, 400, 'invalid_pairing_request')
-      try {
-        const request = this.store.requestPairing(parsed.data)
-        return c.json({ code: formatPairingCode(request.code), clientId: request.clientId, fingerprint: request.fingerprint, expiresAtMs: request.expiresAtMs, machine }, 201)
-      } catch (error) {
-        if (error instanceof PairingError) return v2Error(c, error.code === 'too_many_pending_pairings' ? 429 : error.code === 'client_revoked' ? 403 : 400, error.code)
-        throw error
-      }
-    })
-
-    app.get('/api/v2/auth/pairings/:code', (c) => {
-      const pairing = this.pairingStatus(c.req.param('code'))
-      return pairing ? c.json({ ...pairing, machine }) : v2Error(c, 404, 'pairing_not_found')
-    })
-
     app.post('/api/v2/auth/challenge', async (c) => {
       const parsed = challengeRequestSchema.safeParse(await c.req.json().catch(() => null))
       if (!parsed.success) return v2Error(c, 400, 'invalid_challenge_request')
       const challenge = this.challenge(parsed.data.clientId)
-      return challenge ? c.json({ ...challenge, machine }) : v2Error(c, 403, 'client_not_trusted')
+      if ('refusal' in challenge) return v2Error(c, challenge.refusal === 'too_many_challenges' ? 429 : 403, challenge.refusal)
+      return c.json({ ...challenge, machine })
     })
 
     app.post('/api/v2/auth/session', async (c) => {
       const parsed = sessionRequestSchema.safeParse(await c.req.json().catch(() => null))
       if (!parsed.success) return v2Error(c, 400, 'invalid_session_request')
       const session = this.openSession(parsed.data)
-      return session ? c.json(session) : v2Error(c, 401, 'client_authentication_failed')
+      if ('refusal' in session) return v2Error(c, session.refusal === 'machine_not_registered' ? 403 : 401, session.refusal)
+      return c.json(session)
     })
 
     app.get('/api/v2/auth/session', (c) => {
-      const client = this.authenticate(bearerToken(c.req.header('Authorization')) ?? '')
-      return client ? c.json({ client: { clientId: client.clientId, name: client.name }, machine }) : v2Error(c, 401, 'session_expired')
+      const session = this.authenticate(bearerToken(c.req.header('Authorization')) ?? '')
+      return session ? c.json({ client: { clientId: session.clientId }, accountId: session.accountId, expiresAtMs: session.expiresAtMs, machine }) : v2Error(c, 401, 'session_expired')
     })
-
-    app.get('/api/v2/auth/clients', (c) => c.json({ items: this.authClients(bearerToken(c.req.header('Authorization'))) }))
-
-    // Permanent: the same key can never be trusted again (pairing refuses it); a new key must pair.
-    app.delete('/api/v2/auth/clients/:clientId', (c) => (this.revokeClient(c.req.param('clientId')) ? c.json({ ok: true }) : v2Error(c, 404, 'client_not_found')))
   }
 }
 

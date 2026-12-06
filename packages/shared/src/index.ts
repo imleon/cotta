@@ -1487,65 +1487,14 @@ export type AppSettingsUpdate = z.infer<typeof appSettingsUpdateSchema>
 export const settingsUpdateRequestSchema = z.object({
   settings: appSettingsUpdateSchema,
 })
-export const authSessionResponseSchema = z.object({
-  authenticated: z.boolean(),
-  /** The trusted client (Desktop) signed in with its key. */
-  client: z.object({ clientId: z.string(), name: z.string() }).optional(),
-})
 
 /**
- * What a trusted client signs to prove it holds its key, bound to one machine (its fingerprint) and one nonce, with a
- * domain prefix so the signature means nothing anywhere else.
+ * What an app signs to prove it holds the key its account access grant names, bound to one machine (its fingerprint)
+ * and one nonce, with a domain prefix so the signature means nothing anywhere else.
  */
 export function clientAuthMessageText(machineFingerprint: string, clientId: string, nonce: string): string {
   return `cotta-client-auth:v1\n${machineFingerprint}\n${clientId}\n${nonce}`
 }
-
-/**
- * Direct connection pairing. Desktop puts a one-time code in the command the user runs on the machine; on first contact
- * over TLS each side proves it knows the code with an HMAC (keyed by the code) over this text, which binds the proof to
- * the certificate fingerprint that side sees. A machine in the middle shows another certificate, so the proofs fail.
- */
-export function directPairProofText(role: 'client' | 'daemon', input: { certificateFingerprint: string; clientPublicKey: string; nonce: string; machinePublicKey?: string }): string {
-  return ['cotta-direct-pair:v1', role, input.certificateFingerprint, input.clientPublicKey, input.nonce, ...(role === 'daemon' ? [input.machinePublicKey ?? ''] : [])].join('\n')
-}
-
-/** A direct pairing code: 16 random bytes, base64url (22 characters), safe to paste unquoted into a shell. */
-export const DIRECT_PAIR_CODE_PATTERN = /^[A-Za-z0-9_-]{22}$/
-
-export const directPairRequestSchema = z.strictObject({
-  publicKey: z.string().min(1).max(512),
-  name: z.string().min(1).max(100),
-  nonce: z.string().regex(/^[A-Za-z0-9_-]{22,64}$/),
-  proof: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
-})
-export type DirectPairRequest = z.infer<typeof directPairRequestSchema>
-
-export const directPairResponseSchema = z.object({
-  clientId: z.string(),
-  /** `name`: the machine's host name, what the client calls it until the user's account says otherwise. */
-  machine: z.object({ machineId: z.string().nullable(), publicKey: z.string(), fingerprint: z.string(), name: z.string().max(255).optional() }),
-  proof: z.string(),
-})
-export type DirectPairResponse = z.infer<typeof directPairResponseSchema>
-
-/**
- * Machine API v2, `GET /api/v2/auth/clients`: the clients this machine trusts or has revoked (its own authorization
- * view). `current` marks the client asking.
- */
-export const authClientSchema = z.object({
-  clientId: z.string(),
-  name: z.string(),
-  fingerprint: z.string(),
-  approvalMethod: z.enum(['local']),
-  approvedAtMs: z.number(),
-  revokedAtMs: z.number().nullable(),
-  current: z.boolean(),
-})
-export type AuthClient = z.infer<typeof authClientSchema>
-export const authClientsResponseSchema = z.object({ clients: z.array(authClientSchema) })
-export type AuthClientsResponse = z.infer<typeof authClientsResponseSchema>
-export type AuthSessionResponse = z.infer<typeof authSessionResponseSchema>
 
 export const storedTurnOptionsSchema = z.object({
   permissionMode: permissionModeSchema,

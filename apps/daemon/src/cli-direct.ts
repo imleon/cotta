@@ -1,5 +1,4 @@
 import { createServer } from 'node:net'
-import type { DatabaseSync } from 'node:sqlite'
 import { readMachineRecord } from './cloud-registration.js'
 import { createCottaDatabase } from './database.js'
 import {
@@ -14,14 +13,11 @@ import {
   resolveAddress,
   writeDirectConfig,
 } from './direct-listener.js'
-import { DirectPairError, DirectPairing } from './direct-pairing.js'
 import { SqliteSettingsStore } from './settings-store.js'
-import { TrustedClientStore } from './trusted-clients.js'
 
 type Io = { log(message: string): void; error(message: string): void; sleep(ms: number): Promise<void>; running(): boolean }
 
 const LISTEN_WAIT_MS = 30_000
-const PAIR_WAIT_MS = 10 * 60 * 1000
 
 /** Whether `port` on `host` is free to listen on (asked of the system, not guessed). */
 function portFree(host: string, port: number): Promise<boolean> {
@@ -53,17 +49,17 @@ async function waitFor<T>(io: Io, timeoutMs: number, read: () => T | null): Prom
   return null
 }
 
-const CONNECT_HELP = `Usage: cotta connect --listen <address> [--pair <code>] [--port <port>]
+const CONNECT_HELP = `Usage: cotta connect --listen <address> [--port <port>]
 
-Lets a Cotta app reach this machine directly, without SSH: the server listens with TLS on the network interface
-that holds <address> (the address the app connects to, an IP or host name) and follows that interface when its IP
-changes. --pair takes the one-time code the app shows; the app pairs with it once. Run the command the app gives you.`
+Lets the Cotta apps of this machine's account reach it directly: the server listens with TLS on the network interface
+that holds <address> (the address the apps connect to, an IP or host name) and follows that interface when its IP
+changes. Any app signed in to the account can then use this machine; none can while it is on no account (cotta register).`
 
 /**
- * `cotta connect`: turns on the direct listener for the interface behind `--listen` and stores the app's pairing code;
- * the running server picks both up within seconds. Waits until it listens, then until the app has paired.
+ * `cotta connect`: turns on the direct listener for the interface behind `--listen`; the running server picks it up
+ * within seconds. Waits until it listens.
  */
-export async function connectCommand(options: { listen?: string; pair?: string; port?: string }, io: Io): Promise<number> {
+export async function connectCommand(options: { listen?: string; port?: string }, io: Io): Promise<number> {
   if (!options.listen) {
     io.error(CONNECT_HELP)
     return 1
@@ -98,19 +94,7 @@ export async function connectCommand(options: { listen?: string; pair?: string; 
     const certificate = loadOrCreateDirectCertificate()
     const config: DirectConfig = { enabled: true, address: options.listen, interface: found.name, family: found.family, port }
     writeDirectConfig(settings, config)
-    let pairExpiresAtMs: number | null = null
-    if (options.pair) {
-      try {
-        pairExpiresAtMs = new DirectPairing(db, new TrustedClientStore(db)).addCode(options.pair).expiresAtMs
-      } catch (error) {
-        if (error instanceof DirectPairError) {
-          io.error('That pairing code is not valid; copy the whole command from the app again.')
-          return 1
-        }
-        throw error
-      }
-    }
-    if (!readMachineRecord()) io.log('This machine is not registered with your Cotta account yet; run `cotta register` so the app can follow its address.')
+    if (!readMachineRecord()) io.log('This machine is not on a Cotta account yet: run `cotta register`, then the apps of that account can use it.')
 
     const url = directUrl(found.address, port)
     // Just after `service install` (the install command) the server may still be starting.
@@ -131,31 +115,16 @@ export async function connectCommand(options: { listen?: string; pair?: string; 
     }
     io.log(`Direct connections on ${url} (interface ${found.name}).`)
     io.log(`Certificate ${certificate.fingerprint}`)
-    if (!options.pair || pairExpiresAtMs === null) return 0
-    io.log('Waiting for the app to connect…')
-    const pairedName = await waitFor(io, Math.min(PAIR_WAIT_MS, pairExpiresAtMs - Date.now()), () => pairedClientName(db, options.pair as string))
-    if (pairedName) {
-      io.log(`Paired with ${pairedName}. The app can use this machine now.`)
-      return 0
-    }
-    io.log('The app has not connected yet. It can still pair with this code until it expires; you can close this.')
     return 0
   } finally {
     db.close()
   }
 }
 
-function pairedClientName(db: DatabaseSync, code: string): string | null {
-  const row = db.prepare('SELECT trusted_clients.name AS name FROM direct_pair_codes JOIN trusted_clients ON trusted_clients.client_id = direct_pair_codes.client_id WHERE code = ?').get(code) as
-    | { name: string }
-    | undefined
-  return row?.name ?? null
-}
-
 const LISTEN_HELP = `Usage: cotta listen [status|off]
 
   status   Where direct connections listen (the default)
-  off      Stop direct connections; paired apps keep their trust and can be turned back on with \`cotta connect\``
+  off      Stop direct connections (turn them back on with \`cotta connect\`)`
 
 /** `cotta listen`: shows or turns off the direct listener. */
 export function listenCommand(args: string[], io: Pick<Io, 'log' | 'error'>): number {

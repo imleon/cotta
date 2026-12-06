@@ -5,8 +5,10 @@ name: Desktop e2e
 # the Keychain. It installs the daemon and the app from a Release run (by hand, so the app has Rune's tooling) and runs
 # apps/desktop-rs/e2e. Only run by hand: a runner on this public repository must never run anything a stranger wrote.
 #
-# Once, on the test Mac: install and register Cotta (install.sh, then `cotta register`), and use Claude Code there once
-# so it has a project; the tests keep its identity and data, and update the daemon and the app over them. Each run
+# Once, on the test Mac: install and register Cotta (install.sh, then `cotta register`), sign the app in to the same
+# Cotta account (machines admit only the account's signed-in apps; the sign-in stays in the Keychain), and use Claude
+# Code there once so it has a project; the tests keep its identity and data, and update the daemon and the app over
+# them. Each run
 # also writes a made-up session (e2e/fixture.sh) into ~/.claude/projects/-Users-…-cotta-e2e.
 on:
   workflow_dispatch:

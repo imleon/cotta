@@ -16,6 +16,7 @@ import {
   MACHINE_HEARTBEAT_SIGNATURE_HEADER,
   MACHINE_ONLINE_WINDOW_MS,
   MAX_GRANT_REVOCATIONS,
+  type MachineAddress,
   type MachineClient,
   machineAddressSchema,
   machineHeartbeatMessage,
@@ -257,6 +258,24 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       grantKeys: options.grantSigner?.keys() ?? [],
       grantRevocations: results.map((row) => ({ clientId: row.client_id, revokedAtMs: row.revoked_at_ms })),
     }
+  }
+
+  /** Whether a listener the machine reports is one a removal asked for: on that interface, added no later than it. */
+  const coveredBy = (address: MachineAddress, removal: { interface: string; requested_at_ms: number }) =>
+    address.interface === removal.interface && (address.addedAtMs === undefined || address.addedAtMs <= removal.requested_at_ms)
+
+  /**
+   * The listener removals still to be carried out, given what the machine reports now. A removal is done, and forgotten,
+   * once no listener it covers is reported: the machine stopped listening there, or listens there again since.
+   */
+  async function pendingListenerRemovals(machineId: string, addresses: readonly MachineAddress[]): Promise<Array<{ interface: string; requestedAtMs: number }>> {
+    const { results } = await db.prepare('SELECT interface, requested_at_ms FROM machine_listener_removals WHERE machine_id = ?').bind(machineId).all<{ interface: string; requested_at_ms: number }>()
+    const pending: Array<{ interface: string; requestedAtMs: number }> = []
+    for (const removal of results) {
+      if (addresses.some((address) => coveredBy(address, removal))) pending.push({ interface: removal.interface, requestedAtMs: removal.requested_at_ms })
+      else await db.prepare('DELETE FROM machine_listener_removals WHERE machine_id = ? AND interface = ?').bind(machineId, removal.interface).run()
+    }
+    return pending
   }
 
   app.onError((error, c) => {
@@ -646,26 +665,30 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     if (!parsed.success) return c.json({ error: 'invalid_heartbeat' }, 400)
     const current = now()
     if (Math.abs(current - parsed.data.timestampMs) > CLOUD_SIGNATURE_MAX_SKEW_MS) return c.json({ error: 'stale_signature' }, 400)
-    // A heartbeat without addresses means the machine has no direct listener (now): its old addresses are cleared.
+    // A heartbeat without addresses means the machine has no direct listener (now): its old addresses are cleared. A
+    // daemon from before multi-interface listening names the one interface beside its addresses.
+    const addresses = (parsed.data.addresses ?? []).map((address) => (address.interface || !parsed.data.directInterface ? address : { ...address, interface: parsed.data.directInterface }))
     await db
       .prepare('UPDATE machines SET last_seen_at_ms = ?, version = ?, platform = ?, addresses_json = ?, direct_interface = ? WHERE machine_id = ?')
       .bind(
         current,
         parsed.data.version,
         parsed.data.platform,
-        parsed.data.addresses?.length ? JSON.stringify(parsed.data.addresses) : null,
+        addresses.length ? JSON.stringify(addresses) : null,
         parsed.data.addresses?.length ? (parsed.data.directInterface ?? null) : null,
         machineId,
       )
       .run()
     // A daemon from before Cloud P1 reports no clients, and could not act on revocations: it gets none.
     const trust = await machineTrust(machine.account_id, machineId)
+    const removeListeners = await pendingListenerRemovals(machineId, addresses)
+    const extra = { ...trust, ...(removeListeners.length ? { removeListeners } : {}) }
     const clients = parsed.data.clients
-    if (!clients) return c.json({ ok: true, serverTimeMs: current, ...trust })
+    if (!clients) return c.json({ ok: true, serverTimeMs: current, ...extra })
     await storeReportedClients(machineId, clients, machine.clients_digest)
     const revoked = await revokedClientIds(machine.account_id, machineId)
     const revokeClients = clients.filter((client) => client.revokedAtMs === null && revoked.has(client.clientId)).map((client) => client.clientId)
-    return c.json({ ok: true, serverTimeMs: current, ...(revokeClients.length ? { revokeClients } : {}), ...trust })
+    return c.json({ ok: true, serverTimeMs: current, ...(revokeClients.length ? { revokeClients } : {}), ...extra })
   })
 
   // ---- Machine directory (the account's view; the cloud can remove a machine, never grant access to one) ----
@@ -690,6 +713,15 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
         addresses_json: string | null
         direct_interface: string | null
       }>()
+    const { results: removals } = await db
+      .prepare('SELECT r.machine_id, r.interface, r.requested_at_ms FROM machine_listener_removals r JOIN machines m ON m.machine_id = r.machine_id WHERE m.account_id = ?')
+      .bind(c.get('account').accountId)
+      .all<{ machine_id: string; interface: string; requested_at_ms: number }>()
+    const addressesOf = (row: { machine_id: string; addresses_json: string | null }) =>
+      (row.addresses_json ? z.array(machineAddressSchema).catch([]).parse(JSON.parse(row.addresses_json)) : []).map((address) => ({
+        ...address,
+        removing: removals.some((removal) => removal.machine_id === row.machine_id && coveredBy(address, removal)),
+      }))
     const machines: CloudMachine[] = await Promise.all(
       results.map(async (row) => ({
         machineId: row.machine_id,
@@ -700,7 +732,7 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
         registeredAtMs: row.registered_at_ms,
         lastSeenAtMs: row.last_seen_at_ms,
         online: row.last_seen_at_ms !== null && current - row.last_seen_at_ms < MACHINE_ONLINE_WINDOW_MS,
-        addresses: row.addresses_json ? z.array(machineAddressSchema).catch([]).parse(JSON.parse(row.addresses_json)) : [],
+        addresses: addressesOf(row),
         directInterface: row.direct_interface,
         updateAvailable: Boolean(latest && row.version && compareVersions(row.version, latest) < 0),
       })),
@@ -714,6 +746,24 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     if (!parsed.success) return c.json({ error: 'invalid_name' }, 400)
     const renamed = await db.prepare('UPDATE machines SET name = ? WHERE machine_id = ? AND account_id = ?').bind(parsed.data.name, c.req.param('machineId'), c.get('account').accountId).run()
     return renamed.meta.changes ? c.json({ ok: true, name: parsed.data.name }) : c.json({ error: 'machine_not_found' }, 404)
+  })
+
+  // Has the machine stop listening on one interface for direct connections, at its next heartbeat. Only narrows: adding
+  // an interface is done on the machine (`cotta connect --listen`).
+  app.delete('/v1/machines/:machineId/listeners/:interface', requireAccount, async (c) => {
+    const name = z.string().min(1).max(64).safeParse(c.req.param('interface'))
+    if (!name.success) return c.json({ error: 'invalid_interface' }, 400)
+    const machineId = c.req.param('machineId') as string
+    const machine = await db.prepare('SELECT 1 AS found FROM machines WHERE machine_id = ? AND account_id = ?').bind(machineId, c.get('account').accountId).first()
+    if (!machine) return c.json({ error: 'machine_not_found' }, 404)
+    await db
+      .prepare(
+        `INSERT INTO machine_listener_removals (machine_id, interface, requested_at_ms) VALUES (?, ?, ?)
+         ON CONFLICT (machine_id, interface) DO UPDATE SET requested_at_ms = excluded.requested_at_ms`,
+      )
+      .bind(machineId, name.data, now())
+      .run()
+    return c.json({ ok: true })
   })
 
   // A machine's authorization view: the clients it last reported, and which of them are being revoked.

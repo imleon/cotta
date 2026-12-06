@@ -109,10 +109,19 @@ export const machineRegistrationPollResponseSchema = z.discriminatedUnion('statu
 ])
 export type MachineRegistrationPollResponse = z.infer<typeof machineRegistrationPollResponseSchema>
 
-/** Where a machine's direct listener can be reached, and the certificate clients pin (stage 5, direct connections). */
+const interfaceName = z.string().min(1).max(64)
+
+/**
+ * Where a machine's direct listener can be reached, and the certificate clients pin. A machine listens on several
+ * network interfaces (one address each, all with the same certificate); `interface` names it, and `addedAtMs` says when
+ * it was added there, so a removal asked for before a re-add does not take the new one away. Both are absent from
+ * daemons before multi-interface listening.
+ */
 export const machineAddressSchema = z.strictObject({
   url: z.string().regex(/^https:\/\/[^/\s]{1,260}$/),
   certificateFingerprint: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  interface: interfaceName.optional(),
+  addedAtMs: z.number().int().nonnegative().optional(),
 })
 export type MachineAddress = z.infer<typeof machineAddressSchema>
 
@@ -161,6 +170,11 @@ export const machineHeartbeatResponseSchema = z.object({
   grantKeys: z.array(grantKeySchema).max(8).optional(),
   /** Apps revoked from the account recently enough that grants issued before it may still be unexpired. */
   grantRevocations: z.array(grantRevocationSchema).max(MAX_GRANT_REVOCATIONS).optional(),
+  /** Interfaces to stop listening on, as the account asked: only those added there at or before `requestedAtMs`. */
+  removeListeners: z
+    .array(z.strictObject({ interface: interfaceName, requestedAtMs: z.number().int().nonnegative() }))
+    .max(16)
+    .optional(),
 })
 export type MachineHeartbeatResponse = z.infer<typeof machineHeartbeatResponseSchema>
 
@@ -173,8 +187,11 @@ export const cloudMachineSchema = z.object({
   registeredAtMs: z.number(),
   lastSeenAtMs: z.number().nullable(),
   online: z.boolean(),
-  /** From the machine's latest heartbeat; empty when it has no direct listener. */
-  addresses: z.array(machineAddressSchema).default([]),
+  /**
+   * From the machine's latest heartbeat; empty when it has no direct listener. `removing`: the account asked the machine
+   * to stop listening there and it has not yet: apps should not use it.
+   */
+  addresses: z.array(machineAddressSchema.extend({ removing: z.boolean().default(false) })).default([]),
   /** The network interface those addresses are on; null when unknown (no listener, or a daemon that doesn't say). */
   directInterface: z.string().nullable().default(null),
   /** Its daemon is older than the newest Cotta release (a hint: updating is done from a client, never by the cloud). */

@@ -329,6 +329,52 @@ describe('heartbeat and directory', () => {
     expect((await heartbeat(plain)).status).toBe(400)
   })
 
+  it('has a machine stop listening on an interface the account removes, and forgets the request once it did', async () => {
+    const { context, cookie, heartbeat, machineId } = await registeredMachine()
+    const fingerprint = `sha256:${'ab'.repeat(32)}`
+    const lan = { url: 'https://192.168.1.5:3443', certificateFingerprint: fingerprint, interface: 'en0', addedAtMs: 100 }
+    const tailnet = { url: 'https://100.84.24.84:3443', certificateFingerprint: fingerprint, interface: 'tailscale0', addedAtMs: 100 }
+    const beat = async (addresses: object[]) =>
+      (await (await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'linux', addresses }))).json()) as { removeListeners?: unknown[] }
+    const list = async () =>
+      (
+        (await (await context.app.request('https://cloud.test/v1/machines', { headers: { Cookie: cookie } })).json()) as {
+          machines: Array<{ addresses: Array<{ interface: string; removing: boolean }> }>
+        }
+      ).machines[0]?.addresses
+    const removeListener = (name: string, machine = machineId) =>
+      context.app.request(`https://cloud.test/v1/machines/${machine}/listeners/${name}`, { method: 'DELETE', headers: { Cookie: cookie, 'Content-Type': 'application/json' } })
+
+    expect(await beat([lan, tailnet])).not.toHaveProperty('removeListeners')
+    expect(await list()).toEqual([
+      { ...lan, removing: false },
+      { ...tailnet, removing: false },
+    ])
+    expect((await removeListener('en0')).status).toBe(200)
+    const requestedAtMs = context.now()
+    expect((await list())?.map((address) => [address.interface, address.removing])).toEqual([
+      ['en0', true],
+      ['tailscale0', false],
+    ])
+    // Sent with every reply until the machine stops listening there; then forgotten.
+    expect((await beat([lan, tailnet])).removeListeners).toEqual([{ interface: 'en0', requestedAtMs }])
+    expect((await beat([tailnet])).removeListeners).toBeUndefined()
+    expect(context.db.raw.prepare('SELECT count(*) AS n FROM machine_listener_removals').get()).toEqual({ n: 0 })
+    // Listening there again later is not undone by the old request.
+    expect(await beat([{ ...lan, addedAtMs: requestedAtMs + 1 }, tailnet])).not.toHaveProperty('removeListeners')
+
+    expect((await removeListener('en0', 'm_unknown')).status).toBe(404)
+    expect((await removeListener('x'.repeat(65))).status).toBe(400)
+  })
+
+  it("names the interface of an older daemon's addresses from the one it reports beside them", async () => {
+    const { context, cookie, heartbeat } = await registeredMachine()
+    const address = { url: 'https://100.84.24.84:3443', certificateFingerprint: `sha256:${'ab'.repeat(32)}` }
+    await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'linux', addresses: [address], directInterface: 'tailscale0' }))
+    const { machines } = (await (await context.app.request('https://cloud.test/v1/machines', { headers: { Cookie: cookie } })).json()) as { machines: Array<{ addresses: unknown[] }> }
+    expect(machines[0]?.addresses).toEqual([{ ...address, interface: 'tailscale0', removing: false }])
+  })
+
   it('renames a machine for its owner only', async () => {
     const { context, cookie, machineId } = await registeredMachine()
     const rename = (name: unknown, headers: Record<string, string> = { Cookie: cookie }) =>

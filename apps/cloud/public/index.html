@@ -278,9 +278,35 @@
             element('dd', { textContent: time(machine.registeredAtMs) }),
             element('dt', { textContent: 'Last seen' }),
             element('dd', { textContent: machine.lastSeenAtMs ? time(machine.lastSeenAtMs) : 'never' }),
-            element('dt', { textContent: 'Direct addresses' }),
-            element('dd', {}, ...(machine.addresses.length ? machine.addresses.map((address) => element('div', { className: 'mono', textContent: machine.directInterface ? `${address.url} (${machine.directInterface})` : address.url })) : ['none'])),
           ),
+        )
+        const listener = (address) => {
+          const name = address.interface ?? machine.directInterface
+          const removeButton =
+            name && !address.removing
+              ? action('Remove', async () => {
+                  if (!confirm(`Have ${machine.name} stop listening on ${name} (${address.url})? Apps that reach it there lose the connection. To listen there again, run cotta connect --listen on the machine.`)) return
+                  await json('DELETE', `/v1/machines/${encodeURIComponent(machine.machineId)}/listeners/${encodeURIComponent(name)}`)
+                  await route()
+                }, 'danger compact')
+              : null
+          return element(
+            'li',
+            {},
+            element('div', { className: 'row spread' }, element('span', { className: 'mono', textContent: address.url }), removeButton),
+            element('div', {
+              className: 'muted small',
+              textContent: `${name ?? 'interface not reported'}${address.addedAtMs ? ` · since ${time(address.addedAtMs)}` : ''}${address.removing ? ' · removing at its next check-in (about a minute while online)…' : ''}`,
+            }),
+          )
+        }
+        const listeners = section(
+          heading('Direct connections'),
+          element('p', {
+            className: 'muted small',
+            textContent: 'The network interfaces this machine listens on for your apps, as it last reported them. Add one on the machine with cotta connect --listen <address>; remove one here.',
+          }),
+          element('ul', {}, ...(machine.addresses.length ? machine.addresses.map(listener) : [emptyItem('Not listening for direct connections.')])),
         )
         const clients = element('div')
         const trust = section(
@@ -294,7 +320,7 @@
           heading('Remove from account', action('Remove', () => remove(machine), 'danger compact')),
           element('p', { className: 'muted small', textContent: 'Removing changes only which account the machine belongs to. Apps it already trusts can still reach it: revoke them above first to take their access away. To add it again, run cotta register on it.' }),
         )
-        view.replaceChildren(back, overview, trust, danger)
+        view.replaceChildren(back, overview, listeners, trust, danger)
         await renderClients(machine, clients)
       }
 
@@ -481,7 +507,8 @@
           ),
         )
         const machineNodes = machines.map((machine, m) => {
-          const where = machine.addresses[0] ? ` · ${machine.addresses[0].url.replace('https://', '')}${machine.directInterface ? ` (${machine.directInterface})` : ''}` : ''
+          const first = machine.addresses.find((address) => !address.removing)
+          const where = first ? ` · ${first.url.replace('https://', '')}${(first.interface ?? machine.directInterface) ? ` (${first.interface ?? machine.directInterface})` : ''}` : ''
           return svg(
             'g',
             {},

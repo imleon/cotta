@@ -21,18 +21,31 @@ for scenario in "$here"/*.json; do
   size=${size:-1280x820}
   echo "== $name (tree at ${at}s)"
   # A scenario that hangs (a Keychain prompt, a stuck screen) is stopped after $limit seconds instead of holding the
-  # job until its own timeout. macOS has no timeout(1): perl's alarm ends the app with SIGALRM (exit 142).
-  perl -e 'alarm shift; exec @ARGV or die "exec: $!"' "$limit" \
-    "$app/Contents/MacOS/cotta" --script "$scenario" --realtime --size "$size" \
-    --snap "$out/$name.png" --at "$at" --tree "$out/$name" --tree-at "$at" > "$out/$name.log" 2>&1
-  code=$?
+  # job until its own timeout, and its threads' stacks are sampled first (<name>.sample.txt) to show where it hangs.
+  "$app/Contents/MacOS/cotta" --script "$scenario" --realtime --size "$size" \
+    --snap "$out/$name.png" --at "$at" --tree "$out/$name" --tree-at "$at" > "$out/$name.log" 2>&1 &
+  pid=$!
+  waited=0
+  while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt "$limit" ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
   tree="$out/$name.0.json"
-  if [ $code -eq 142 ]; then
-    echo "   FAILED: still running after ${limit}s, stopped (see $name.log)"
+  if kill -0 "$pid" 2>/dev/null; then
+    sample "$pid" 3 -file "$out/$name.sample.txt" > /dev/null 2>&1
+    kill "$pid" 2>/dev/null
+    sleep 2
+    kill -9 "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    echo "   FAILED: still running after ${limit}s, stopped (see $name.log, and $name.sample.txt for where it hung)"
     tail -5 "$out/$name.log"
+    # The main thread's stack, the usual place a stuck screen is stuck.
+    [ -f "$out/$name.sample.txt" ] && sed -n '/Thread_[0-9]*.*DispatchQueue_1/,/^ *Thread_/p' "$out/$name.sample.txt" | head -40
     failed=1
     continue
   fi
+  wait "$pid"
+  code=$?
   if [ $code -ne 0 ] || [ ! -f "$tree" ]; then
     echo "   FAILED: the app exited $code without a tree (see $name.log)"
     tail -5 "$out/$name.log"

@@ -1,8 +1,8 @@
 #!/bin/sh
-# Installs the Cotta daemon for the current user (stage 4, E3/E9): no root, no system Node.
+# Installs the Cotta daemon for the current user (stage 4, E3/E9): no root; one binary, nothing else to install.
 #
 #   curl -fsSL https://raw.githubusercontent.com/imleon/cotta/main/apps/daemon/install.sh | sh
-#   sh install.sh [--version <v>] [--archive <file.tar.gz>] [--no-service] [--connect <address> [--port <p>] [--pair <code>]]
+#   sh install.sh [--version <v>] [--archive <file.tar.gz>] [--no-service] [--connect <address> [--port <p>]]
 #
 # Downloads cotta-<version>-<platform>.tar.gz from GitHub Releases, verifies its sha256, unpacks it to
 # ~/.cotta/versions/<version>, points ~/.cotta/current at it, links ~/.local/bin/cotta, detects the PATH from your
@@ -20,7 +20,6 @@ archive=""
 service=1
 connect=""
 port=""
-pair=""
 
 say() { printf '%s\n' "$*"; }
 fail() { printf 'cotta install: %s\n' "$*" >&2; exit 1; }
@@ -31,7 +30,6 @@ while [ $# -gt 0 ]; do
     --archive) [ $# -ge 2 ] || fail "--archive needs a file"; archive="$2"; shift 2 ;;
     --no-service) service=0; shift ;;
     --connect) [ $# -ge 2 ] || fail "--connect needs an address"; connect="$2"; shift 2 ;;
-    --pair) [ $# -ge 2 ] || fail "--pair needs a code"; pair="$2"; shift 2 ;;
     --port) [ $# -ge 2 ] || fail "--port needs a number"; port="$2"; shift 2 ;;
     -h|--help) sed -n '2,15p' "$0" 2>/dev/null || true; exit 0 ;;
     *) fail "unknown option $1" ;;
@@ -39,7 +37,6 @@ while [ $# -gt 0 ]; do
 done
 
 [ -z "$connect" ] || [ "$service" -eq 1 ] || fail "--connect needs the service (drop --no-service)"
-[ -z "$pair" ] || [ -n "$connect" ] || fail "--pair goes with --connect"
 [ -z "$port" ] || [ -n "$connect" ] || fail "--port goes with --connect"
 
 case "$(uname -s)-$(uname -m)" in
@@ -129,7 +126,7 @@ mv -fT "$COTTA_HOME/current.new" "$COTTA_HOME/current" 2>/dev/null \
   || mv -fh "$COTTA_HOME/current.new" "$COTTA_HOME/current" 2>/dev/null \
   || { rm -f "$COTTA_HOME/current"; mv "$COTTA_HOME/current.new" "$COTTA_HOME/current"; }
 [ "$(readlink "$COTTA_HOME/current")" = "versions/$version" ] || fail "could not switch $COTTA_HOME/current to $version"
-# Older versions go (each is about 200 MB): this one stays, and so does the one it replaces, which the daemon may
+# Older versions go: this one stays, and so does the one it replaces, which the daemon may
 # still be running until it restarts and which is the way back.
 removed=""
 for dir in "$COTTA_HOME"/versions/*; do
@@ -166,9 +163,8 @@ if [ -z "$connect" ]; then
 fi
 
 # Direct connection for the app that gave this command: register (returns at once when already registered), then
-# listen on the interface behind the address the app connects to, and wait for the app to pair.
+# listen on the interface behind the address the app connects to (the account's apps are trusted as they are).
 "$cotta" register || fail "registration did not finish; run the same command again to continue"
 set -- connect --listen "$connect"
 [ -z "$port" ] || set -- "$@" --port "$port"
-[ -z "$pair" ] || set -- "$@" --pair "$pair"
 exec "$cotta" "$@"

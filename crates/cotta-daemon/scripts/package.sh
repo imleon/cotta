@@ -2,7 +2,8 @@
 # Builds the Rust daemon's tarball for the platform this runs on, in the layout apps/daemon/install.sh installs:
 #   cotta-<version>-<platform>/bin/cotta   (the daemon, its CLI, and the shim as `cotta shim`)
 # into <out> (default dist-rs), with its sha256. The version is the repository's (package.json) unless COTTA_VERSION
-# is set: the same as the app built from this commit, so the app finds the daemon up to date.
+# is set: the same as the app built from this commit, so the app finds the daemon up to date. RUST_TARGET builds for
+# that target (the release builds Linux for musl: static, whatever the machine's glibc).
 # Usage: crates/cotta-daemon/scripts/package.sh [out]
 set -eu
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -14,12 +15,18 @@ case "$(uname -s)-$(uname -m)" in
   Linux-aarch64) platform=linux-arm64 ;;
   *) echo "Unsupported platform: $(uname -s)-$(uname -m)" >&2; exit 1 ;;
 esac
-COTTA_VERSION="$version" cargo build --release --locked --manifest-path "$root/crates/Cargo.toml" -p cotta-daemon --bin cotta
+if [ -n "${RUST_TARGET:-}" ]; then
+  COTTA_VERSION="$version" cargo build --release --locked --manifest-path "$root/crates/Cargo.toml" -p cotta-daemon --bin cotta --target "$RUST_TARGET"
+  built_binary="$root/crates/target/$RUST_TARGET/release/cotta"
+else
+  COTTA_VERSION="$version" cargo build --release --locked --manifest-path "$root/crates/Cargo.toml" -p cotta-daemon --bin cotta
+  built_binary="$root/crates/target/release/cotta"
+fi
 name="cotta-$version-$platform"
 work=$(mktemp -d "${TMPDIR:-/tmp}/cotta-package.XXXXXX")
 trap 'rm -rf "$work"' EXIT INT TERM
 mkdir -p "$work/$name/bin" "$out"
-cp "$root/crates/target/release/cotta" "$work/$name/bin/cotta"
+cp "$built_binary" "$work/$name/bin/cotta"
 built=$("$work/$name/bin/cotta" --version)
 [ "$built" = "$version" ] || { echo "bin/cotta says $built, not $version" >&2; exit 1; }
 tar -czf "$out/$name.tar.gz" -C "$work" "$name"

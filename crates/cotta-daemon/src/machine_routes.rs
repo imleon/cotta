@@ -55,7 +55,7 @@ async fn info(State(state): State<Arc<ServerState>>) -> Response {
         "apiVersions": API_VERSIONS,
         "uptimeSeconds": state.started.elapsed().as_secs(),
         "claudeCli": cli_status(&state, false).await,
-        "updateInProgress": false,
+        "updateInProgress": state.updater.in_progress(),
     }))
     .into_response()
 }
@@ -189,12 +189,26 @@ async fn directories(Query(query): Query<DirectoryQuery>) -> Response {
 }
 
 /// Updating from the app is not offered yet: the machine is updated by installing a release.
-async fn update_status() -> Response {
-    Json(json!({ "inProgress": false, "log": [] })).into_response()
+async fn update_status(State(state): State<Arc<ServerState>>) -> Response {
+    Json(json!({ "inProgress": state.updater.in_progress(), "log": state.updater.log() })).into_response()
 }
 
-async fn start_update() -> Response {
-    error(StatusCode::CONFLICT, "update_unsupported")
+async fn start_update(State(state): State<Arc<ServerState>>, body: Result<Json<Value>, JsonRejection>) -> Response {
+    let version = body.ok().and_then(|Json(body)| {
+        let only_version = body.as_object().is_some_and(|o| o.len() == 1);
+        body["version"]
+            .as_str()
+            .filter(|v| only_version && crate::update::is_release_version(v))
+            .map(str::to_owned)
+    });
+    let Some(version) = version else {
+        return error(StatusCode::BAD_REQUEST, "invalid_version");
+    };
+    match state.updater.start(&version) {
+        Ok(()) => (StatusCode::ACCEPTED, Json(json!({ "status": "started", "version": version }))).into_response(),
+        Err(crate::update::UpdateRefusal::Failed) => error(StatusCode::INTERNAL_SERVER_ERROR, "update_failed"),
+        Err(refusal) => error(StatusCode::CONFLICT, refusal.code()),
+    }
 }
 
 fn sse(value: Value) -> Result<Event, Infallible> {

@@ -35,6 +35,7 @@ pub struct ServerState {
     pub runtime: Arc<crate::runtime::session::Manager>,
     pub settings: Arc<crate::settings::Settings>,
     pub terminals: Arc<crate::runtime::terminal::Terminals>,
+    pub updater: Arc<crate::update::Updater>,
     /// Claude Code's status, once found (`machine/info`, rechecked on request).
     pub claude_cli: tokio::sync::Mutex<Option<serde_json::Value>>,
     pub started: std::time::Instant,
@@ -50,6 +51,7 @@ impl ServerState {
         runtime: Arc<crate::runtime::session::Manager>,
         settings: Arc<crate::settings::Settings>,
         terminals: Arc<crate::runtime::terminal::Terminals>,
+        updater: Arc<crate::update::Updater>,
     ) -> ServerState {
         ServerState {
             authenticator,
@@ -58,6 +60,7 @@ impl ServerState {
             runtime,
             settings,
             terminals,
+            updater,
             claude_cli: tokio::sync::Mutex::new(None),
             started: std::time::Instant::now(),
             epoch: uuid::Uuid::new_v4().to_string(),
@@ -231,6 +234,7 @@ mod tests {
             crate::runtime::session::Manager::new(config, history.live.clone()),
             settings,
             terminals,
+            Arc::new(crate::update::Updater::new(&home.root)),
         );
         router(Arc::new(state))
     }
@@ -585,6 +589,17 @@ mod tests {
         assert_eq!(listing["directories"][0]["name"], "claude");
         let (status, _) = call(&app, "GET", "/api/v2/machine/directories?path=nope", Some(&token), None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // A test build is no install: it does not update itself.
+        let (_, update) = call(&app, "GET", "/api/v2/machine/update", Some(&token), None).await;
+        assert_eq!(update, json!({ "inProgress": false, "log": null }));
+        let bad = json!({ "version": "1.0.0; reboot" });
+        let (status, _) = call(&app, "POST", "/api/v2/machine/update", Some(&token), Some(bad)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let good = json!({ "version": "1.0.0" });
+        let (status, refused) = call(&app, "POST", "/api/v2/machine/update", Some(&token), Some(good)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(refused["error"]["code"], "not_an_installed_build");
         let _ = std::fs::remove_dir_all(root);
     }
 

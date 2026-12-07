@@ -30,7 +30,7 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  # Self-contained daemon builds (bundled Node + the native cotta-shim), one per platform on its own runner.
+  # The daemon (crates/cotta-daemon, one self-contained binary), one build per platform on its own runner.
   daemon:
     strategy:
       # One platform failing (a runner or registry hiccup) must not cancel the others; rerun just that one.
@@ -47,44 +47,23 @@ jobs:
             platform: darwin-arm64
             rust_target: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      # The shim (crates/cotta-shim, standalone until the Rust daemon ships): static on Linux (musl), so it runs
+      # One binary (crates/cotta-daemon: the daemon, its CLI and the shim): static on Linux (musl), so it runs
       # whatever the machine's glibc.
-      - name: Build the shim
+      - name: Build the daemon
         run: |
           if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -y -q musl-tools; fi
           rustup target add ${{ matrix.rust_target }}
-          cargo build --release --locked --manifest-path crates/Cargo.toml -p cotta-shim --bin cotta-shim --target ${{ matrix.rust_target }}
-          file crates/target/${{ matrix.rust_target }}/release/cotta-shim
-      - run: node apps/daemon/scripts/build-dist.mjs --out dist-release --shim crates/target/${{ matrix.rust_target }}/release/cotta-shim
+          RUST_TARGET=${{ matrix.rust_target }} crates/cotta-daemon/scripts/package.sh dist-release
+          file crates/target/${{ matrix.rust_target }}/release/cotta
       - uses: actions/upload-artifact@v7
         with:
           name: daemon-${{ matrix.platform }}
           path: |
             dist-release/*.tar.gz
             dist-release/*.tar.gz.sha256
-
-  # The Rust daemon (crates/cotta-daemon) for the build Mac, which the e2e job runs the app against. Not released yet:
-  # the TS daemon above stays the release's until the switchover.
-  daemon-rs:
-    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
-    runs-on: [self-hosted, macOS, ARM64, cotta-build]
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - run: crates/cotta-daemon/scripts/package.sh dist-rs
-      - uses: actions/upload-artifact@v7
-        with:
-          name: daemon-rs-darwin-arm64
-          path: |
-            dist-rs/*.tar.gz
-            dist-rs/*.tar.gz.sha256
 
   # Cotta.app for Apple Silicon (apps/desktop-rs), signed with the maintainer's self-signed certificate, which the
   # build Mac's `runner` user holds in its login Keychain (trusted there): the Keychain item holding the app's client
@@ -133,15 +112,14 @@ jobs:
   # made-up session (e2e/fixture.sh) into ~/.claude/projects/-Users-runner-cotta-e2e.
   e2e:
     if: github.repository == 'imleon/cotta' && !startsWith(github.ref, 'refs/tags/')
-    needs: [daemon-rs, desktop-rs]
+    needs: [daemon, desktop-rs]
     runs-on: [self-hosted, macOS, ARM64, cotta-build]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      # The app speaks the Rust daemon's contract: e2e runs it against the Rust daemon.
       - uses: actions/download-artifact@v8
         with:
-          name: daemon-rs-darwin-arm64
+          name: daemon-darwin-arm64
           path: ${{ runner.temp }}/daemon
       - uses: actions/download-artifact@v8
         with:

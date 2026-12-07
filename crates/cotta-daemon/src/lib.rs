@@ -21,6 +21,8 @@ pub mod service;
 pub mod session_routes;
 pub mod settings;
 pub mod terminal_routes;
+pub mod ts_import;
+pub mod update;
 
 use std::sync::Arc;
 
@@ -41,6 +43,10 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
         started_at,
     };
     control::write_pid(&home, &pid(None))?;
+    let imported = ts_import::run(&home);
+    if !imported.is_empty() {
+        println!("Imported from the previous daemon: {}.", imported.join(", "));
+    }
     let identity = Arc::new(identity::MachineIdentity::load_or_create(&home)?);
     let certificate = certificate::Certificate::load_or_create(&home)?;
     let records = Arc::new(record::RecordReader::new(home.clone()));
@@ -87,6 +93,7 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
             move |changes| runtime.external_changed(changes)
         }),
     );
+    let updater = Arc::new(update::Updater::new(&home.root));
     let state = Arc::new(server::ServerState::new(
         auth::Authenticator::new(
             Arc::new(move || trust.trust()),
@@ -101,6 +108,7 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
         runtime.clone(),
         settings,
         terminals,
+        updater.clone(),
     ));
     println!(
         "Cotta {} (machine {}, certificate {})",
@@ -137,10 +145,13 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
             let listener = listener.clone();
             move || listener.current()
         }),
-        updatable: false,
+        updatable: updater.installed(),
         on_requests: Box::new({
             let listener = listener.clone();
             move |requests| {
+                if let Some(version) = &requests.update {
+                    updater.requested(version, server::version());
+                }
                 if !requests.remove_listeners.is_empty() {
                     let listener = listener.clone();
                     tokio::spawn(async move { listener.remove_requested(&requests.remove_listeners).await });

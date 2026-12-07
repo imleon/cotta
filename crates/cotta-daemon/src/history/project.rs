@@ -791,6 +791,7 @@ impl Projector {
 
 #[cfg(test)]
 mod tests {
+    use cotta_protocol::timeline::FileMutationKind;
     use serde_json::json;
 
     use super::*;
@@ -851,6 +852,129 @@ mod tests {
         };
         assert_eq!((call.status, call.title.as_str()), (ToolStatus::Completed, "Bash"));
         assert_eq!(call.result.as_ref().unwrap().preview.as_deref(), Some("ok"));
+    }
+
+    fn call(block: &Block) -> &ToolCall {
+        match &block.content {
+            BlockContent::ToolCall(call) => call,
+            other => panic!("not a tool call: {other:?}"),
+        }
+    }
+
+    /// The cases of the TS projection's tests (apps/daemon/src/v2/project-turn.test.ts), under the revised contract:
+    /// tools get titles and keep a special display only where one is rendered; results are previews.
+    #[test]
+    fn tools_as_the_ts_projection_tested_them() {
+        let none = json!({});
+        let tool = |uuid: &str, message: &str, id: &str, name: &str, input: Value| {
+            assistant(
+                uuid,
+                message,
+                0,
+                json!({ "type": "tool_use", "id": id, "name": name, "input": input }),
+                none.clone(),
+            )
+        };
+        let failed = json!({ "type": "user", "uuid": "r2",
+            "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "grep", "content": [{ "type": "text", "text": "no match" }], "is_error": true }] } });
+        let hunks = json!([{ "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1, "lines": ["-a", "+b"] }]);
+        let questions =
+            json!([{ "question": "Which?", "header": "Pick", "options": [{ "label": "A" }, { "label": "B", "description": "second" }] }]);
+        let long = "x".repeat(tools::RESULT_PREVIEW_BYTES + 10);
+        let lines = vec![
+            prompt("u1", "run it", "2026-01-01T00:00:00.000Z"),
+            tool("a1", "m1", "bash", "Bash", json!({ "command": "ls", "description": "List" })),
+            result("r1", "bash", "a\nb", json!({})),
+            tool("a2", "m2", "grep", "Grep", json!({ "pattern": "foo", "path": "src" })),
+            failed,
+            tool("a3", "m3", "mcp", "mcp__linear__create_issue", json!({ "a": 1 })),
+            result("r3", "mcp", "ok", json!({})),
+            tool(
+                "a4",
+                "m4",
+                "edit",
+                "Edit",
+                json!({ "file_path": "/x.ts", "old_string": "a", "new_string": "b" }),
+            ),
+            result("r4", "edit", "updated", json!({ "filePath": "/x.ts", "structuredPatch": hunks })),
+            tool("a5", "m5", "read", "Read", json!({ "file_path": "/big" })),
+            result("r5", "read", &long, json!({})),
+            tool("a6", "m6", "ask", "AskUserQuestion", json!({ "questions": questions })),
+            result("r6", "ask", "answered", json!({ "answers": { "Which?": "B" } })),
+            tool("a7", "m7", "task", "TaskCreate", json!({})),
+            tool(
+                "a8",
+                "m8",
+                "todo",
+                "TodoWrite",
+                json!({ "todos": [{ "content": "one", "status": "in_progress" }] }),
+            ),
+            tool("a9", "m9", "left", "Write", json!({ "file_path": "/f", "content": "x" })),
+            prompt("u2", "next", "2026-01-01T00:01:00.000Z"),
+        ];
+        let projector = project(&lines);
+        let turn = &projector.turns()[0];
+        let ids: Vec<&str> = turn.blocks.iter().map(|b| b.id.as_str()).collect();
+        // Claude Code's own task bookkeeping is not shown.
+        assert_eq!(ids, ["u1:0", "bash", "grep", "mcp", "edit", "read", "ask", "todo", "left"]);
+
+        let bash = call(&turn.blocks[1]);
+        assert_eq!(bash.status, ToolStatus::Completed);
+        assert!(matches!(&bash.display, Some(ToolDisplay::Bash { command, .. }) if command == "ls"));
+        assert_eq!(bash.result.as_ref().unwrap().preview.as_deref(), Some("a\nb"));
+
+        let grep = call(&turn.blocks[2]);
+        assert_eq!(grep.status, ToolStatus::Failed);
+        assert!(grep.result.as_ref().unwrap().is_error);
+        // Searches have a title only.
+        assert_eq!(grep.display, None);
+
+        let mcp = call(&turn.blocks[3]);
+        assert_eq!((mcp.display.as_ref(), &mcp.input), (None, &json!({ "a": 1 })));
+        assert!(mcp.title.contains("linear"), "{}", mcp.title);
+
+        let edit = call(&turn.blocks[4]);
+        assert!(matches!(&edit.display, Some(ToolDisplay::Edit { path, .. }) if path == "/x.ts"));
+        let mutation = edit.file_mutation.as_ref().unwrap();
+        assert_eq!(
+            (mutation.kind, mutation.path.as_str(), mutation.hunks.len()),
+            (FileMutationKind::Update, "/x.ts", 1)
+        );
+
+        let read = call(&turn.blocks[5]).result.as_ref().unwrap();
+        assert!(read.truncated);
+        assert_eq!(
+            (read.preview.as_ref().unwrap().len(), read.bytes),
+            (tools::RESULT_PREVIEW_BYTES, long.len() as u64)
+        );
+
+        let Some(ToolDisplay::Question { questions, answers }) = &call(&turn.blocks[6]).display else {
+            panic!()
+        };
+        assert_eq!(questions.len(), 1);
+        assert_eq!(answers.as_ref().unwrap()["Which?"], "B");
+
+        let Some(ToolDisplay::Todo { items }) = &call(&turn.blocks[7]).display else {
+            panic!()
+        };
+        assert_eq!(items.len(), 1);
+
+        // A call with no result when the next turn began was interrupted.
+        assert_eq!(call(&turn.blocks[8]).status, ToolStatus::Interrupted);
+        assert_eq!(turn.meta.status, TurnStatus::Settled);
+    }
+
+    #[test]
+    fn an_api_error_fails_the_turn() {
+        let lines = vec![
+            prompt("u1", "go", "2026-01-01T00:00:00.000Z"),
+            json!({ "type": "assistant", "uuid": "e1", "isApiErrorMessage": true,
+                    "message": { "id": "m1", "content": [{ "type": "text", "text": "API Error: overloaded" }] } }),
+        ];
+        let projector = project(&lines);
+        let turn = &projector.turns()[0];
+        assert_eq!(turn.meta.status, TurnStatus::Failed);
+        assert!(matches!(&turn.blocks[1].content, BlockContent::Error { message } if message.contains("overloaded")));
     }
 
     #[test]

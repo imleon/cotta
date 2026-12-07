@@ -5,77 +5,164 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Cotta</title>
     <style>
-      :root { color-scheme: light dark; --fg: #1f1d1a; --muted: #6b665f; --bg: #f6f5f3; --card: #fff; --line: #e4e1dc; --accent: #b85c38; --danger: #b3261e; --ok: #2e7d32; }
-      @media (prefers-color-scheme: dark) { :root { --fg: #ece9e4; --muted: #a39d95; --bg: #191817; --card: #232120; --line: #3a3735; --danger: #f2b8b5; --ok: #81c995; } }
+      :root {
+        color-scheme: light dark;
+        --fg: #1f1d1a; --muted: #6b665f; --faint: #9a948b;
+        --bg: #f6f5f3; --side: #efede9; --card: #fff; --hover: #f1efeb; --line: #e4e1dc;
+        --accent: #b85c38; --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+        --danger: #b3261e; --ok: #2e7d32;
+        --shadow: 0 1px 2px rgb(0 0 0 / 4%), 0 1px 1px rgb(0 0 0 / 3%);
+        --radius: 12px;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root { --fg: #ece9e4; --muted: #a39d95; --faint: #7a746d; --bg: #191817; --side: #141312; --card: #232120; --hover: #2b2927; --line: #3a3735; --danger: #f2b8b5; --ok: #81c995; --shadow: none; }
+      }
       * { box-sizing: border-box; }
-      body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
-      header { border-bottom: 1px solid var(--line); background: var(--card); }
-      .bar { max-width: 760px; margin: 0 auto; padding: 0 16px; height: 52px; display: flex; align-items: center; gap: 20px; }
-      .brand { font-weight: 600; }
-      nav { display: flex; gap: 4px; flex: 1; }
-      nav a { color: var(--muted); text-decoration: none; padding: 6px 10px; border-radius: 8px; }
-      nav a[aria-current='page'] { color: var(--fg); background: var(--bg); }
-      main { max-width: 760px; margin: 32px auto; padding: 0 16px; }
-      section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin-bottom: 16px; }
-      section.danger { border-color: color-mix(in srgb, var(--danger) 40%, var(--line)); }
-      h1 { font-size: 20px; margin: 0 0 16px; }
-      h2 { font-size: 15px; margin: 0 0 4px; }
-      p { margin: 4px 0 12px; }
+      body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+      [hidden] { display: none !important; }
       a { color: var(--accent); }
+
+      /* ---- Shell: sidebar + content ---- */
+      .shell { display: grid; grid-template-columns: 232px 1fr; min-height: 100vh; }
+      aside { position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; gap: 4px; padding: 18px 12px; background: var(--side); border-right: 1px solid var(--line); overflow-y: auto; }
+      .brand { display: flex; align-items: center; gap: 10px; padding: 0 8px 18px; font-weight: 650; font-size: 16px; }
+      .logo { width: 26px; height: 26px; border-radius: 7px; background: var(--accent); color: #fff; display: grid; place-items: center; font-size: 14px; }
+      .nav-label { padding: 14px 10px 4px; font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--faint); }
+      .nav-item { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 8px; color: var(--muted); text-decoration: none; }
+      .nav-item:hover { background: var(--hover); color: var(--fg); }
+      .nav-item[aria-current='page'] { background: var(--card); color: var(--fg); font-weight: 550; box-shadow: var(--shadow); }
+      .nav-item svg { width: 16px; height: 16px; flex: none; }
+      .nav-item.sub { padding-left: 14px; font-size: 13px; }
+      .nav-item.sub span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .nav-machines { display: flex; flex-direction: column; gap: 1px; }
+      .account-foot { margin-top: auto; display: flex; align-items: center; gap: 10px; padding: 12px 8px 0; border-top: 1px solid var(--line); }
+      .account-foot img { width: 28px; height: 28px; border-radius: 50%; background: var(--line); }
+      .account-foot .who { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
+      main { padding: 32px 40px 64px; min-width: 0; }
+      .content { max-width: 1040px; margin: 0 auto; }
+      .content.narrow { max-width: 720px; }
+      .signed-out { max-width: 420px; margin: 14vh auto 0; padding: 0 16px; }
+
+      /* ---- Page parts ---- */
+      .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 20px; flex-wrap: wrap; }
+      .page-head p { margin: 2px 0 0; }
+      .crumb { font-size: 13px; margin-bottom: 6px; }
+      .crumb a { color: var(--muted); text-decoration: none; }
+      .crumb a:hover { color: var(--fg); }
+      h1 { font-size: 22px; font-weight: 650; margin: 0; letter-spacing: -0.01em; }
+      h2 { font-size: 14px; font-weight: 600; margin: 0; }
+      p { margin: 4px 0 12px; }
+      section { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; margin-bottom: 16px; box-shadow: var(--shadow); }
+      section.danger { border-color: color-mix(in srgb, var(--danger) 35%, var(--line)); }
+      .head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 10px; }
       .muted { color: var(--muted); }
       .small { font-size: 13px; }
-      code, .mono { font-family: ui-monospace, monospace; font-size: 13px; word-break: break-all; }
+      code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; word-break: break-all; }
       .code { font-size: 22px; letter-spacing: 2px; }
-      button { font: inherit; border: 0; border-radius: 8px; padding: 7px 14px; background: var(--accent); color: #fff; cursor: pointer; white-space: nowrap; }
-      button.secondary { background: transparent; color: var(--fg); border: 1px solid var(--line); }
-      button.danger { background: transparent; color: var(--danger); border: 1px solid currentColor; }
+      .error { color: var(--danger); }
+      .update { color: var(--accent); }
+      .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+      .spread { justify-content: space-between; }
+
+      button { font: inherit; font-weight: 500; border: 1px solid transparent; border-radius: 8px; padding: 7px 14px; background: var(--accent); color: #fff; cursor: pointer; white-space: nowrap; }
+      button:hover { filter: brightness(1.06); }
+      button.secondary { background: var(--card); color: var(--fg); border-color: var(--line); }
+      button.secondary:hover { background: var(--hover); filter: none; }
+      button.danger { background: transparent; color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
+      button.danger:hover { background: color-mix(in srgb, var(--danger) 8%, transparent); filter: none; }
+      button.ghost { background: transparent; color: var(--muted); padding: 4px 8px; }
+      button.ghost:hover { color: var(--fg); background: var(--hover); filter: none; }
       button.compact { padding: 3px 10px; font-size: 13px; }
       button:disabled { opacity: 0.5; cursor: default; }
-      input { font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--fg); }
+      input { font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); }
+      input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
       input.code-input { width: 12em; text-transform: uppercase; }
+
       ul { list-style: none; padding: 0; margin: 0; }
       li { padding: 12px 0; border-top: 1px solid var(--line); }
       li:first-child { border-top: 0; }
-      .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-      .spread { justify-content: space-between; }
-      .head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
-      .machine { display: block; color: inherit; text-decoration: none; }
-      .machine:hover .name { text-decoration: underline; }
-      .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); margin-right: 6px; vertical-align: 1px; }
-      .dot.online { background: var(--ok); }
-      .update { color: var(--accent); }
-      .error { color: var(--danger); }
-      dl { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 8px 0 0; }
+      dl { display: grid; grid-template-columns: max-content 1fr; gap: 8px 20px; margin: 14px 0 0; }
       dt { color: var(--muted); }
-      dt, dd { font-size: 14px; }
       dd { margin: 0; }
-      details summary { cursor: pointer; color: var(--muted); padding-top: 10px; }
-      [hidden] { display: none !important; }
-      .topology { width: 100%; height: auto; display: block; }
-      .topology text { font: 13px system-ui, sans-serif; fill: var(--fg); }
-      .topology text.sub { font-size: 11px; fill: var(--muted); }
-      .topology .node { fill: var(--card); stroke: var(--line); }
-      .topology .edge { fill: none; stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 5 4; }
-      .topology .edge.connected { stroke: var(--ok); stroke-width: 2; stroke-dasharray: none; }
+      .dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+      .dot.online { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 20%, transparent); }
+      .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: var(--hover); color: var(--muted); }
+      .badge.ok { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }
+      .badge.accent { background: var(--accent-soft); color: var(--accent); }
+
+      /* ---- Machines & apps: apps on the left, machines on the right, a line for each way an app reaches a machine ---- */
+      .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 20px; }
+      .stat { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; box-shadow: var(--shadow); }
+      .stat b { display: block; font-size: 22px; font-weight: 650; }
+      .map { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 140px minmax(0, 1fr); align-items: start; }
+      .map > svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+      .column { display: flex; flex-direction: column; gap: 10px; position: relative; }
+      .column-head { display: flex; align-items: center; justify-content: space-between; height: 30px; margin-bottom: 2px; }
+      .column-head h2 { font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--faint); }
+      .apps { grid-column: 1; }
+      .machines { grid-column: 3; }
+      .node { display: block; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; box-shadow: var(--shadow); color: inherit; text-decoration: none; transition: border-color 0.15s, opacity 0.15s; }
+      a.node:hover { border-color: color-mix(in srgb, var(--accent) 50%, var(--line)); }
+      .node .title { display: flex; align-items: center; gap: 8px; font-weight: 600; min-width: 0; }
+      .node .title .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .node .meta { margin-top: 3px; font-size: 12.5px; color: var(--muted); }
+      .node .foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+      .node .reaches { display: none; margin-top: 8px; font-size: 12.5px; color: var(--muted); }
+      .empty-node { border: 1px dashed var(--line); border-radius: var(--radius); padding: 18px 14px; color: var(--muted); font-size: 13px; text-align: center; }
+      .map .edge, .legend .edge { fill: none; stroke: var(--faint); stroke-width: 1.5; stroke-dasharray: 5 4; transition: opacity 0.15s; }
+      .map .edge.connected, .legend .edge.connected { stroke: var(--ok); stroke-width: 2; stroke-dasharray: none; }
+      .map .end { fill: var(--faint); }
+      .map .end.connected { fill: var(--ok); }
+      .map.focusing .node:not(.lit), .map.focusing .edge:not(.lit), .map.focusing .end:not(.lit) { opacity: 0.3; }
+      .legend { display: flex; gap: 18px; margin-top: 18px; font-size: 12.5px; color: var(--muted); }
+      .legend svg { width: 28px; height: 8px; vertical-align: middle; margin-right: 6px; }
+
+      @media (max-width: 900px) {
+        .map { grid-template-columns: 1fr; gap: 24px; }
+        .map > svg { display: none; }
+        .apps, .machines { grid-column: 1; }
+        .node .reaches { display: block; }
+        .legend { display: none; }
+      }
+      @media (max-width: 720px) {
+        .shell { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+        aside { position: static; height: auto; flex-direction: row; align-items: center; flex-wrap: wrap; padding: 10px 12px; border-right: 0; border-bottom: 1px solid var(--line); }
+        .brand { padding: 0 8px 0 4px; }
+        .nav-label, .nav-machines { display: none; }
+        .account-foot { margin: 0 0 0 auto; padding: 0; border: 0; }
+        .account-foot .who { display: none; }
+        main { padding: 20px 16px 48px; }
+        .stats { grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+      }
     </style>
   </head>
   <body>
-    <header id="header" hidden>
-      <div class="bar">
-        <span class="brand">Cotta</span>
-        <nav>
-          <a href="#/machines" data-section="machines">Machines</a>
-          <a href="#/topology" data-section="topology">Topology</a>
-          <a href="#/account" data-section="account">Account &amp; Security</a>
-        </nav>
-        <span class="muted small" id="login"></span>
-      </div>
-    </header>
-    <main id="view"></main>
+    <div class="shell" id="shell" hidden>
+      <aside>
+        <div class="brand"><span class="logo">C</span>Cotta</div>
+        <a class="nav-item" href="#/machines" data-section="machines">
+          <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="13" height="8.5" rx="1.5" /><path d="M5.5 13.5h5M8 11v2.5" /></svg>
+          <span>Machines &amp; apps</span>
+        </a>
+        <div class="nav-machines" id="nav-machines"></div>
+        <a class="nav-item" href="#/account" data-section="account">
+          <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1.5 2.5 3.5v4c0 3.2 2.3 5.9 5.5 7 3.2-1.1 5.5-3.8 5.5-7v-4z" /><path d="m5.75 8 1.6 1.6 3-3.2" /></svg>
+          <span>Account &amp; security</span>
+        </a>
+        <div class="account-foot">
+          <img id="avatar" alt="" hidden />
+          <span class="who" id="login"></span>
+          <button type="button" class="ghost compact" id="sign-out" title="Sign out">Sign out</button>
+        </div>
+      </aside>
+      <main><div class="content" id="view"></div></main>
+    </div>
+    <div class="signed-out" id="signed-out" hidden></div>
     <script type="module">
       // The Cotta console. Plain DOM and hash routes (#/machines, #/machines/<id>, #/account); every value from the
       // server is set as text, never as HTML. The cloud only ever narrows access: it can show and revoke, not grant.
       const view = document.getElementById('view')
+      const show = (...children) => view.replaceChildren(...children.filter(Boolean))
       const element = (tag, props = {}, ...children) => {
         const node = Object.assign(document.createElement(tag), props)
         node.append(...children.filter((child) => child !== null && child !== undefined && child !== false))
@@ -103,7 +190,9 @@
       /** A button that stays disabled while its action runs. */
       function action(label, run, className = 'secondary compact') {
         const button = element('button', { type: 'button', className, textContent: label })
-        button.addEventListener('click', async () => {
+        button.addEventListener('click', async (event) => {
+          event.preventDefault()
+          event.stopPropagation()
           button.disabled = true
           try {
             await run()
@@ -115,11 +204,52 @@
       }
       const section = (...children) => element('section', {}, ...children)
       const heading = (title, ...right) => element('div', { className: 'head' }, element('h2', { textContent: title }), right.length ? element('span', { className: 'row' }, ...right) : null)
+      const pageHead = (title, subtitle, ...right) =>
+        element('div', { className: 'page-head' }, element('div', {}, element('h1', { textContent: title }), subtitle ? element('p', { className: 'muted', textContent: subtitle }) : null), right.length ? element('div', { className: 'row' }, ...right) : null)
       const emptyItem = (text) => element('li', { className: 'muted', textContent: text })
+      const dot = (online) => element('span', { className: `dot${online ? ' online' : ''}` })
+      const machineHref = (machine) => `#/machines/${encodeURIComponent(machine.machineId)}`
+
+      // ---- Data: the account's machines and apps, loaded once per page ----
+
+      /** Apps keyed by client key: an app signed in more than once is still one app (and revoking one revokes all). */
+      function mergeApps(apps) {
+        const merged = []
+        for (const app of apps) {
+          const known = app.clientId && merged.find((other) => other.clientId === app.clientId)
+          if (!known) {
+            merged.push({ ...app, connections: [...app.connections] })
+            continue
+          }
+          for (const connection of app.connections) if (!known.connections.some((other) => other.machineId === connection.machineId)) known.connections.push(connection)
+          known.createdAtMs = Math.min(known.createdAtMs, app.createdAtMs)
+          known.lastUsedAtMs = Math.max(known.lastUsedAtMs ?? 0, app.lastUsedAtMs ?? 0) || null
+        }
+        return merged
+      }
+
+      async function load() {
+        const [{ machines, latestVersion }, { apps }] = await Promise.all([getJson('/v1/machines'), getJson('/v1/auth/apps')])
+        const data = { machines, latestVersion, apps: mergeApps(apps) }
+        renderNavMachines(data.machines)
+        return data
+      }
+
+      function renderNavMachines(machines) {
+        document
+          .getElementById('nav-machines')
+          .replaceChildren(
+            ...machines.map((machine) =>
+              element('a', { className: 'nav-item sub', href: machineHref(machine), title: machine.name }, dot(machine.online), element('span', { textContent: machine.name })),
+            ),
+          )
+        markNav()
+      }
 
       // ---- Signed out ----
 
       function renderSignedOut() {
+        const root = document.getElementById('signed-out')
         const message = element('p', { className: 'error' })
         const params = new URLSearchParams(location.search)
         if (params.has('login_error')) {
@@ -129,9 +259,10 @@
         }
         const deviceCode = element('div', { hidden: true })
         const button = action('Sign in with GitHub', () => signIn(deviceCode).catch(() => {}), '')
-        view.replaceChildren(
+        root.replaceChildren(
+          element('div', { className: 'brand' }, element('span', { className: 'logo', textContent: 'C' }), 'Cotta'),
           section(
-            element('h1', { textContent: 'Cotta' }),
+            element('h1', { textContent: 'Sign in' }),
             element('p', { className: 'muted', textContent: 'Sign in with GitHub to see and manage your machines and the apps that use them.' }),
             button,
             message,
@@ -165,7 +296,7 @@
         }
       }
 
-      // ---- Machines ----
+      // ---- Registering a machine ----
 
       /** Registering a machine: the code `cotta register` printed, a look at its fingerprint, then approval. */
       function registerPanel(initialCode, onDone) {
@@ -215,58 +346,211 @@
         return section(heading('Register a machine'), hint, entry, confirm, message)
       }
 
-      function machineSummary(machine, latestVersion) {
-        const status = machine.online ? 'online' : machine.lastSeenAtMs ? `offline · seen ${ago(machine.lastSeenAtMs)}` : 'not seen yet'
+      // ---- Machines & apps ----
+
+      const machineStatus = (machine) => (machine.online ? 'online' : machine.lastSeenAtMs ? `offline · seen ${ago(machine.lastSeenAtMs)}` : 'not seen yet')
+      const machineLine = (machine) => `${PLATFORMS[machine.platform] ?? machine.platform} · ${machine.version ? `Cotta ${machine.version}` : 'version unknown'}`
+      const connectionText = (connection) =>
+        connection.connected ? 'connected now' : `not connected${connection.lastConnectedAtMs ? ` · last ${ago(connection.lastConnectedAtMs)}` : ''}`
+      const usage = (session) => `Signed in ${time(session.createdAtMs)} · last used ${session.lastUsedAtMs ? ago(session.lastUsedAtMs) : 'never'}`
+
+      async function revokeApp(app) {
+        if (!confirm(`Revoke ${app.name}? It is signed out and can no longer reach any machine of your account, until it signs in again.`)) return
+        await json('DELETE', `/v1/auth/apps/${encodeURIComponent(app.id)}`)
+        await route()
+      }
+
+      function appNode(app, machines) {
+        const reached = app.connections.filter((connection) => machines.some((machine) => machine.machineId === connection.machineId))
+        const connected = reached.filter((connection) => connection.connected).length
+        const reaches = reached.length
+          ? element(
+              'div',
+              { className: 'reaches' },
+              'Reaches ',
+              ...reached.flatMap((connection, index) => {
+                const machine = machines.find((candidate) => candidate.machineId === connection.machineId)
+                return [index ? ', ' : '', element('strong', { textContent: machine.name }), ` (${connection.connected ? 'connected' : 'not connected'})`]
+              }),
+            )
+          : null
         return element(
-          'span',
-          { className: 'muted small' },
-          `${PLATFORMS[machine.platform] ?? machine.platform} · ${status} · ${machine.version ? `Cotta ${machine.version}` : 'version unknown'}`,
-          machine.updateAvailable ? element('span', { className: 'update', textContent: ` · ${latestVersion} available` }) : null,
+          'div',
+          { className: 'node' },
+          element('div', { className: 'title' }, element('span', { className: 'name', textContent: app.name })),
+          element('div', { className: 'meta', textContent: `Last used ${app.lastUsedAtMs ? ago(app.lastUsedAtMs) : 'never'} · signed in ${new Date(app.createdAtMs).toLocaleDateString()}` }),
+          reaches,
+          element(
+            'div',
+            { className: 'foot' },
+            element('span', {
+              className: `badge${connected ? ' ok' : ''}`,
+              textContent: reached.length ? `${connected} of ${reached.length} connected` : 'reports no connections',
+            }),
+            action('Revoke', () => revokeApp(app), 'danger compact'),
+          ),
         )
       }
 
+      function machineNode(machine, latestVersion) {
+        return element(
+          'a',
+          { className: 'node', href: machineHref(machine) },
+          element('div', { className: 'title' }, dot(machine.online), element('span', { className: 'name', textContent: machine.name })),
+          element('div', { className: 'meta', textContent: `${machineLine(machine)} · ${machineStatus(machine)}` }),
+          machine.updateAvailable ? element('div', { className: 'foot' }, element('span', { className: 'badge accent', textContent: `${latestVersion} available` })) : null,
+        )
+      }
+
+      const SVG = 'http://www.w3.org/2000/svg'
+      const svg = (tag, attributes = {}, ...children) => {
+        const node = document.createElementNS(SVG, tag)
+        for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, String(value))
+        node.append(...children.filter(Boolean))
+        return node
+      }
+
+      /** Draws a line from each app card to each machine it reaches; redrawn whenever the layout changes. */
+      function connect(map, links) {
+        const picture = svg('svg', { 'aria-hidden': 'true' })
+        map.prepend(picture)
+        const draw = () => {
+          picture.replaceChildren()
+          const box = map.getBoundingClientRect()
+          for (const link of links) {
+            const from = link.app.getBoundingClientRect()
+            const to = link.machine.getBoundingClientRect()
+            if (to.left <= from.right) continue // stacked on a narrow screen: the cards say what they reach
+            const [x1, y1, x2, y2] = [from.right - box.left, from.top + from.height / 2 - box.top, to.left - box.left, to.top + to.height / 2 - box.top]
+            const middle = (x1 + x2) / 2
+            const state = link.connection.connected ? ' connected' : ''
+            const title = svg('title')
+            title.textContent = connectionText(link.connection)
+            link.parts = [
+              svg('path', { class: `edge${state}`, d: `M ${x1} ${y1} C ${middle} ${y1}, ${middle} ${y2}, ${x2} ${y2}` }, title),
+              svg('circle', { class: `end${state}`, cx: x1, cy: y1, r: 3 }),
+              svg('circle', { class: `end${state}`, cx: x2, cy: y2, r: 3 }),
+            ]
+            picture.append(...link.parts)
+          }
+        }
+        // Hovering a card brings out its own lines and the cards at their other ends.
+        const focus = (card) => {
+          const mine = links.filter((link) => link.app === card || link.machine === card)
+          map.classList.toggle('focusing', Boolean(card))
+          for (const lit of map.querySelectorAll('.lit')) lit.classList.remove('lit')
+          if (!card) return
+          card.classList.add('lit')
+          for (const link of mine) for (const part of [link.app, link.machine, ...(link.parts ?? [])]) part.classList.add('lit')
+        }
+        for (const card of map.querySelectorAll('.node')) {
+          card.addEventListener('mouseenter', () => focus(card))
+          card.addEventListener('mouseleave', () => focus(null))
+        }
+        new ResizeObserver(draw).observe(map)
+      }
+
+      let notice = null
+
       async function renderMachines() {
         const code = new URLSearchParams(location.search).get('code')
+        const { machines, latestVersion, apps } = await load()
         const register = element('div', { hidden: !code })
-        const list = element('ul')
-        const refresh = async () => {
-          const { machines, latestVersion } = await getJson('/v1/machines')
-          list.replaceChildren(...(machines.length ? [] : [emptyItem('No machines yet. Run cotta register on a machine to add it.')]))
-          for (const machine of machines)
-            list.append(
-              element(
-                'li',
-                {},
-                element(
-                  'a',
-                  { className: 'machine', href: `#/machines/${encodeURIComponent(machine.machineId)}` },
-                  element('div', {}, element('span', { className: `dot${machine.online ? ' online' : ''}` }), element('span', { className: 'name', textContent: machine.name })),
-                  machineSummary(machine, latestVersion),
-                ),
-              ),
+        const openRegister = () => {
+          if (!register.childElementCount)
+            register.append(
+              registerPanel(code, async () => {
+                notice = 'Registered. The machine finishes setup on its own and shows up online within a minute.'
+                await route()
+              }),
             )
-        }
-        const show = () => {
-          if (!register.childElementCount) register.append(registerPanel(code, refresh))
           register.hidden = false
+          register.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
         }
-        if (code) show()
-        view.replaceChildren(register, section(heading('Machines', action('Register a machine', async () => show(), 'compact')), list))
-        await refresh()
+        if (code) openRegister()
+        const shownNotice = notice ? section(element('p', { className: 'small', textContent: notice })) : null
+        notice = null
+
+        const online = machines.filter((machine) => machine.online).length
+        const live = apps.reduce((count, app) => count + app.connections.filter((connection) => connection.connected).length, 0)
+        const stats = element(
+          'div',
+          { className: 'stats' },
+          element('div', { className: 'stat' }, element('b', { textContent: `${online} / ${machines.length}` }), element('span', { className: 'muted small', textContent: 'machines online' })),
+          element('div', { className: 'stat' }, element('b', { textContent: String(apps.length) }), element('span', { className: 'muted small', textContent: 'signed-in apps' })),
+          element('div', { className: 'stat' }, element('b', { textContent: String(live) }), element('span', { className: 'muted small', textContent: 'live connections' })),
+        )
+
+        const appCards = new Map(apps.map((app) => [app, appNode(app, machines)]))
+        const machineCards = new Map(machines.map((machine) => [machine.machineId, machineNode(machine, latestVersion)]))
+        const map = element(
+          'div',
+          { className: 'map' },
+          element(
+            'div',
+            { className: 'column apps' },
+            element('div', { className: 'column-head' }, element('h2', { textContent: 'Apps' })),
+            ...(apps.length ? appCards.values() : [element('div', { className: 'empty-node', textContent: 'No apps signed in. Sign in from Cotta Desktop.' })]),
+          ),
+          element(
+            'div',
+            { className: 'column machines' },
+            element('div', { className: 'column-head' }, element('h2', { textContent: 'Machines' })),
+            ...(machines.length ? machineCards.values() : [element('div', { className: 'empty-node', textContent: 'No machines yet. Run cotta register on a machine to add it.' })]),
+          ),
+        )
+        const links = apps.flatMap((app) =>
+          app.connections.filter((connection) => machineCards.has(connection.machineId)).map((connection) => ({ app: appCards.get(app), machine: machineCards.get(connection.machineId), connection })),
+        )
+        const sample = (connected) =>
+          element('span', {}, svg('svg', { viewBox: '0 0 28 8' }, svg('path', { d: 'M 1 4 H 27', class: `edge${connected ? ' connected' : ''}` })), connected ? 'Connected now' : 'Set up, not connected')
+
+        view.className = 'content'
+        show(
+          pageHead(
+            'Machines & apps',
+            'Your machines, the apps signed in to your account, and which apps reach which machines.',
+            action('Refresh', route),
+            action('Register a machine', async () => openRegister(), ''),
+          ),
+          shownNotice,
+          register,
+          stats,
+          map,
+          links.length ? element('div', { className: 'legend' }, sample(true), sample(false)) : null,
+        )
+        connect(map, links)
       }
 
       async function renderMachine(machineId) {
-        const { machines, latestVersion } = await getJson('/v1/machines')
+        const { machines, latestVersion, apps } = await load()
         const machine = machines.find((candidate) => candidate.machineId === machineId)
+        view.className = 'content narrow'
         if (!machine) {
-          view.replaceChildren(section(element('p', { textContent: 'This machine is not in your account.' }), element('a', { href: '#/machines', textContent: 'All machines' })))
+          show(section(element('p', { textContent: 'This machine is not in your account.' }), element('a', { href: '#/machines', textContent: 'All machines' })))
           return
         }
-        const back = element('p', {}, element('a', { href: '#/machines', textContent: '← Machines' }))
+        const crumb = element('div', { className: 'crumb' }, element('a', { href: '#/machines', textContent: '← Machines & apps' }))
+        const head = element(
+          'div',
+          { className: 'page-head' },
+          element(
+            'div',
+            {},
+            crumb,
+            element('h1', { className: 'row' }, dot(machine.online), element('span', { textContent: machine.name })),
+            element('p', { className: 'muted' }, `${machineLine(machine)} · ${machineStatus(machine)}`),
+          ),
+          element('div', { className: 'row' }, action('Rename', () => rename(machine))),
+        )
+        const update = machine.updateAvailable
+          ? section(
+              element('div', { className: 'row' }, element('span', { className: 'badge accent', textContent: `${latestVersion} available` })),
+              element('p', { className: 'muted small', textContent: 'Update it from Cotta Desktop (Settings, this machine). The cloud never updates a machine itself.' }),
+            )
+          : null
         const overview = section(
-          heading(machine.name, action('Rename', () => rename(machine))),
-          machineSummary(machine, latestVersion),
-          machine.updateAvailable ? element('p', { className: 'muted small', textContent: 'Update it from Cotta Desktop (Settings, this machine). The cloud never updates a machine itself.' }) : null,
+          heading('Details'),
           element(
             'dl',
             {},
@@ -276,6 +560,23 @@
             element('dd', { textContent: time(machine.registeredAtMs) }),
             element('dt', { textContent: 'Last seen' }),
             element('dd', { textContent: machine.lastSeenAtMs ? time(machine.lastSeenAtMs) : 'never' }),
+          ),
+        )
+        const reaching = apps.flatMap((app) => app.connections.filter((connection) => connection.machineId === machine.machineId).map((connection) => ({ app, connection })))
+        const appsSection = section(
+          heading('Apps that reach it'),
+          element(
+            'ul',
+            {},
+            ...(reaching.length
+              ? reaching.map(({ app, connection }) =>
+                  element(
+                    'li',
+                    {},
+                    element('div', { className: 'row spread' }, element('strong', { textContent: app.name }), element('span', { className: `badge${connection.connected ? ' ok' : ''}`, textContent: connectionText(connection) })),
+                  ),
+                )
+              : [emptyItem('No signed-in app reports reaching this machine.')]),
           ),
         )
         const listener = (address) => {
@@ -312,7 +613,7 @@
           heading('Remove from account', action('Remove', () => remove(machine), 'danger compact')),
           element('p', { className: 'muted small', textContent: 'Removed, the machine leaves every app of your account and stops admitting them at its next check-in. To add it again, run cotta register on it.' }),
         )
-        view.replaceChildren(back, overview, listeners, danger)
+        show(head, update, overview, appsSection, listeners, danger)
       }
 
       async function rename(machine) {
@@ -329,143 +630,42 @@
         location.hash = '#/machines'
       }
 
-      // ---- Account & Security ----
+      // ---- Account & security ----
 
       async function renderAccount(githubLogin) {
-        const apps = element('ul')
-        const browsers = element('ul')
-        view.replaceChildren(
+        const [, { browsers }] = await Promise.all([load(), getJson('/v1/auth/browsers')])
+        const list = element('ul')
+        const renderBrowsers = (browsers) => {
+          list.replaceChildren()
+          for (const browser of browsers) {
+            const signOutBrowser = browser.current
+              ? element('span', { className: 'badge ok', textContent: 'this browser' })
+              : action('Sign out', async () => {
+                  await json('DELETE', `/v1/auth/browsers/${encodeURIComponent(browser.id)}`)
+                  renderBrowsers((await getJson('/v1/auth/browsers')).browsers)
+                })
+            list.append(element('li', {}, element('div', { className: 'row spread' }, element('strong', { textContent: browser.name }), signOutBrowser), element('div', { className: 'muted small', textContent: usage(browser) })))
+          }
+        }
+        renderBrowsers(browsers)
+        view.className = 'content narrow'
+        show(
+          pageHead('Account & security', null),
           section(
             heading('Cotta account', action('Sign out', signOut)),
             element('p', { className: 'muted' }, 'Signed in with GitHub as ', element('strong', { textContent: githubLogin }), '.'),
           ),
           section(
             heading('Signed-in apps'),
-            element('p', {
-              className: 'muted small',
-              textContent:
-                'Cotta Desktop signs in here to use your machines: every machine of your account admits a signed-in app. Revoking one signs it out and has every machine turn it away (machines offline now do so when they next check in).',
-            }),
-            apps,
+            element(
+              'p',
+              { className: 'muted small' },
+              'Cotta Desktop signs in to use your machines: every machine of your account admits a signed-in app. See and revoke them on ',
+              element('a', { href: '#/machines', textContent: 'Machines & apps' }),
+              '.',
+            ),
           ),
-          section(heading('Signed-in browsers'), element('p', { className: 'muted small', textContent: 'Browsers signed in to this console.' }), browsers),
-        )
-        await Promise.all([renderApps(apps), renderBrowsers(browsers)])
-      }
-
-      const usage = (session) => `Signed in ${time(session.createdAtMs)} · last used ${session.lastUsedAtMs ? ago(session.lastUsedAtMs) : 'never'}`
-
-      async function renderApps(list) {
-        const { apps } = await getJson('/v1/auth/apps')
-        list.replaceChildren(...(apps.length ? [] : [emptyItem('No apps signed in.')]))
-        for (const app of apps) {
-          const actions = action(
-            'Revoke',
-            async () => {
-              if (!confirm(`Revoke ${app.name}? It is signed out and can no longer reach any machine of your account, until it signs in again.`)) return
-              await json('DELETE', `/v1/auth/apps/${encodeURIComponent(app.id)}`)
-              await renderApps(list)
-            },
-            'danger compact',
-          )
-          list.append(element('li', {}, element('div', { className: 'row spread' }, element('strong', { textContent: app.name }), actions), element('div', { className: 'muted small', textContent: usage(app) })))
-        }
-      }
-
-      async function renderBrowsers(list) {
-        const { browsers } = await getJson('/v1/auth/browsers')
-        list.replaceChildren()
-        for (const browser of browsers) {
-          const signOutBrowser = browser.current
-            ? element('span', { className: 'muted small', textContent: 'this browser' })
-            : action('Sign out', async () => {
-                await json('DELETE', `/v1/auth/browsers/${encodeURIComponent(browser.id)}`)
-                await renderBrowsers(list)
-              })
-          list.append(element('li', {}, element('div', { className: 'row spread' }, element('strong', { textContent: browser.name }), signOutBrowser), element('div', { className: 'muted small', textContent: usage(browser) })))
-        }
-      }
-
-      // ---- Topology: which apps reach which machines ----
-
-      const SVG = 'http://www.w3.org/2000/svg'
-      const svg = (tag, attributes = {}, ...children) => {
-        const node = document.createElementNS(SVG, tag)
-        for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, String(value))
-        node.append(...children.filter(Boolean))
-        return node
-      }
-      const svgText = (x, y, text, className = '', anchor = 'start') => {
-        const node = svg('text', { x, y, 'text-anchor': anchor, ...(className ? { class: className } : {}) })
-        node.textContent = text
-        return node
-      }
-      const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text)
-
-      async function renderTopology() {
-        const [{ apps }, { machines }] = await Promise.all([getJson('/v1/auth/apps'), getJson('/v1/machines')])
-        // One node per app key: an app signed in more than once is still one app.
-        const nodes = []
-        for (const app of apps) {
-          const known = app.clientId && nodes.find((node) => node.clientId === app.clientId)
-          if (known) known.connections.push(...app.connections.filter((c) => !known.connections.some((k) => k.machineId === c.machineId)))
-          else nodes.push({ ...app, connections: [...app.connections] })
-        }
-        const width = 720
-        const row = 64
-        const box = { w: 220, h: 46 }
-        const left = 0
-        const right = width - box.w
-        const height = Math.max(nodes.length, machines.length, 1) * row
-        const top = (count, index) => (height - count * row) / 2 + index * row + (row - box.h) / 2
-        const appY = (index) => top(nodes.length, index)
-        const machineY = (index) => top(machines.length, index)
-        const edges = svg('g')
-        nodes.forEach((app, a) => {
-          for (const connection of app.connections) {
-            const m = machines.findIndex((machine) => machine.machineId === connection.machineId)
-            if (m < 0) continue
-            const [x1, y1, x2, y2] = [left + box.w, appY(a) + box.h / 2, right, machineY(m) + box.h / 2]
-            const middle = (x1 + x2) / 2
-            const title = svg('title')
-            title.textContent = connection.connected
-              ? 'connected now'
-              : `not connected${connection.lastConnectedAtMs ? ` · last ${ago(connection.lastConnectedAtMs)}` : ''}`
-            edges.append(svg('path', { class: `edge${connection.connected ? ' connected' : ''}`, d: `M ${x1} ${y1} C ${middle} ${y1}, ${middle} ${y2}, ${x2} ${y2}` }, title))
-          }
-        })
-        const appNodes = nodes.map((app, a) =>
-          svg(
-            'g',
-            {},
-            svg('rect', { class: 'node', x: left, y: appY(a), width: box.w, height: box.h, rx: 8 }),
-            svgText(left + 12, appY(a) + 19, clip(app.name, 30)),
-            svgText(left + 12, appY(a) + 35, app.connections.length ? `${app.connections.filter((c) => c.connected).length} of ${app.connections.length} connected now` : 'reports no connections', 'sub'),
-          ),
-        )
-        const machineNodes = machines.map((machine, m) => {
-          const first = machine.addresses.find((address) => !address.removing)
-          const where = first ? ` · ${first.url.replace('https://', '')}${(first.interface ?? machine.directInterface) ? ` (${first.interface ?? machine.directInterface})` : ''}` : ''
-          return svg(
-            'g',
-            {},
-            svg('rect', { class: 'node', x: right, y: machineY(m), width: box.w, height: box.h, rx: 8 }),
-            svg('circle', { cx: right + 14, cy: machineY(m) + 15, r: 4, fill: machine.online ? 'var(--ok)' : 'var(--muted)' }),
-            svgText(right + 24, machineY(m) + 19, clip(machine.name, 26)),
-            svgText(right + 12, machineY(m) + 35, clip(`${machine.online ? 'online' : 'offline'}${where}`, 36), 'sub'),
-          )
-        })
-        const picture = svg('svg', { class: 'topology', viewBox: `0 0 ${width} ${height}`, role: 'img', 'aria-label': 'Apps and the machines they reach' }, edges, ...appNodes, ...machineNodes)
-        view.replaceChildren(
-          section(
-            heading('Topology', action('Refresh', renderTopology)),
-            element('p', {
-              className: 'muted small',
-              textContent:
-                'Apps on the left, your machines on the right. A line is a way an app reaches a machine: on its own Mac, over SSH, or directly. Solid: connected now. Dashed: set up, not connected. Apps from before Cotta reported this show no lines.',
-            }),
-            apps.length || machines.length ? picture : element('p', { className: 'muted', textContent: 'No apps or machines yet.' }),
-          ),
+          section(heading('Signed-in browsers'), element('p', { className: 'muted small', textContent: 'Browsers signed in to this console.' }), list),
         )
       }
 
@@ -473,32 +673,53 @@
         await json('POST', '/v1/auth/logout')
         await start()
       }
+      document.getElementById('sign-out').addEventListener('click', () => void signOut())
 
       // ---- Routing ----
 
       let account = null
+      const where = () => {
+        const [, sectionName = 'machines', id] = (location.hash.replace(/^#\/?/, '') || 'machines').match(/^([^/]*)\/?(.*)$/) ?? []
+        return { sectionName, id }
+      }
+
+      function markNav() {
+        const current = location.hash.replace(/\/$/, '') || '#/machines'
+        for (const link of document.querySelectorAll('.nav-item')) {
+          const href = link.getAttribute('href')
+          if (href === current) link.setAttribute('aria-current', 'page')
+          else link.removeAttribute('aria-current')
+        }
+      }
 
       async function route() {
-        const [, sectionName = 'machines', id] = (location.hash.replace(/^#\/?/, '') || 'machines').match(/^([^/]*)\/?(.*)$/) ?? []
-        for (const link of document.querySelectorAll('nav a')) link.toggleAttribute('aria-current', link.dataset.section === sectionName)
-        for (const link of document.querySelectorAll('nav a[aria-current]')) link.setAttribute('aria-current', 'page')
+        const { sectionName, id } = where()
+        // The old topology page is now part of Machines & apps.
+        if (sectionName === 'topology') {
+          location.replace('#/machines')
+          return
+        }
+        markNav()
         try {
           if (sectionName === 'account') await renderAccount(account.githubLogin)
-          else if (sectionName === 'topology') await renderTopology()
           else if (id) await renderMachine(decodeURIComponent(id))
           else await renderMachines()
         } catch (error) {
           if (error instanceof SignedOut) return start()
-          view.replaceChildren(section(element('p', { className: 'error', textContent: `Something went wrong: ${error.message}` }), action('Retry', route, '')))
+          show(section(element('p', { className: 'error', textContent: `Something went wrong: ${error.message}` }), action('Retry', route, '')))
         }
       }
 
       async function start() {
         const session = await fetch('/v1/auth/session')
         account = session.ok ? (await session.json()).account : null
-        document.getElementById('header').hidden = !account
+        document.getElementById('shell').hidden = !account
+        document.getElementById('signed-out').hidden = Boolean(account)
         if (!account) return renderSignedOut()
         document.getElementById('login').textContent = account.githubLogin
+        const avatar = document.getElementById('avatar')
+        avatar.onload = () => (avatar.hidden = false)
+        avatar.src = `https://github.com/${encodeURIComponent(account.githubLogin)}.png?size=56`
         await route()
       }
 

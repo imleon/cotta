@@ -12,7 +12,7 @@ mod timeline;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use cotta_core::api::SessionSummaryOccupiedStatus as Occupied;
+use cotta_core::api::sessions::SessionActivity;
 use rune::{AppSpec, Chrome, Cx, El, KeyEvent, Tx, Waker, col};
 use rune_kit::shell::{self, RowStatus, Sidebar, SidebarRow, SidebarToggle, SplitView, Toolbar};
 use rune_kit::{ControlSize, IconButton, Kit};
@@ -29,10 +29,12 @@ fn sidebar(s: &App, k: &Kit) -> El {
             |s: &App, i| {
                 Cow::Owned(match &s.side_rows[i] {
                     SideRow::Machine(m) => format!("machine:{}", s.machines[*m].id),
-                    SideRow::Project(m, p) => format!("p:{}:{}", s.machines[*m].id, s.machines[*m].projects[*p].summary.id),
-                    SideRow::New(m, p) => format!("n:{}:{}", s.machines[*m].id, s.machines[*m].projects[*p].summary.id),
-                    SideRow::Session(m, p, j) => format!("s:{}:{}", s.machines[*m].id, s.machines[*m].projects[*p].sessions[*j].id),
-                    SideRow::More(m, p) => format!("m:{}:{}", s.machines[*m].id, s.machines[*m].projects[*p].summary.id),
+                    SideRow::Project(m, p) => format!("p:{}:{}", s.machines[*m].id, s.machines[*m].projects[*p].summary.project_id),
+                    SideRow::New(m, p) => format!("n:{}:{}", s.machines[*m].id, s.machines[*m].projects[*p].summary.project_id),
+                    SideRow::Session(m, p, j) => {
+                        format!("s:{}:{}", s.machines[*m].id, s.machines[*m].projects[*p].sessions[*j].session_id)
+                    }
+                    SideRow::More(m, p) => format!("m:{}:{}", s.machines[*m].id, s.machines[*m].projects[*p].summary.project_id),
                 })
             },
             move |s: &App, i| side_row(s, i, &kit),
@@ -61,22 +63,22 @@ fn side_row(s: &App, i: usize, k: &Kit) -> El {
         SideRow::Session(m, p, j) => {
             let machine = &s.machines[m];
             let session = &machine.projects[p].sessions[j];
-            let (machine_id, id) = (machine.id.clone(), session.id.clone());
-            let mut r = SidebarRow::new(session.title.clone())
+            let (machine_id, id) = (machine.id.clone(), session.session_id.clone());
+            let mut r = SidebarRow::new(state::session_title(session))
                 .height(30.0)
                 .depth(2)
-                .selected(s.current == machine.id && s.selected.as_deref() == Some(session.id.as_str()));
-            r = match session.occupied_status {
-                Occupied::Busy => r.status(RowStatus::Busy),
-                Occupied::Waiting => r.status(RowStatus::Attention),
-                _ => r,
+                .selected(s.current == machine.id && s.selected.as_deref() == Some(session.session_id.as_str()));
+            r = match session.activity {
+                SessionActivity::Running => r.status(RowStatus::Busy),
+                SessionActivity::Waiting | SessionActivity::Failed => r.status(RowStatus::Attention),
+                SessionActivity::Idle | SessionActivity::External => r,
             };
             r.on_select(move |s: &mut App, _| s.select(machine_id.clone(), id.clone())).build(k)
         }
         SideRow::New(m, p) => {
             let machine = &s.machines[m];
             let project = &machine.projects[p];
-            let (machine_id, id, name) = (machine.id.clone(), project.summary.id.clone(), project.summary.name.clone());
+            let (machine_id, id, name) = (machine.id.clone(), project.summary.project_id.clone(), project.summary.name.clone());
             let selected = s.current == machine.id && s.draft.as_ref().is_some_and(|d| d.project_id == id);
             SidebarRow::new("New session")
                 .icon(&rune_kit::glyphs::PLUS)
@@ -119,27 +121,20 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         }
         main = match &s.draft {
             Some(draft) => main.child(timeline::placeholder(&k, &format!("New session in {}", draft.name))),
-            None => {
-                if !s.subagents.is_empty() {
-                    main = main.child(timeline::subagent_bar(s, &k));
-                }
-                main.child(timeline::view(s, &k, &x))
-            }
+            None => main.child(timeline::view(s, &k, &x)),
         };
-        // A subagent is only read: what is sent goes to the session.
-        if s.draft.is_some() || (s.selected.is_some() && matches!(s.timeline, Timeline::Ready(_)) && s.subagents.is_empty()) {
+        if s.draft.is_some() || (s.selected.is_some() && matches!(s.timeline, Timeline::Ready(_))) {
             main = main.child(composer::view(s, &k, &mut layer));
         }
         main
     };
     let title = match &s.draft {
         Some(draft) => format!("New session · {}", draft.name),
-        None if !s.subagents.is_empty() => format!("Subagent · {}", s.subagents[s.subagents.len() - 1].title),
         None => s
             .selected
             .as_deref()
             .and_then(|id| s.session(id))
-            .map_or("Cotta".to_owned(), |session| session.title.clone()),
+            .map_or("Cotta".to_owned(), state::session_title),
     };
     folder::build(s, &k, &mut layer);
     machines::build(s, &k, &mut layer);
@@ -198,17 +193,6 @@ fn update_button(s: &App, k: &Kit) -> Option<El> {
 fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     if shell::is_sidebar_toggle(ev) {
         s.sidebar.toggle();
-        return true;
-    }
-    // Esc leaves a subagent, unless something above the timeline (a menu, a dialog) takes it first.
-    if ev.key == rune::Key::Escape
-        && !s.subagents.is_empty()
-        && s.menu.is_none()
-        && s.adding.is_none()
-        && s.removing.is_none()
-        && s.folder.is_none()
-    {
-        s.close_subagent();
         return true;
     }
     false

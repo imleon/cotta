@@ -4,6 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cotta_protocol as api;
+use cotta_protocol::sessions::{
+    List, PermissionDecision, ProjectSummary, QuestionAnswer, SessionState, SessionSummary, SubmitTurn, TurnAccepted, TurnOptions,
+};
+use cotta_protocol::timeline::{FullToolResult, TimelinePage};
 use futures_util::{Stream, StreamExt};
 use reqwest::Method;
 use serde::Deserialize;
@@ -384,7 +388,7 @@ impl MachineClient {
         }
     }
 
-    pub async fn projects(&self, cursor: Option<&str>) -> Result<api::ProjectListV2, ClientError> {
+    pub async fn projects(&self, cursor: Option<&str>) -> Result<List<ProjectSummary>, ClientError> {
         let mut path = "/api/v2/projects?limit=100".to_owned();
         if let Some(cursor) = cursor {
             path.push_str(&format!("&cursor={}", encode(cursor)));
@@ -392,7 +396,7 @@ impl MachineClient {
         self.get(&path).await
     }
 
-    pub async fn sessions(&self, project_id: &str, limit: u32, cursor: Option<&str>) -> Result<api::SessionListV2, ClientError> {
+    pub async fn sessions(&self, project_id: &str, limit: u32, cursor: Option<&str>) -> Result<List<SessionSummary>, ClientError> {
         let mut path = format!("/api/v2/projects/{}/sessions?limit={limit}", encode(project_id));
         if let Some(cursor) = cursor {
             path.push_str(&format!("&cursor={}", encode(cursor)));
@@ -400,25 +404,30 @@ impl MachineClient {
         self.get(&path).await
     }
 
-    pub async fn session(&self, session_id: &str) -> Result<api::SessionDetailV2, ClientError> {
+    /// The session's running state.
+    pub async fn session(&self, session_id: &str) -> Result<SessionState, ClientError> {
         self.get(&format!("/api/v2/sessions/{}", encode(session_id))).await
     }
 
-    pub async fn patch_session(&self, session_id: &str, patch: Value) -> Result<api::SessionDetailV2, ClientError> {
-        self.call(Method::PATCH, &format!("/api/v2/sessions/{}", encode(session_id)), Some(patch))
+    /// Changes the session's options for the turns to come; its new state.
+    pub async fn set_turn_options(&self, session_id: &str, options: &TurnOptions) -> Result<SessionState, ClientError> {
+        let body = serde_json::to_value(options).map_err(|e| ClientError::Decode(e.to_string()))?;
+        self.call(Method::PATCH, &format!("/api/v2/sessions/{}", encode(session_id)), Some(body))
             .await
     }
 
-    pub async fn timeline(&self, session_id: &str, before: Option<&str>) -> Result<api::SessionTimelineV2, ClientError> {
+    /// A page of the session's turns, the newest, or those before the turn `before` (leniently decoded).
+    pub async fn timeline(&self, session_id: &str, before: Option<&str>) -> Result<TimelinePage, ClientError> {
         let mut path = format!("/api/v2/sessions/{}/timeline?limit=30", encode(session_id));
         if let Some(before) = before {
             path.push_str(&format!("&before={}", encode(before)));
         }
-        self.get(&path).await
+        let raw: Value = self.get(&path).await?;
+        crate::timeline::decode_page(raw).map_err(|e| ClientError::Decode(e.to_string()))
     }
 
     /// The whole text of a tool call's result, which the timeline cuts when it is long.
-    pub async fn tool_result(&self, session_id: &str, turn_id: &str, tool_use_id: &str) -> Result<api::ToolResultTextV2, ClientError> {
+    pub async fn tool_result(&self, session_id: &str, turn_id: &str, tool_use_id: &str) -> Result<FullToolResult, ClientError> {
         self.get(&format!(
             "/api/v2/sessions/{}/turns/{}/blocks/{}/result",
             encode(session_id),
@@ -428,74 +437,45 @@ impl MachineClient {
         .await
     }
 
-    /// The subagents a turn started.
-    pub async fn subagents(&self, session_id: &str, turn_id: &str) -> Result<api::SubagentListV2, ClientError> {
-        self.get(&format!(
-            "/api/v2/sessions/{}/turns/{}/subagents",
-            encode(session_id),
-            encode(turn_id)
-        ))
-        .await
+    /// Starts a turn in a session; `new_in_project` starts a new session there instead (the machine names it).
+    pub async fn send_turn(&self, session_id: &str, text: &str, new_in_project: Option<&str>) -> Result<TurnAccepted, ClientError> {
+        let turn = SubmitTurn {
+            turn_id: uuid::Uuid::new_v4().to_string(),
+            text: text.to_owned(),
+            turn_options: TurnOptions::default(),
+        };
+        let body = serde_json::to_value(&turn).map_err(|e| ClientError::Decode(e.to_string()))?;
+        let path = match new_in_project {
+            Some(project_id) => format!("/api/v2/projects/{}/sessions", encode(project_id)),
+            None => format!("/api/v2/sessions/{}/turns", encode(session_id)),
+        };
+        self.call(Method::POST, &path, Some(body)).await
     }
 
-    /// A subagent's own turns.
-    pub async fn subagent(&self, session_id: &str, turn_id: &str, agent_id: &str) -> Result<api::SubagentTimelineV2, ClientError> {
-        self.get(&format!(
-            "/api/v2/sessions/{}/turns/{}/subagents/{}",
-            encode(session_id),
-            encode(turn_id),
-            encode(agent_id)
-        ))
-        .await
+    /// A POST the machine answers without a body.
+    async fn act(&self, path: &str, body: Value) -> Result<(), ClientError> {
+        self.send(Method::POST, path, Some(&body), Some(REQUEST_TIMEOUT)).await.map(drop)
     }
 
-    /// Starts a turn in a session; `new_in_project` starts a new session there instead.
-    pub async fn send_turn(&self, session_id: &str, text: &str, new_in_project: Option<&str>) -> Result<api::TurnCreatedV2, ClientError> {
-        let turn_id = uuid::Uuid::new_v4().to_string();
-        match new_in_project {
-            Some(project_id) => {
-                let body = json!({ "sessionId": session_id, "text": text, "userMessageUuid": turn_id });
-                self.call(
-                    Method::POST,
-                    &format!("/api/v2/projects/{}/sessions", encode(project_id)),
-                    Some(body),
-                )
-                .await
-            }
-            None => {
-                self.call(
-                    Method::POST,
-                    &format!("/api/v2/sessions/{}/turns", encode(session_id)),
-                    Some(json!({ "text": text, "userMessageUuid": turn_id })),
-                )
-                .await
-            }
-        }
+    pub async fn interrupt(&self, session_id: &str) -> Result<(), ClientError> {
+        self.act(&format!("/api/v2/sessions/{}/interrupt", encode(session_id)), json!({}))
+            .await
     }
 
-    pub async fn interrupt(&self, session_id: &str) -> Result<Value, ClientError> {
-        self.call(
-            Method::POST,
-            &format!("/api/v2/sessions/{}/interrupt", encode(session_id)),
-            Some(json!({})),
-        )
-        .await
-    }
-
-    pub async fn answer_permission(&self, session_id: &str, request_id: &str, decision: Value) -> Result<Value, ClientError> {
-        self.call(
-            Method::POST,
+    pub async fn answer_permission(&self, session_id: &str, request_id: &str, decision: &PermissionDecision) -> Result<(), ClientError> {
+        let body = serde_json::to_value(decision).map_err(|e| ClientError::Decode(e.to_string()))?;
+        self.act(
             &format!("/api/v2/sessions/{}/permissions/{}", encode(session_id), encode(request_id)),
-            Some(decision),
+            body,
         )
         .await
     }
 
-    pub async fn answer_question(&self, session_id: &str, request_id: &str, answer: Value) -> Result<Value, ClientError> {
-        self.call(
-            Method::POST,
+    pub async fn answer_question(&self, session_id: &str, request_id: &str, answer: &QuestionAnswer) -> Result<(), ClientError> {
+        let body = serde_json::to_value(answer).map_err(|e| ClientError::Decode(e.to_string()))?;
+        self.act(
             &format!("/api/v2/sessions/{}/questions/{}", encode(session_id), encode(request_id)),
-            Some(answer),
+            body,
         )
         .await
     }

@@ -1,6 +1,7 @@
 //! The bottom of a session: what Claude is waiting on (permission requests and questions), the message box, and the
 //! session's mode, model and effort.
-use cotta_core::api::{EffortLevel, PendingApproval};
+use cotta_core::api::EffortLevel;
+use cotta_core::api::sessions::{PendingApproval, PermissionChoice};
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, Markdown, RadioGroup, RadioItem, Select, TextArea, TextInput};
 
@@ -39,7 +40,7 @@ fn approval_detail(request: &PendingApproval) -> Option<String> {
             return Some(value.to_owned());
         }
     }
-    if request.input.is_empty() {
+    if request.input.as_object().is_none_or(|input| input.is_empty()) {
         return None;
     }
     let json = serde_json::to_string(&request.input).unwrap_or_default();
@@ -92,7 +93,7 @@ fn approval_card(s: &App, request: &PendingApproval, k: &Kit) -> El {
                 .fill(k.c.surface_base),
         );
     }
-    let button = |label: &str, variant: ButtonVariant, decision: &'static str| {
+    let button = |label: &str, variant: ButtonVariant, decision: PermissionChoice, name: &str| {
         let id = id.clone();
         Button::new(label.to_owned())
             .variant(variant)
@@ -103,14 +104,19 @@ fn approval_card(s: &App, request: &PendingApproval, k: &Kit) -> El {
                 move |s: &mut App| s.decide(&id, decision)
             })
             .build(k)
-            .key(format!("{decision}:{id}"))
+            .key(format!("{name}:{id}"))
     };
     let mut actions = row().w_full().gap(8.0).items_center().child(col().grow(1.0));
-    actions = actions.child(button("Deny", ButtonVariant::Ghost, "deny"));
-    if !request.suggestions.is_empty() {
-        actions = actions.child(button("Always allow", ButtonVariant::Neutral, "allow_suggestion"));
+    actions = actions.child(button("Deny", ButtonVariant::Ghost, PermissionChoice::Deny, "deny"));
+    if request.suggestion.is_some() {
+        actions = actions.child(button(
+            "Always allow",
+            ButtonVariant::Neutral,
+            PermissionChoice::AllowSuggestion,
+            "allow_suggestion",
+        ));
     }
-    actions = actions.child(button("Allow", ButtonVariant::Contrast, "allow"));
+    actions = actions.child(button("Allow", ButtonVariant::Contrast, PermissionChoice::Allow, "allow"));
     c.child(actions)
 }
 
@@ -121,7 +127,7 @@ fn question_card(s: &App, request: &PendingApproval, k: &Kit) -> El {
     let busy = s.answering.contains(&id);
     let mut c = card(k, format!("question:{id}"));
     for (i, q) in questions.iter().enumerate() {
-        let multi = q.multi_select.unwrap_or(false);
+        let multi = q.multi_select;
         let selected = draft.and_then(|d| d.selected.get(i)).map(Vec::as_slice).unwrap_or(&[]);
         let is = |label: &str| selected.iter().any(|l| l == label);
         if let Some(header) = &q.header {

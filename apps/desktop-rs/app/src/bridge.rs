@@ -4,13 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use cotta_core::api::sessions::{PermissionDecision, QuestionAnswer, TurnOptions};
 use cotta_core::cli::DaemonCli;
 use cotta_core::client::{ClientError, MachineClient, encode};
 use cotta_core::directory::{Directory, Shared};
 use cotta_core::identity::{ClientIdentity, default_store};
 use cotta_core::machine::{MachineOptions, spawn_machine};
 use cotta_core::state::MachineAction;
-use cotta_core::timeline::{SessionTimeline, decode_event, decode_timeline};
+use cotta_core::timeline::{SessionTimeline, decode_event};
 use futures_util::StreamExt;
 use rune::{AppHandle, ImageCache};
 
@@ -196,12 +197,16 @@ pub fn load_projects(s: &mut App, machine_id: &str) {
                 return;
             }
         };
-        let sessions = futures_util::future::join_all(projects.iter().map(|p| client.sessions(&p.id, 15, None))).await;
+        let sessions = futures_util::future::join_all(projects.iter().map(|p| client.sessions(&p.project_id, 15, None))).await;
         handle.update(move |s, _| {
             let (is_current, nothing_open) = (s.current == id, s.selected.is_none() && s.draft.is_none());
             let Some(machine) = s.machine_mut(&id) else { return };
-            let open: std::collections::HashSet<String> =
-                machine.projects.iter().filter(|p| p.open).map(|p| p.summary.id.clone()).collect();
+            let open: std::collections::HashSet<String> = machine
+                .projects
+                .iter()
+                .filter(|p| p.open)
+                .map(|p| p.summary.project_id.clone())
+                .collect();
             let first_load = machine.projects.is_empty();
             machine.projects = projects
                 .into_iter()
@@ -209,7 +214,7 @@ pub fn load_projects(s: &mut App, machine_id: &str) {
                 .enumerate()
                 .map(|(i, (summary, sessions))| {
                     let (sessions, more) = sessions.map(|list| (list.items, list.next_cursor)).unwrap_or_default();
-                    let open = if first_load { i < 3 } else { open.contains(&summary.id) };
+                    let open = if first_load { i < 3 } else { open.contains(&summary.project_id) };
                     Project {
                         summary,
                         sessions,
@@ -219,7 +224,11 @@ pub fn load_projects(s: &mut App, machine_id: &str) {
                 })
                 .collect();
             machine.projects_error = None;
-            let first = machine.projects.iter().find_map(|p| p.sessions.first()).map(|s| s.id.clone());
+            let first = machine
+                .projects
+                .iter()
+                .find_map(|p| p.sessions.first())
+                .map(|s| s.session_id.clone());
             s.rebuild_side_rows();
             s.session_models();
             // At launch, This Mac's newest session opens.
@@ -238,7 +247,7 @@ pub fn load_more_sessions(s: &mut App, m: usize, p: usize) {
     let (Some(client), Some(project)) = (machine.client(), machine.projects.get(p)) else {
         return;
     };
-    let (project_id, Some(cursor)) = (project.summary.id.clone(), project.more.clone()) else {
+    let (project_id, Some(cursor)) = (project.summary.project_id.clone(), project.more.clone()) else {
         return;
     };
     let (handle, id) = (s.handle.clone(), machine.id.clone());
@@ -249,7 +258,7 @@ pub fn load_more_sessions(s: &mut App, m: usize, p: usize) {
                 Ok(list) => {
                     if let Some(project) = s
                         .machine_mut(&id)
-                        .and_then(|m| m.projects.iter_mut().find(|p| p.summary.id == project_id))
+                        .and_then(|m| m.projects.iter_mut().find(|p| p.summary.project_id == project_id))
                     {
                         project.sessions.extend(list.items);
                         project.more = list.next_cursor;
@@ -272,11 +281,11 @@ pub fn watch_session(s: &mut App, session_id: String, attempt: u64) {
         // A session that was just created is not found until its transcript is written: asked again for a while.
         let mut tries = 0;
         let first = loop {
-            let raw: Result<serde_json::Value, ClientError> = client
-                .get(&format!("/api/v2/sessions/{}/timeline?limit=30", encode(&session_id)))
-                .await;
-            let page = raw.and_then(|raw| decode_timeline(raw).map_err(|e| ClientError::Decode(e.to_string())));
-            match page {
+            let read = async {
+                let (page, state) = tokio::join!(client.timeline(&session_id, None), client.session(&session_id));
+                Ok::<_, ClientError>((page?, state?))
+            };
+            match read.await {
                 Err(ClientError::Api { status: 404, .. }) if tries < 20 && current() => {
                     tries += 1;
                     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -284,8 +293,8 @@ pub fn watch_session(s: &mut App, session_id: String, attempt: u64) {
                 other => break other,
             }
         };
-        let page = match first {
-            Ok(page) => page,
+        let (page, state) = match first {
+            Ok(read) => read,
             Err(error) => {
                 handle.update_if(move |s, _| {
                     if s.attempt != attempt {
@@ -297,26 +306,28 @@ pub fn watch_session(s: &mut App, session_id: String, attempt: u64) {
                 return;
             }
         };
-        let mut last = page.seq;
+        let mut last = page.seq.clone();
+        let id = session_id.clone();
         handle.update_if(move |s, tx| {
             if s.attempt != attempt {
                 return false;
             }
             tx.instant();
-            s.timeline_loaded(SessionTimeline::new(page));
+            s.timeline_loaded(SessionTimeline::new(id, page, state));
             true
         });
+        // The machine resumes after the last event this app has: none is missed or applied twice.
         let path = format!("/api/v2/sessions/{}/events", encode(&session_id));
         while current() {
-            if let Ok(mut events) = client.events(&path, Some(last.to_string())).await {
+            if let Ok(mut events) = client.events(&path, Some(last.clone())).await {
                 while let Some(Ok(event)) = events.next().await {
                     if !current() {
                         return;
                     }
-                    let Ok(decoded) = decode_event(&event.data) else { continue };
-                    if let Some(id) = event.id.as_deref().and_then(|id| id.parse().ok()) {
+                    if let Some(id) = event.id.clone().filter(|id| !id.is_empty()) {
                         last = id;
                     }
+                    let Ok(decoded) = decode_event(&event.data) else { continue };
                     handle.update_if(move |s, _| {
                         if s.attempt != attempt {
                             return false;
@@ -342,14 +353,7 @@ pub fn load_older(s: &mut App) {
     s.loading_older = true;
     let (handle, attempt) = (s.handle.clone(), s.attempt);
     s.core.runtime.spawn(async move {
-        let raw: Result<serde_json::Value, ClientError> = client
-            .get(&format!(
-                "/api/v2/sessions/{}/timeline?limit=30&before={}",
-                encode(&session),
-                encode(&cursor)
-            ))
-            .await;
-        let page = raw.and_then(|raw| decode_timeline(raw).map_err(|e| ClientError::Decode(e.to_string())));
+        let page = client.timeline(&session, Some(&cursor)).await;
         handle.update_if(move |s, _| {
             if s.attempt != attempt {
                 return false;
@@ -366,34 +370,17 @@ pub fn load_older(s: &mut App) {
     });
 }
 
-/// An image of the session, or (with `agent`) of one of its subagents.
-pub fn fetch_image(s: &App, client: Arc<MachineClient>, cache: Arc<ImageCache>, session: String, image_id: String, agent: Option<String>) {
+/// An image of the session.
+pub fn fetch_image(s: &App, client: Arc<MachineClient>, cache: Arc<ImageCache>, session: String, image_id: String) {
     let handle = s.handle.clone();
     s.core.runtime.spawn(async move {
-        let mut path = format!("/api/v2/sessions/{}/images/{}", encode(&session), encode(&image_id));
-        if let Some(agent) = agent {
-            path.push_str(&format!("?agentId={}", encode(&agent)));
-        }
+        let path = format!("/api/v2/sessions/{}/images/{}", encode(&session), encode(&image_id));
         let Ok(bytes) = client.bytes(&path).await else {
             return;
         };
         handle.update(move |s, _| {
             s.images.insert(image_id, Some(cache.load_scaled(bytes, 320.0, 2.0)));
         });
-    });
-}
-
-/// Reads a subagent's turns for the main pane.
-pub fn load_subagent(s: &App, session: String, turn_id: String, agent_id: String) {
-    let Some(client) = s.client() else { return };
-    let handle = s.handle.clone();
-    s.core.runtime.spawn(async move {
-        let result = client
-            .subagent(&session, &turn_id, &agent_id)
-            .await
-            .map(|timeline| timeline.turns)
-            .map_err(|e| format!("Could not read the subagent: {e}"));
-        handle.update(move |s, _| s.subagent_loaded(&agent_id, result));
     });
 }
 
@@ -501,28 +488,33 @@ pub fn load_models(s: &mut App, project_id: String) {
     });
 }
 
-/// Changes the session's title, mode, model or effort; the answer carries its new state.
-pub fn patch_session(s: &App, session: String, patch: serde_json::Value) {
+/// Changes the session's mode, model or effort for the turns to come; the answer carries its new state.
+pub fn set_turn_options(s: &App, session: String, options: TurnOptions) {
     let Some(client) = s.client() else { return };
     let handle = s.handle.clone();
     s.core.runtime.spawn(async move {
-        let result = client.patch_session(&session, patch).await;
+        let result = client.set_turn_options(&session, &options).await;
         handle.update(move |s, _| match result {
-            Ok(detail) => s.session_updated(detail),
+            Ok(state) => s.state_updated(&session, state),
             Err(error) => s.notice = Some(failed(s, &error)),
         });
     });
 }
 
+/// What answers a request of the session's Claude Code.
+pub enum Answer {
+    Permission(PermissionDecision),
+    Question(QuestionAnswer),
+}
+
 /// Answers a permission request or a question; the request leaves the session's state once the daemon has it.
-pub fn answer(s: &App, session: String, request_id: String, question: bool, body: serde_json::Value) {
+pub fn answer(s: &App, session: String, request_id: String, answer: Answer) {
     let Some(client) = s.client() else { return };
     let handle = s.handle.clone();
     s.core.runtime.spawn(async move {
-        let result = if question {
-            client.answer_question(&session, &request_id, body).await
-        } else {
-            client.answer_permission(&session, &request_id, body).await
+        let result = match &answer {
+            Answer::Question(answer) => client.answer_question(&session, &request_id, answer).await,
+            Answer::Permission(decision) => client.answer_permission(&session, &request_id, decision).await,
         };
         handle.update(move |s, _| {
             s.answering.remove(&request_id);
@@ -559,9 +551,8 @@ pub fn list_directory(s: &App, path: Option<String>) {
 /// Starts a new session in a project with its first message.
 pub fn create_session(s: &App, client: Arc<MachineClient>, project_id: String, text: String) {
     let handle = s.handle.clone();
-    let session = uuid::Uuid::new_v4().to_string();
     s.core.runtime.spawn(async move {
-        let result = client.send_turn(&session, &text, Some(&project_id)).await;
+        let result = client.send_turn("", &text, Some(&project_id)).await;
         handle.update(move |s, _| {
             s.sending = false;
             match result {
@@ -578,15 +569,13 @@ pub fn create_session(s: &App, client: Arc<MachineClient>, project_id: String, t
     });
 }
 
-/// What a burst of machine events asks to re-read.
+/// What a burst of machine events asks to re-read. A changed session's project page is read again: it has the session's
+/// new summary, and puts a new one in its place.
 #[derive(Default)]
 struct Changes {
     all: bool,
     projects: std::collections::HashSet<String>,
-    sessions: std::collections::HashMap<String, String>,
     removed: Vec<(String, String)>,
-    /// Sessions whose subagents changed.
-    subagents: std::collections::HashSet<String>,
 }
 
 impl Changes {
@@ -594,16 +583,11 @@ impl Changes {
         use cotta_core::api::MachineEventV2 as E;
         match event {
             E::Connected { .. } | E::ProjectsChanged => self.all = true,
-            E::ProjectChanged { project_id } => {
+            E::ProjectChanged { project_id } | E::SessionChanged { project_id, .. } => {
                 self.projects.insert(project_id);
             }
-            E::SessionChanged { project_id, session_id } => {
-                self.sessions.insert(session_id, project_id);
-            }
             E::SessionRemoved { project_id, session_id } => self.removed.push((project_id, session_id)),
-            E::SubagentsChanged { session_id, .. } => {
-                self.subagents.insert(session_id);
-            }
+            E::SubagentsChanged { .. } => {}
         }
     }
 }
@@ -619,9 +603,6 @@ fn gather_event(data: &str, changes: &mut Changes, connected_before: &mut bool) 
     }
     changes.add(event);
 }
-
-/// Sessions re-read one by one in a burst; past this their projects' first pages are re-read instead.
-const SESSION_READS: usize = 12;
 
 /// Follows the machine's changes (`/api/v2/events`) while `generation` is current, keeping the sidebar's lists and
 /// states fresh. Events come in bursts while a turn runs: each burst is gathered for a moment and read once. A
@@ -677,16 +658,8 @@ pub fn watch_machine(s: &App, machine_id: &str, generation: u64) {
     });
 }
 
-async fn apply_changes(client: &Arc<MachineClient>, handle: &AppHandle<App>, machine_id: &str, mut changes: Changes) {
-    if !changes.subagents.is_empty() {
-        let sessions = std::mem::take(&mut changes.subagents);
-        handle.update(move |s, _| {
-            for session in &sessions {
-                s.subagents_changed(session);
-            }
-        });
-    }
-    if !changes.all && changes.projects.is_empty() && changes.sessions.is_empty() && changes.removed.is_empty() {
+async fn apply_changes(client: &Arc<MachineClient>, handle: &AppHandle<App>, machine_id: &str, changes: Changes) {
+    if !changes.all && changes.projects.is_empty() && changes.removed.is_empty() {
         return;
     }
     let id = machine_id.to_owned();
@@ -694,14 +667,8 @@ async fn apply_changes(client: &Arc<MachineClient>, handle: &AppHandle<App>, mac
         handle.update(move |s, _| load_projects(s, &id));
         return;
     }
-    if changes.sessions.len() > SESSION_READS {
-        changes.projects.extend(changes.sessions.drain().map(|(_, project)| project));
-    }
-    changes.sessions.retain(|_, project| !changes.projects.contains(project));
     let projects: Vec<String> = changes.projects.into_iter().collect();
     let pages = futures_util::future::join_all(projects.iter().map(|p| client.sessions(p, 15, None))).await;
-    let sessions: Vec<String> = changes.sessions.into_keys().collect();
-    let details = futures_util::future::join_all(sessions.iter().map(|id| client.session(id))).await;
     let removed = changes.removed;
     handle.update(move |s, _| {
         let mut unknown = false;
@@ -711,9 +678,6 @@ async fn apply_changes(client: &Arc<MachineClient>, handle: &AppHandle<App>, mac
                 Err(error) if error.unreachable() => s.act_on(&id, MachineAction::Lost(error.to_string())),
                 Err(_) => {}
             }
-        }
-        for detail in details.into_iter().flatten() {
-            unknown |= !s.session_seen(&id, detail);
         }
         for (project_id, session_id) in removed {
             s.session_removed(&id, &project_id, &session_id);

@@ -3,21 +3,22 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use cotta_core::api::{
-    DirectoryListingV2, EffortLevel, ModelCatalogItem, PendingApproval, PermissionMode, ProjectSummary, QuestionItem, SessionDetailV2,
-    SessionSummary, SettingsV2, TimelineBlockV2, TurnV2,
+use cotta_core::api::sessions::{
+    List, PendingApproval, PermissionChoice, PermissionDecision, ProjectSummary, QuestionAnswer, SessionPhase, SessionState,
+    SessionSummary, TurnOptions,
 };
+use cotta_core::api::timeline::{BlockContent, QuestionItem, Turn};
+use cotta_core::api::{DirectoryListingV2, EffortLevel, ModelCatalogItem, PermissionMode, SettingsV2};
 use cotta_core::client::MachineClient;
 use cotta_core::cloud::CloudState;
 use cotta_core::directory::{MachineEntry, MachineKind};
 use cotta_core::install::{InstallAction, InstallState};
 use cotta_core::machine::MachineHandle;
 use cotta_core::state::{MachineAction, MachineState};
-use cotta_core::timeline::{Change, SessionTimeline, block_id};
+use cotta_core::timeline::{Change, SessionTimeline};
 use rune::{AppHandle, Image, ImageCache, TextEdit, Tx};
 use rune_kit::diff::{DiffState, FileDiff};
 use rune_kit::shell::PaneState;
-use serde_json::json;
 
 use crate::bridge::Core;
 
@@ -27,6 +28,15 @@ pub struct Project {
     pub sessions: Vec<SessionSummary>,
     pub open: bool,
     pub more: Option<String>,
+}
+
+/// What a session is called: its title, else its latest prompt.
+pub fn session_title(session: &SessionSummary) -> String {
+    session
+        .title
+        .clone()
+        .or_else(|| session.last_prompt.clone())
+        .unwrap_or_else(|| "Untitled session".to_owned())
 }
 
 /// A machine in the sidebar: its connection and what was read from it.
@@ -98,7 +108,7 @@ impl Machine {
     }
 
     pub fn session(&self, id: &str) -> Option<&SessionSummary> {
-        self.projects.iter().flat_map(|p| &p.sessions).find(|s| s.id == id)
+        self.projects.iter().flat_map(|p| &p.sessions).find(|s| s.session_id == id)
     }
 }
 
@@ -183,16 +193,6 @@ pub const MODES: [(PermissionMode, &str); 6] = [
     (PermissionMode::BypassPermissions, "Bypass permissions"),
 ];
 
-/// A subagent's turns, shown read-only in place of the session's. Its tool results, images and subagents are read
-/// through the session's turn that started it (`turn_id`).
-pub struct SubagentView {
-    pub turn_id: String,
-    pub agent_id: String,
-    pub title: String,
-    /// None while loading; kept while reloading.
-    pub turns: Option<Result<Vec<TurnV2>, String>>,
-}
-
 /// The whole text of a tool call's result, read when the timeline's copy was cut.
 pub enum FullResult {
     Loading,
@@ -258,8 +258,6 @@ pub struct App {
     pub use_this_mac: bool,
     pub cloud: CloudState,
     pub update: cotta_core::update::UpdateState,
-    /// Subagents opened from the session, innermost last; the main pane shows the last one.
-    pub subagents: Vec<SubagentView>,
     /// Tool calls (by block key) showing their whole result rather than its head.
     pub whole: HashSet<String>,
     pub results: HashMap<String, FullResult>,
@@ -301,7 +299,6 @@ impl App {
             use_this_mac: false,
             cloud: core_cloud.state.borrow().clone(),
             update: cotta_core::update::UpdateState::Idle,
-            subagents: Vec::new(),
             whole: HashSet::new(),
             results: HashMap::new(),
         };
@@ -451,7 +448,6 @@ impl App {
         self.rows.clear();
         self.menu = None;
         self.notice = None;
-        self.subagents.clear();
         self.whole.clear();
         self.results.clear();
     }
@@ -490,7 +486,6 @@ impl App {
         self.diffs.clear();
         self.rows.clear();
         self.notice = None;
-        self.subagents.clear();
         self.whole.clear();
         self.results.clear();
         self.watch(session_id);
@@ -504,62 +499,11 @@ impl App {
         crate::bridge::watch_session(self, session_id, self.attempt);
     }
 
-    /// The turns the main pane shows: the open subagent's, else the session's.
-    pub fn turns(&self) -> &[TurnV2] {
-        if let Some(view) = self.subagents.last() {
-            return match &view.turns {
-                Some(Ok(turns)) => turns,
-                _ => &[],
-            };
-        }
+    /// The turns the main pane shows.
+    pub fn turns(&self) -> &[Turn] {
         match &self.timeline {
             Timeline::Ready(timeline) => &timeline.turns,
             _ => &[],
-        }
-    }
-
-    /// Shows a subagent's turns; `turn_id` is the session's turn it ran in.
-    pub fn open_subagent(&mut self, turn_id: String, agent_id: String, title: String) {
-        let Some(session) = self.selected.clone() else { return };
-        // A subagent's own subagents belong to the same turn of the session.
-        let turn_id = self.subagents.first().map_or(turn_id, |v| v.turn_id.clone());
-        self.subagents.push(SubagentView {
-            turn_id: turn_id.clone(),
-            agent_id: agent_id.clone(),
-            title,
-            turns: None,
-        });
-        crate::bridge::load_subagent(self, session, turn_id, agent_id);
-        self.rebuild_rows();
-    }
-
-    /// Back to the subagent that opened this one, or to the session.
-    pub fn close_subagent(&mut self) {
-        self.subagents.pop();
-        self.request_images();
-        self.rebuild_rows();
-    }
-
-    pub fn subagent_loaded(&mut self, agent_id: &str, turns: Result<Vec<TurnV2>, String>) {
-        let Some(view) = self.subagents.iter_mut().find(|v| v.agent_id == agent_id) else {
-            return;
-        };
-        // A failed reload keeps what was shown.
-        if turns.is_ok() || !matches!(view.turns, Some(Ok(_))) {
-            view.turns = Some(turns);
-        }
-        self.request_images();
-        self.rebuild_rows();
-    }
-
-    /// The session's subagents changed: the one shown is read again.
-    pub fn subagents_changed(&mut self, session_id: &str) {
-        if self.selected.as_deref() != Some(session_id) {
-            return;
-        }
-        if let Some(view) = self.subagents.last() {
-            let (turn, agent) = (view.turn_id.clone(), view.agent_id.clone());
-            crate::bridge::load_subagent(self, session_id.to_owned(), turn, agent);
         }
     }
 
@@ -586,7 +530,7 @@ impl App {
         self.rebuild_rows();
     }
 
-    pub fn older_loaded(&mut self, page: cotta_core::api::SessionTimelineV2) {
+    pub fn older_loaded(&mut self, page: cotta_core::api::timeline::TimelinePage) {
         self.loading_older = false;
         if let Timeline::Ready(timeline) = &mut self.timeline {
             timeline.prepend(page);
@@ -595,10 +539,10 @@ impl App {
         self.rebuild_rows();
     }
 
-    pub fn event(&mut self, event: cotta_core::api::SessionEventV2) {
+    pub fn event(&mut self, event: cotta_core::api::timeline::TimelineEvent) {
         let Timeline::Ready(timeline) = &mut self.timeline else { return };
         match timeline.apply(event) {
-            Change::None | Change::State => {}
+            Change::State => {}
             Change::Turn(_) => {
                 self.request_images();
                 self.rebuild_rows();
@@ -620,9 +564,9 @@ impl App {
         let mut wanted = Vec::new();
         for turn in self.turns() {
             for block in &turn.blocks {
-                let refs = match block {
-                    TimelineBlockV2::UserMessage { images, .. } => images.as_slice(),
-                    TimelineBlockV2::ToolCall { result: Some(result), .. } => result.images.as_slice(),
+                let refs = match &block.content {
+                    BlockContent::UserMessage { images, .. } => images.as_slice(),
+                    BlockContent::ToolCall(call) => call.result.as_ref().map_or(&[][..], |r| r.images.as_slice()),
                     _ => &[],
                 };
                 wanted.extend(
@@ -635,8 +579,7 @@ impl App {
         for id in wanted {
             // Fetched off the UI thread, decoded on the cache's worker; drawn once it lands.
             self.images.insert(id.clone(), None);
-            let agent = self.subagents.last().map(|v| v.agent_id.clone());
-            crate::bridge::fetch_image(self, client.clone(), cache.clone(), session.clone(), id, agent);
+            crate::bridge::fetch_image(self, client.clone(), cache.clone(), session.clone(), id);
         }
     }
 
@@ -645,7 +588,6 @@ impl App {
         let mut rows = Vec::new();
         if let Timeline::Ready(timeline) = &self.timeline
             && timeline.older.is_some()
-            && self.subagents.is_empty()
         {
             rows.push(Row::Older);
         }
@@ -653,24 +595,24 @@ impl App {
             let mut b = 0;
             while b < turn.blocks.len() {
                 let end = (b..turn.blocks.len())
-                    .find(|&i| !matches!(turn.blocks[i], TimelineBlockV2::ToolCall { .. }))
+                    .find(|&i| !matches!(turn.blocks[i].content, BlockContent::ToolCall(_)))
                     .unwrap_or(turn.blocks.len());
                 if end - b >= 2 {
-                    let key = format!("g:{}", block_id(&turn.blocks[b]));
+                    let key = format!("g:{}", turn.blocks[b].id);
                     let open = self.expanded.contains(&key);
                     rows.push(Row::Group { t, start: b, end, key });
                     if open {
                         rows.extend((b..end).map(|i| Row::Block {
                             t,
                             b: i,
-                            key: block_id(&turn.blocks[i]).to_owned(),
+                            key: turn.blocks[i].id.clone(),
                         }));
                     }
                     b = end;
                 } else {
-                    let id = block_id(&turn.blocks[b]);
+                    let id = turn.blocks[b].id.as_str();
                     let key = if id.is_empty() {
-                        format!("{}:{b}", turn.turn_id)
+                        format!("{}:{b}", turn.meta.turn_id)
                     } else {
                         id.to_owned()
                     };
@@ -695,12 +637,8 @@ impl App {
         if self.diffs.contains_key(key) {
             return;
         }
-        let mutation = self.turns().iter().flat_map(|t| &t.blocks).find_map(|b| match b {
-            TimelineBlockV2::ToolCall {
-                id,
-                file_mutation: Some(m),
-                ..
-            } if id == key => Some(m.clone()),
+        let mutation = self.turns().iter().flat_map(|t| &t.blocks).find_map(|b| match &b.content {
+            BlockContent::ToolCall(call) if b.id == key => call.file_mutation.clone(),
             _ => None,
         });
         let Some(m) = mutation else { return };
@@ -761,8 +699,7 @@ impl App {
     }
 
     pub fn busy(&self) -> bool {
-        use cotta_core::api::SessionStateV2Phase::*;
-        matches!(&self.timeline, Timeline::Ready(t) if matches!(t.state.phase, Busy | Waiting))
+        matches!(&self.timeline, Timeline::Ready(t) if matches!(t.state.phase, SessionPhase::Busy | SessionPhase::Waiting))
     }
 }
 
@@ -774,25 +711,12 @@ impl App {
             .map(|s| s.project_id.clone())
     }
 
-    /// A session's new summary and state, after a change on the current machine.
-    pub fn session_updated(&mut self, detail: SessionDetailV2) {
-        let current = self.current.clone();
-        self.session_changed(&current, detail);
-    }
-
-    fn session_changed(&mut self, machine: &str, detail: SessionDetailV2) {
-        let current = self.current == machine;
-        let Some(machine) = self.machine_mut(machine) else { return };
-        for project in &mut machine.projects {
-            if let Some(session) = project.sessions.iter_mut().find(|s| s.id == detail.session.id) {
-                *session = detail.session.clone();
-            }
-        }
-        if current
-            && let Timeline::Ready(timeline) = &mut self.timeline
-            && timeline.session_id == detail.session.id
+    /// The open session's new state, as the machine answered a change.
+    pub fn state_updated(&mut self, session_id: &str, state: SessionState) {
+        if let Timeline::Ready(timeline) = &mut self.timeline
+            && timeline.session_id == session_id
         {
-            timeline.state = detail.state;
+            timeline.state = state;
         }
     }
 
@@ -844,19 +768,31 @@ impl App {
             .or_else(|| models.iter().find(|m| m.resolved_model.as_deref() == Some(name)))
     }
 
-    fn patch(&mut self, patch: serde_json::Value, apply: impl FnOnce(&mut cotta_core::api::SessionStateV2TurnOptions)) {
+    /// Changes the session's options: those `change` sets, the others as they are.
+    fn patch(&mut self, change: TurnOptions) {
         self.menu = None;
         let Some(session) = self.selected.clone() else { return };
         // Shown at once; the daemon's answer replaces it.
         if let Timeline::Ready(timeline) = &mut self.timeline {
-            apply(&mut timeline.state.turn_options);
+            let own = &mut timeline.state.turn_options;
+            for (mine, new) in [
+                (&mut own.permission_mode, &change.permission_mode),
+                (&mut own.model, &change.model),
+                (&mut own.effort, &change.effort),
+            ] {
+                if new.is_some() {
+                    *mine = new.clone();
+                }
+            }
         }
-        crate::bridge::patch_session(self, session, patch);
+        crate::bridge::set_turn_options(self, session, change);
     }
 
     pub fn set_mode(&mut self, mode: PermissionMode) {
-        let value = mode.to_string();
-        self.patch(json!({ "permissionMode": value }), |o| o.permission_mode = Some(value.clone()));
+        self.patch(TurnOptions {
+            permission_mode: Some(mode.to_string()),
+            ..TurnOptions::default()
+        });
     }
 
     /// Model and effort change together; an effort the new model doesn't offer goes back to its default.
@@ -865,29 +801,35 @@ impl App {
         let levels = Self::model_item(self.models_for_selected(), Some(&value))
             .map(|m| m.supported_effort_levels.iter().map(|l| l.to_string()).collect::<Vec<_>>())
             .unwrap_or_default();
-        let effort = effort.filter(|e| levels.contains(e));
-        self.patch(json!({ "model": value, "effort": effort }), |o| {
-            o.model = Some(value.clone());
-            o.effort = effort.clone();
+        // An effort the new model doesn't offer becomes medium (or the one it offers first): the session's options
+        // can't be cleared, only replaced.
+        let effort = effort
+            .filter(|e| levels.contains(e))
+            .or_else(|| levels.iter().find(|l| *l == "medium").or(levels.first()).cloned());
+        self.patch(TurnOptions {
+            model: Some(value),
+            effort,
+            ..TurnOptions::default()
         });
     }
 
     pub fn set_effort(&mut self, effort: EffortLevel) {
         let (_, model, _) = self.turn_options();
-        let value = effort.to_string();
-        self.patch(json!({ "model": model, "effort": value }), |o| {
-            o.model = model.clone();
-            o.effort = Some(value.clone());
+        self.patch(TurnOptions {
+            model,
+            effort: Some(effort.to_string()),
+            ..TurnOptions::default()
         });
     }
 
-    /// Answers a permission request: `allow`, `allow_suggestion` or `deny`.
-    pub fn decide(&mut self, request_id: &str, decision: &str) {
+    /// Answers a permission request.
+    pub fn decide(&mut self, request_id: &str, decision: PermissionChoice) {
         let Some(session) = self.selected.clone() else { return };
         if !self.answering.insert(request_id.to_owned()) {
             return;
         }
-        crate::bridge::answer(self, session, request_id.to_owned(), false, json!({ "decision": decision }));
+        let decision = PermissionDecision { decision, message: None };
+        crate::bridge::answer(self, session, request_id.to_owned(), crate::bridge::Answer::Permission(decision));
     }
 
     /// The questions a pending AskUserQuestion request asks.
@@ -941,11 +883,11 @@ impl App {
         if !self.answering.insert(request.request_id.clone()) {
             return;
         }
-        let body = if cancel {
-            json!({ "behavior": "cancelled", "toolUseID": request.tool_use_id })
+        let answers = if cancel {
+            None
         } else {
             let draft = self.question_draft(&request.request_id, questions.len());
-            let answers: serde_json::Map<String, serde_json::Value> = questions
+            let answers: std::collections::BTreeMap<String, String> = questions
                 .iter()
                 .enumerate()
                 .map(|(i, q)| {
@@ -960,12 +902,17 @@ impl App {
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
-                    (q.question.clone(), json!(text))
+                    (q.question.clone(), text)
                 })
                 .collect();
-            json!({ "behavior": "completed", "toolUseID": request.tool_use_id, "answers": answers })
+            Some(answers)
         };
-        crate::bridge::answer(self, session, request.request_id.clone(), true, body);
+        let answer = QuestionAnswer {
+            tool_use_id: request.tool_use_id.clone(),
+            answers,
+            annotations: None,
+        };
+        crate::bridge::answer(self, session, request.request_id.clone(), crate::bridge::Answer::Question(answer));
     }
 
     /// Opens the composer for a new session in a project.
@@ -1036,16 +983,13 @@ impl App {
 impl App {
     /// A project's newest sessions, re-read: they replace the ones at the top, and sessions loaded further down stay.
     /// False when the project isn't in the list.
-    pub fn project_page(&mut self, machine: &str, project_id: &str, list: cotta_core::api::SessionListV2) -> bool {
+    pub fn project_page(&mut self, machine: &str, project_id: &str, list: List<SessionSummary>) -> bool {
         let Some(machine) = self.machine_mut(machine) else { return true };
-        let Some(project) = machine.projects.iter_mut().find(|p| p.summary.id == project_id) else {
+        let Some(project) = machine.projects.iter_mut().find(|p| p.summary.project_id == project_id) else {
             return false;
         };
-        if let Some(summary) = list.project {
-            project.summary = summary;
-        }
-        let fresh: HashSet<String> = list.items.iter().map(|s| s.id.clone()).collect();
-        let older: Vec<SessionSummary> = project.sessions.drain(..).filter(|s| !fresh.contains(&s.id)).collect();
+        let fresh: HashSet<String> = list.items.iter().map(|s| s.session_id.clone()).collect();
+        let older: Vec<SessionSummary> = project.sessions.drain(..).filter(|s| !fresh.contains(&s.session_id)).collect();
         let had_more = project.more.is_some() || !older.is_empty();
         project.sessions = list.items;
         if had_more && list.next_cursor.is_some() {
@@ -1056,24 +1000,10 @@ impl App {
         true
     }
 
-    /// A session's new summary from the machine. A session new to the list goes to the top of its project; false when
-    /// that project isn't in the list.
-    pub fn session_seen(&mut self, machine_id: &str, detail: SessionDetailV2) -> bool {
-        let Some(machine) = self.machine_mut(machine_id) else { return true };
-        if machine.session(&detail.session.id).is_none() {
-            let Some(project) = machine.projects.iter_mut().find(|p| p.summary.id == detail.session.project_id) else {
-                return false;
-            };
-            project.sessions.insert(0, detail.session.clone());
-        }
-        self.session_changed(machine_id, detail);
-        true
-    }
-
     pub fn session_removed(&mut self, machine_id: &str, project_id: &str, session_id: &str) {
         let Some(machine) = self.machine_mut(machine_id) else { return };
-        if let Some(project) = machine.projects.iter_mut().find(|p| p.summary.id == project_id) {
-            project.sessions.retain(|s| s.id != session_id);
+        if let Some(project) = machine.projects.iter_mut().find(|p| p.summary.project_id == project_id) {
+            project.sessions.retain(|s| s.session_id != session_id);
         }
         if self.current == machine_id && self.selected.as_deref() == Some(session_id) {
             self.close_session();

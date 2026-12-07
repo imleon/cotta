@@ -1,89 +1,68 @@
-//! A session's timeline as the app holds it: the turns loaded so far, kept current by the session's event stream
-//! (docs/next-generation/daemon-api.md §3.4.1).
-use cotta_protocol::{SessionEventV2, SessionStateV2, SessionTimelineV2, TimelineBlockV2, TurnV2};
+//! A session's timeline as the app holds it: the turns loaded so far and the session's running state, kept current by
+//! the session's event stream (docs/next-generation/daemon-api.md §3.4.1, §4.1). The daemon resumes the stream after
+//! the `seq` the page showed, so every event received applies.
+use cotta_protocol::sessions::SessionState;
+use cotta_protocol::timeline::{Block, BlockContent, TimelineEvent, TimelinePage, Turn, TurnMeta};
 use serde_json::Value;
 
-/// Decodes a turn, keeping it when one of its blocks is of a kind this app doesn't know (a newer daemon's): that block
-/// becomes `Unknown`.
-pub fn decode_turn(mut value: Value) -> Result<TurnV2, serde_json::Error> {
+/// Decodes a block, keeping it when it is of a kind this app doesn't know (a newer daemon's): it becomes `Unknown`.
+pub fn decode_block(value: Value) -> Block {
+    serde_json::from_value(value.clone()).unwrap_or_else(|_| Block {
+        id: value.get("id").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        timestamp_ms: value.get("timestampMs").and_then(Value::as_u64),
+        content: BlockContent::Unknown {
+            raw_type: value.get("kind").and_then(Value::as_str).unwrap_or("unknown").to_owned(),
+        },
+    })
+}
+
+fn take_blocks(value: &mut Value) -> Vec<Block> {
     let blocks = value
         .get_mut("blocks")
         .and_then(Value::as_array_mut)
         .map(std::mem::take)
         .unwrap_or_default();
-    if let Some(object) = value.as_object_mut() {
-        object.insert("blocks".into(), Value::Array(Vec::new()));
-    }
-    let mut turn: TurnV2 = serde_json::from_value(value)?;
-    turn.blocks = blocks.into_iter().map(decode_block).collect();
+    blocks.into_iter().map(decode_block).collect()
+}
+
+/// A turn, decoded leniently (see `decode_block`).
+pub fn decode_turn(mut value: Value) -> Result<Turn, serde_json::Error> {
+    let blocks = take_blocks(&mut value);
+    let mut turn: Turn = serde_json::from_value(value)?;
+    turn.blocks = blocks;
     Ok(turn)
 }
 
-fn decode_block(value: Value) -> TimelineBlockV2 {
-    serde_json::from_value(value.clone()).unwrap_or_else(|_| TimelineBlockV2::Unknown {
-        id: value.get("id").and_then(Value::as_str).unwrap_or_default().to_owned(),
-        raw_type: value.get("kind").and_then(Value::as_str).unwrap_or("unknown").to_owned(),
-        timestamp_ms: None,
-    })
-}
-
-fn decode_turns(value: &mut Value) -> Result<Vec<TurnV2>, serde_json::Error> {
+/// `GET …/timeline`, decoded leniently.
+pub fn decode_page(mut value: Value) -> Result<TimelinePage, serde_json::Error> {
     let turns = value
         .get_mut("turns")
         .and_then(Value::as_array_mut)
         .map(std::mem::take)
         .unwrap_or_default();
-    turns.into_iter().map(decode_turn).collect()
-}
-
-/// `GET …/timeline`, decoded leniently (see `decode_turn`).
-pub fn decode_timeline(mut value: Value) -> Result<SessionTimelineV2, serde_json::Error> {
-    let turns = decode_turns(&mut value)?;
-    if let Some(object) = value.as_object_mut() {
-        object.insert("turns".into(), Value::Array(Vec::new()));
-    }
-    let mut timeline: SessionTimelineV2 = serde_json::from_value(value)?;
-    timeline.turns = turns;
-    Ok(timeline)
+    let mut page: TimelinePage = serde_json::from_value(value)?;
+    page.turns = turns.into_iter().map(decode_turn).collect::<Result<_, _>>()?;
+    Ok(page)
 }
 
 /// One event of `GET …/events`, decoded leniently.
-pub fn decode_event(data: &str) -> Result<SessionEventV2, serde_json::Error> {
+pub fn decode_event(data: &str) -> Result<TimelineEvent, serde_json::Error> {
     let mut value: Value = serde_json::from_str(data)?;
-    if value.get("type").and_then(Value::as_str) == Some("turn")
-        && let Some(turn) = value.get_mut("turn").map(Value::take)
+    if value.get("type").and_then(Value::as_str) == Some("block")
+        && let Some(block) = value.get_mut("block").map(Value::take)
     {
-        let seq = value.get("seq").and_then(Value::as_i64).unwrap_or_default();
-        return Ok(SessionEventV2::Turn {
-            seq,
-            turn: decode_turn(turn)?,
+        let turn_id = value.get("turnId").and_then(Value::as_str).unwrap_or_default().to_owned();
+        return Ok(TimelineEvent::Block {
+            turn_id,
+            block: decode_block(block),
         });
     }
     serde_json::from_value(value)
 }
 
-pub fn block_id(block: &TimelineBlockV2) -> &str {
-    match block {
-        TimelineBlockV2::UserMessage { id, .. }
-        | TimelineBlockV2::LocalCommand { id, .. }
-        | TimelineBlockV2::AssistantText { id, .. }
-        | TimelineBlockV2::Thinking { id, .. }
-        | TimelineBlockV2::ToolCall { id, .. }
-        | TimelineBlockV2::AskUserQuestion { id, .. }
-        | TimelineBlockV2::TaskNotification { id, .. }
-        | TimelineBlockV2::PeerMessage { id, .. }
-        | TimelineBlockV2::SkillMeta { id, .. }
-        | TimelineBlockV2::Interrupt { id, .. }
-        | TimelineBlockV2::Error { id, .. }
-        | TimelineBlockV2::Unknown { id, .. } => id,
-    }
-}
-
 /// What an event changed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Change {
-    /// Nothing (an event already applied).
-    None,
     /// The turn at this index changed or arrived.
     Turn(usize),
     State,
@@ -94,137 +73,166 @@ pub enum Change {
 
 pub struct SessionTimeline {
     pub session_id: String,
-    /// The last event applied (or the one the loaded page agrees with).
-    pub seq: i64,
     /// Oldest first.
-    pub turns: Vec<TurnV2>,
-    pub state: SessionStateV2,
-    /// Where the next older page starts; none when the oldest turn is loaded.
+    pub turns: Vec<Turn>,
+    pub state: SessionState,
+    /// Where the next older page ends (`?before=`); none when the oldest turn is loaded.
     pub older: Option<String>,
 }
 
 impl SessionTimeline {
-    pub fn new(page: SessionTimelineV2) -> SessionTimeline {
+    pub fn new(session_id: String, page: TimelinePage, state: SessionState) -> SessionTimeline {
         SessionTimeline {
-            session_id: page.session_id,
-            seq: page.seq,
+            session_id,
             turns: page.turns,
-            state: page.state,
-            older: page.next_cursor,
+            state,
+            older: page.before,
         }
     }
 
     /// Adds an older page in front of the loaded turns.
-    pub fn prepend(&mut self, page: SessionTimelineV2) {
-        let known: std::collections::HashSet<&str> = self.turns.iter().map(|t| t.turn_id.as_str()).collect();
-        let mut older: Vec<TurnV2> = page.turns.into_iter().filter(|t| !known.contains(t.turn_id.as_str())).collect();
+    pub fn prepend(&mut self, page: TimelinePage) {
+        let known: std::collections::HashSet<&str> = self.turns.iter().map(|t| t.meta.turn_id.as_str()).collect();
+        let mut older: Vec<Turn> = page
+            .turns
+            .into_iter()
+            .filter(|t| !known.contains(t.meta.turn_id.as_str()))
+            .collect();
         older.append(&mut self.turns);
         self.turns = older;
-        self.older = page.next_cursor;
+        self.older = page.before;
     }
 
-    pub fn apply(&mut self, event: SessionEventV2) -> Change {
-        let seq = match &event {
-            SessionEventV2::Turn { seq, .. }
-            | SessionEventV2::BlockDelta { seq, .. }
-            | SessionEventV2::State { seq, .. }
-            | SessionEventV2::Reset { seq } => *seq,
-        };
-        if seq <= self.seq {
-            return Change::None;
+    fn turn_index(&mut self, turn_id: &str) -> usize {
+        match self.turns.iter().position(|t| t.meta.turn_id == turn_id) {
+            Some(index) => index,
+            None => {
+                self.turns.push(Turn {
+                    meta: TurnMeta {
+                        turn_id: turn_id.to_owned(),
+                        ..TurnMeta::default()
+                    },
+                    blocks: Vec::new(),
+                });
+                self.turns.len() - 1
+            }
         }
-        self.seq = seq;
+    }
+
+    pub fn apply(&mut self, event: TimelineEvent) -> Change {
         match event {
-            SessionEventV2::Turn { turn, .. } => match self.turns.iter().position(|t| t.turn_id == turn.turn_id) {
-                Some(index) => {
-                    self.turns[index] = turn;
-                    Change::Turn(index)
+            TimelineEvent::TurnMeta { turn } => {
+                let index = self.turn_index(&turn.turn_id);
+                self.turns[index].meta = turn;
+                Change::Turn(index)
+            }
+            TimelineEvent::Block { turn_id, block } => {
+                let index = self.turn_index(&turn_id);
+                let blocks = &mut self.turns[index].blocks;
+                match blocks.iter_mut().find(|b| b.id == block.id) {
+                    Some(known) => *known = block,
+                    None => blocks.push(block),
                 }
-                None => {
-                    self.turns.push(turn);
-                    Change::Turn(self.turns.len() - 1)
-                }
-            },
-            SessionEventV2::BlockDelta {
-                turn_id,
-                block_id: id,
-                append,
-                ..
-            } => {
-                let Some(index) = self.turns.iter().position(|t| t.turn_id == turn_id) else {
+                Change::Turn(index)
+            }
+            TimelineEvent::BlockDelta { turn_id, block_id, append } => {
+                let Some(index) = self.turns.iter().position(|t| t.meta.turn_id == turn_id) else {
                     return Change::Reload;
                 };
-                let Some(block) = self.turns[index].blocks.iter_mut().find(|b| block_id(b) == id) else {
+                let Some(block) = self.turns[index].blocks.iter_mut().find(|b| b.id == block_id) else {
                     return Change::Reload;
                 };
-                match block {
-                    TimelineBlockV2::AssistantText { text, .. } => text.push_str(&append),
-                    TimelineBlockV2::Thinking { text, .. } => text.get_or_insert_with(String::new).push_str(&append),
+                match &mut block.content {
+                    BlockContent::AssistantText { text, .. } => text.push_str(&append),
+                    BlockContent::Thinking { text, .. } => text.get_or_insert_with(String::new).push_str(&append),
                     _ => return Change::Reload,
                 }
                 Change::Turn(index)
             }
-            SessionEventV2::State { state, .. } => {
+            TimelineEvent::State { state } => {
                 self.state = state;
                 Change::State
             }
-            SessionEventV2::Reset { .. } => Change::Reload,
+            TimelineEvent::Reset => Change::Reload,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use cotta_protocol::sessions::SessionPhase;
     use serde_json::json;
 
     use super::*;
 
-    fn page() -> SessionTimelineV2 {
-        decode_timeline(json!({
-            "sessionId": "s", "seq": 10,
-            "turns": [{ "turnId": "t1", "status": "running", "pendingApprovals": [], "subagentCount": 0, "blocks": [
-                { "kind": "user_message", "id": "t1:user", "text": "hi" },
+    fn timeline() -> SessionTimeline {
+        let page = decode_page(json!({
+            "seq": "e-10", "before": "t0",
+            "turns": [{ "turnId": "t1", "status": "running", "blocks": [
+                { "kind": "user_message", "id": "t1:0", "text": "hi" },
                 { "kind": "assistant_text", "id": "m:0", "text": "Hel", "streaming": true },
                 { "kind": "hologram", "id": "x" }
-            ] }],
-            "state": { "owner": null, "phase": "busy", "activeTurnId": "t1", "pendingApprovals": [], "contextUsage": null,
-                       "turnOptions": { "permissionMode": null, "model": null, "effort": null } }
+            ] }]
         }))
-        .unwrap()
+        .unwrap();
+        SessionTimeline::new("s".into(), page, SessionState::default())
+    }
+
+    fn event(value: serde_json::Value) -> TimelineEvent {
+        decode_event(&value.to_string()).unwrap()
     }
 
     #[test]
     fn keeps_blocks_it_does_not_know() {
-        let page = page();
-        assert!(matches!(&page.turns[0].blocks[2], TimelineBlockV2::Unknown { id, raw_type, .. } if id == "x" && raw_type == "hologram"));
+        let timeline = timeline();
+        assert_eq!(timeline.older.as_deref(), Some("t0"));
+        let block = &timeline.turns[0].blocks[2];
+        assert!(matches!(&block.content, BlockContent::Unknown { raw_type } if raw_type == "hologram") && block.id == "x");
+        let unknown = event(json!({ "type": "block", "turnId": "t1", "block": { "kind": "hologram", "id": "y" } }));
+        assert!(matches!(
+            unknown,
+            TimelineEvent::Block {
+                block: Block {
+                    content: BlockContent::Unknown { .. },
+                    ..
+                },
+                ..
+            }
+        ));
     }
 
     #[test]
-    fn applies_deltas_in_order_and_skips_old_events() {
-        let mut timeline = SessionTimeline::new(page());
-        let delta = |seq| {
-            decode_event(&json!({ "type": "block_delta", "seq": seq, "turnId": "t1", "blockId": "m:0", "append": "lo" }).to_string())
-                .unwrap()
-        };
-        assert_eq!(timeline.apply(delta(9)), Change::None);
-        assert_eq!(timeline.apply(delta(11)), Change::Turn(0));
-        assert!(matches!(&timeline.turns[0].blocks[1], TimelineBlockV2::AssistantText { text, .. } if text == "Hello"));
-        let missing =
-            decode_event(&json!({ "type": "block_delta", "seq": 12, "turnId": "t1", "blockId": "nope", "append": "!" }).to_string())
-                .unwrap();
-        assert_eq!(timeline.apply(missing), Change::Reload);
-        let reset = decode_event(&json!({ "type": "reset", "seq": 13 }).to_string()).unwrap();
-        assert_eq!(timeline.apply(reset), Change::Reload);
+    fn applies_deltas_blocks_and_state() {
+        let mut timeline = timeline();
+        let delta = |block: &str| event(json!({ "type": "block_delta", "turnId": "t1", "blockId": block, "append": "lo" }));
+        assert_eq!(timeline.apply(delta("m:0")), Change::Turn(0));
+        assert!(matches!(&timeline.turns[0].blocks[1].content, BlockContent::AssistantText { text, .. } if text == "Hello"));
+        assert_eq!(timeline.apply(delta("nope")), Change::Reload);
+
+        // The landed block replaces the streamed one.
+        let landed =
+            event(json!({ "type": "block", "turnId": "t1", "block": { "kind": "assistant_text", "id": "m:0", "text": "Hello!" } }));
+        assert_eq!(timeline.apply(landed), Change::Turn(0));
+        assert_eq!(timeline.turns[0].blocks.len(), 3);
+        let state = event(
+            json!({ "type": "state", "state": { "owner": "cotta", "phase": "busy", "activeTurnId": "t1",
+            "pendingApprovals": [], "backgroundTasks": [], "contextUsage": null, "turnOptions": {} } }),
+        );
+        assert_eq!(timeline.apply(state), Change::State);
+        assert_eq!(timeline.state.phase, SessionPhase::Busy);
+        assert_eq!(timeline.apply(event(json!({ "type": "reset" }))), Change::Reload);
     }
 
     #[test]
-    fn replaces_or_appends_turns() {
-        let mut timeline = SessionTimeline::new(page());
-        let turn = |id: &str, seq| {
-            decode_event(&json!({ "type": "turn", "seq": seq, "turn": { "turnId": id, "status": "settled", "pendingApprovals": [], "subagentCount": 0, "blocks": [] } }).to_string()).unwrap()
-        };
-        assert_eq!(timeline.apply(turn("t1", 11)), Change::Turn(0));
-        assert_eq!(timeline.apply(turn("t2", 12)), Change::Turn(1));
-        assert_eq!(timeline.turns.len(), 2);
+    fn a_new_turn_comes_by_its_meta_and_blocks() {
+        let mut timeline = timeline();
+        let meta = event(json!({ "type": "turn_meta", "turn": { "turnId": "t1", "status": "settled" } }));
+        assert_eq!(timeline.apply(meta), Change::Turn(0));
+        assert_eq!(timeline.turns[0].blocks.len(), 3, "meta keeps the blocks");
+        let meta = event(json!({ "type": "turn_meta", "turn": { "turnId": "t2", "status": "running" } }));
+        assert_eq!(timeline.apply(meta), Change::Turn(1));
+        let block = event(json!({ "type": "block", "turnId": "t2", "block": { "kind": "user_message", "id": "t2:0", "text": "again" } }));
+        assert_eq!(timeline.apply(block), Change::Turn(1));
+        assert_eq!(timeline.turns[1].blocks.len(), 1);
     }
 }

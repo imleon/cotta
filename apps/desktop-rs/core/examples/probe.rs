@@ -3,11 +3,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use cotta_core::api::sessions::{PermissionChoice, PermissionDecision, QuestionAnswer};
 use cotta_core::cli::DaemonCli;
 use cotta_core::identity::{ClientIdentity, default_store};
 use cotta_core::machine::{MachineOptions, spawn_machine};
 use cotta_core::state::{Incompatible, MachineState, Setup};
-use cotta_core::timeline::{SessionTimeline, decode_event, decode_timeline};
+use cotta_core::timeline::{SessionTimeline, decode_event};
 use futures_util::StreamExt;
 
 fn main() {
@@ -56,24 +57,30 @@ fn main() {
         };
         // PROBE_SESSION=<id>: print that session's state; with PROBE_DENY=1, deny what it waits on.
         if let Ok(id) = std::env::var("PROBE_SESSION") {
-            let detail: serde_json::Value = client.get(&format!("/api/v2/sessions/{id}")).await.unwrap();
-            println!("{}", serde_json::to_string_pretty(&detail["state"]).unwrap());
+            let state = client.session(&id).await.unwrap();
+            println!("{state:#?}");
             // PROBE_SEND=<text>: send it as the session's next turn.
             if let Ok(text) = std::env::var("PROBE_SEND") {
                 println!("send {:?}", client.send_turn(&id, &text, None).await);
                 return;
             }
             if std::env::var("PROBE_DENY").is_ok() {
-                for request in detail["state"]["pendingApprovals"].as_array().into_iter().flatten() {
-                    let request_id = request["requestId"].as_str().unwrap();
-                    let answer = if request["toolName"] == "AskUserQuestion" {
-                        let body = serde_json::json!({ "behavior": "cancelled", "toolUseID": request["toolUseID"] });
-                        client.answer_question(&id, request_id, body).await
+                for request in &state.pending_approvals {
+                    let answer = if request.tool_name == "AskUserQuestion" {
+                        let decline = QuestionAnswer {
+                            tool_use_id: request.tool_use_id.clone(),
+                            answers: None,
+                            annotations: None,
+                        };
+                        client.answer_question(&id, &request.request_id, &decline).await
                     } else {
-                        let body = serde_json::json!({ "decision": "deny", "message": "test only" });
-                        client.answer_permission(&id, request_id, body).await
+                        let deny = PermissionDecision {
+                            decision: PermissionChoice::Deny,
+                            message: Some("test only".into()),
+                        };
+                        client.answer_permission(&id, &request.request_id, &deny).await
                     };
-                    println!("deny {request_id}: {answer:?}");
+                    println!("deny {}: {answer:?}", request.request_id);
                 }
             }
             return;
@@ -83,31 +90,27 @@ fn main() {
         let projects = client.projects(None).await.unwrap();
         println!("{} projects", projects.items.len());
         for project in projects.items.iter().take(5) {
-            let sessions = client.sessions(&project.id, 3, None).await.unwrap();
+            let sessions = client.sessions(&project.project_id, 3, None).await.unwrap();
             println!("  {} ({} sessions shown)", project.name, sessions.items.len());
         }
         let Some(project) = projects.items.first() else { return };
-        let sessions = client.sessions(&project.id, 1, None).await.unwrap();
+        let sessions = client.sessions(&project.project_id, 1, None).await.unwrap();
         let Some(session) = sessions.items.first() else { return };
-        let raw: serde_json::Value = client
-            .get(&format!("/api/v2/sessions/{}/timeline?limit=30", session.id))
-            .await
-            .unwrap();
-        let mut timeline = SessionTimeline::new(decode_timeline(raw).unwrap());
+        let id = &session.session_id;
+        let page = client.timeline(id, None).await.unwrap();
+        let seq = page.seq.clone();
+        let mut timeline = SessionTimeline::new(id.clone(), page, client.session(id).await.unwrap());
         let blocks: usize = timeline.turns.iter().map(|t| t.blocks.len()).sum();
         println!(
-            "session {} — {} turns, {} blocks, seq {}, phase {:?}, older page: {}",
+            "session {:?} — {} turns, {} blocks, seq {}, phase {:?}, older page: {}",
             session.title,
             timeline.turns.len(),
             blocks,
-            timeline.seq,
+            seq,
             timeline.state.phase,
             timeline.older.is_some()
         );
-        let mut events = client
-            .events(&format!("/api/v2/sessions/{}/events", session.id), Some(timeline.seq.to_string()))
-            .await
-            .unwrap();
+        let mut events = client.events(&format!("/api/v2/sessions/{id}/events"), Some(seq)).await.unwrap();
         let read = tokio::time::timeout(Duration::from_secs(3), async {
             while let Some(event) = events.next().await {
                 let event = event.unwrap();

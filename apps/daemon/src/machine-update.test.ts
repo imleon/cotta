@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { createMachineUpdater, detachedSpawn, runsAsService, updateLogPath, updateRequestSchema, updateScript } from './machine-update.js'
+import { cloudUpdateHandler, createMachineUpdater, detachedSpawn, runsAsService, updateLogPath, updateRequestSchema, updateScript } from './machine-update.js'
 
 function app(options: { installRoot?: string; service?: boolean; now?: () => number } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'cotta-update-'))
@@ -60,6 +60,23 @@ describe('updating a machine', () => {
     } finally {
       if (previous !== undefined) process.env.COTTA_INSTALL_ROOT = previous
     }
+  })
+
+  it('carries out each update the account asks for once, and only to a newer release', () => {
+    const { started, updater } = app({ installRoot: '/x' })
+    const logged: string[] = []
+    const handle = cloudUpdateHandler(updater, '0.2.0', (message) => void logged.push(message))
+    handle({ version: '0.1.9', requestedAtMs: 1 })
+    handle({ version: '0.2.0', requestedAtMs: 2 })
+    handle({ version: 'latest', requestedAtMs: 3 })
+    expect(started).toHaveLength(0)
+    handle({ version: '0.2.1', requestedAtMs: 4 })
+    // Each heartbeat reply repeats the request until the machine runs it: started once.
+    handle({ version: '0.2.1', requestedAtMs: 4 })
+    expect(started).toHaveLength(1)
+    expect(started[0]?.script).toContain('--version 0.2.1')
+    expect(logged).toEqual(['Updating to 0.2.1, as the account asked.'])
+    expect(updater.installed()).toBe(true)
   })
 
   it("shows the last update's log", () => {

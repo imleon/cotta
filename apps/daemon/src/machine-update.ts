@@ -1,16 +1,18 @@
 import { spawn } from 'node:child_process'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { compareVersions, RELEASE_VERSION_PATTERN } from '@cotta/shared/cloud-protocol'
 import { z } from 'zod'
 import { cottaHome } from './cotta-home.js'
 
 /**
  * Updating this machine from a client (stage 4): an app of the account asks for a release version, and the daemon runs the
  * same install.sh a user would, detached, so it outlives the restart it ends with. It adds no power such an app
- * lacks (it can already run any command through Claude Code), and only installs official GitHub releases.
+ * lacks (it can already run any command through Claude Code), and only installs official GitHub releases. The account can
+ * ask too, from the cloud's web page: the request comes with a heartbeat reply (see cloudUpdateHandler).
  */
 
-export const RELEASE_VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/
+export { RELEASE_VERSION_PATTERN }
 export const updateRequestSchema = z.strictObject({ version: z.string().regex(RELEASE_VERSION_PATTERN) })
 
 export function updateLogPath(home = cottaHome()): string {
@@ -76,12 +78,14 @@ export function createMachineUpdater(options: { installRoot?: string; home?: str
   // (up to the limit): a second click or another App must not start a second installer over the first.
   let startedAtMs: number | null = null
   const inProgress = () => startedAtMs !== null && now() - startedAtMs < UPDATE_IN_PROGRESS_MS
+  const installRoot = () => options.installRoot ?? process.env.COTTA_INSTALL_ROOT
   return {
     inProgress,
+    /** Whether this is an installed build, which can update itself (a source checkout cannot). */
+    installed: () => Boolean(installRoot()),
     /** Starts the update to `version`, or says why not (`not_an_installed_build`, `update_in_progress`). */
     start(version: string): { ok: true } | { ok: false; error: 'not_an_installed_build' | 'update_in_progress' } {
-      const installRoot = options.installRoot ?? process.env.COTTA_INSTALL_ROOT
-      if (!installRoot) return { ok: false, error: 'not_an_installed_build' }
+      if (!installRoot()) return { ok: false, error: 'not_an_installed_build' }
       if (inProgress()) return { ok: false, error: 'update_in_progress' }
       startedAtMs = now()
       mkdirSync(home, { recursive: true, mode: 0o700 })
@@ -94,5 +98,21 @@ export function createMachineUpdater(options: { installRoot?: string; home?: str
       const file = updateLogPath(home)
       return existsSync(file) ? readFileSync(file, 'utf8').split('\n').slice(-30).join('\n') : null
     },
+  }
+}
+
+/**
+ * Carries out the updates the account asks for in heartbeat replies. The cloud names only a version: this machine
+ * installs it from the official releases, only when it is newer than `currentVersion`, and each request once (a reply
+ * repeats it until the machine runs that version; one that failed is not retried until the account asks again).
+ */
+export function cloudUpdateHandler(updater: Pick<MachineUpdater, 'start'>, currentVersion: string, log: (message: string) => void = console.log) {
+  const handled = new Set<number>()
+  return (request: { version: string; requestedAtMs: number }): void => {
+    if (handled.has(request.requestedAtMs)) return
+    handled.add(request.requestedAtMs)
+    if (!RELEASE_VERSION_PATTERN.test(request.version) || compareVersions(currentVersion, request.version) >= 0) return
+    const started = updater.start(request.version)
+    log(started.ok ? `Updating to ${request.version}, as the account asked.` : `Could not update to ${request.version} as the account asked (${started.error}).`)
   }
 }

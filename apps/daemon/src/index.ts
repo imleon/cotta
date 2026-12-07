@@ -14,7 +14,7 @@ import { DirectListener, directGuard, loadOrCreateDirectCertificate } from './di
 import { loadEnvironmentAtStart } from './environment.js'
 import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notifier.js'
 import { LiveTurnManager } from './live-turn-manager.js'
-import { createMachineUpdater, runsAsService } from './machine-update.js'
+import { createMachineUpdater, type MachineUpdater, runsAsService } from './machine-update.js'
 import { defaultModelCatalogProvider, type ModelCatalogProvider } from './model-catalog.js'
 import type { RequestLedger } from './request-ledger.js'
 import type {
@@ -66,6 +66,8 @@ type CreateAppOptions = {
   claudeCli?: ClaudeCliReadiness
   /** The challenge and session routes for the account's apps; absent in tests that do not exercise access. */
   clientAuthenticator?: ClientAuthenticator
+  /** Shared with the cloud heartbeat, which starts the updates the account asks for; a fresh one when absent. */
+  updater?: MachineUpdater
 }
 
 type CreateAppInput =
@@ -115,7 +117,7 @@ export function createApp(input: CreateAppInput): Hono {
     return c.json({ error: 'internal_server_error', requestId }, 500)
   })
   input.clientAuthenticator?.registerRoutes(app)
-  const updater = createMachineUpdater()
+  const updater = input.updater ?? createMachineUpdater()
   if (input.terminalRegistry) registerTerminalRoutes(app, { registry: input.terminalRegistry, trustedClient: auth.trustedClient })
   const projectRoutesInput = {
     claudeCodeApi,

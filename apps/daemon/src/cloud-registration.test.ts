@@ -174,6 +174,23 @@ describe('cloud heartbeat', () => {
     expect(removals).toEqual([{ interface: 'tailscale0', requestedAtMs: 9 }])
   })
 
+  it('says whether it can update itself, and hands on the update the account asks for', async () => {
+    const { identity } = await identityFixture()
+    const record = { machineId: 'm_1', cloudUrl: 'http://cloud.test', registeredAtMs: 0 }
+    const bodies: Record<string, unknown>[] = []
+    const requested: unknown[] = []
+    const cloud = (async (_url: string, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+      return Response.json({ ok: true, serverTimeMs: 1, update: { version: '0.2.1', requestedAtMs: 9 } })
+    }) as unknown as typeof fetch
+
+    expect(await sendHeartbeat({ identity, record, version: '0.2.0', updates: { updatable: () => true, request: (update) => void requested.push(update) }, fetch: cloud })).toBe(200)
+    expect(bodies[0]).toMatchObject({ updatable: true })
+    expect(requested).toEqual([{ version: '0.2.1', requestedAtMs: 9 }])
+    expect(await sendHeartbeat({ identity, record, version: '0.2.0', fetch: cloud })).toBe(200)
+    expect(bodies[1]).toMatchObject({ updatable: false })
+  })
+
   it('starts once registered and logs only transitions between reachable and unreachable', async () => {
     const { identity } = await identityFixture()
     let record: { machineId: string; cloudUrl: string; registeredAtMs: number } | null = null

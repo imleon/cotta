@@ -237,9 +237,14 @@
         return merged
       }
 
+      /** A machine is updating: the page reloads its data until it is done, so the result shows without a refresh. */
+      let updating = false
+      let reloadTimer = null
+
       async function load() {
         const [{ machines, latestVersion }, { apps }] = await Promise.all([getJson('/v1/machines'), getJson('/v1/auth/apps')])
         const data = { machines, latestVersion, apps: mergeApps(apps) }
+        updating = machines.some((machine) => machine.update?.state === 'pending')
         renderNavMachines(data.machines)
         return data
       }
@@ -399,6 +404,40 @@
         )
       }
 
+      /**
+       * The update state of a machine, with an Update button when the cloud can ask it to: null when it is up to date.
+       * The cloud only names the version; the machine installs it from GitHub itself.
+       */
+      function updateRow(machine, latestVersion, className) {
+        const update = machine.update
+        if (update?.state === 'pending') return element('div', { className }, element('span', { className: 'badge accent', textContent: `Updating to ${update.version}…` }))
+        if (!machine.updateAvailable) return null
+        const stalled = update?.state === 'stalled'
+        return element(
+          'div',
+          { className },
+          stalled
+            ? element('span', { className: 'badge warn', title: 'See ~/.cotta/update.log on the machine.', textContent: `Update to ${update.version} did not finish` })
+            : element('span', { className: 'badge accent', textContent: `${latestVersion} available` }),
+          machine.updatable && machine.online ? action(stalled ? 'Try again' : 'Update', () => updateMachine(machine)) : null,
+        )
+      }
+
+      async function updateMachine(machine) {
+        const response = await json('POST', `/v1/machines/${encodeURIComponent(machine.machineId)}/update`)
+        if (!response.ok) {
+          const { error } = await response.json().catch(() => ({}))
+          const reasons = {
+            machine_offline: 'The machine is offline.',
+            not_updatable: 'This Cotta cannot update itself from here.',
+            up_to_date: 'It already runs the newest release.',
+            latest_version_unknown: 'The newest release could not be found on GitHub; try again later.',
+          }
+          alert(reasons[error] ?? `Could not ask for the update (${response.status}).`)
+        }
+        await route()
+      }
+
       function machineNode(machine, latestVersion) {
         return element(
           'a',
@@ -406,7 +445,7 @@
           element('div', { className: 'title' }, dot(machine.online), machineLabel(machine)),
           element('div', { className: 'meta' }, machineLine(machine)),
           addressesLine(machine),
-          machine.updateAvailable ? element('div', { className: 'foot' }, element('span', { className: 'badge accent', textContent: `${latestVersion} available` })) : null,
+          updateRow(machine, latestVersion, 'foot'),
         )
       }
 
@@ -555,10 +594,16 @@
           ),
           element('div', { className: 'row' }, action('Rename', () => rename(machine))),
         )
-        const update = machine.updateAvailable
+        const updateState = updateRow(machine, latestVersion, 'row')
+        const update = updateState
           ? section(
-              element('div', { className: 'row' }, element('span', { className: 'badge accent', textContent: `${latestVersion} available` })),
-              element('p', { className: 'muted small', textContent: 'Update it from Cotta Desktop (Settings, this machine). The cloud never updates a machine itself.' }),
+              updateState,
+              element('p', {
+                className: 'muted small',
+                textContent: machine.updatable
+                  ? 'Updating installs the release from GitHub on the machine and restarts Cotta there; running sessions carry on.'
+                  : 'This Cotta cannot update itself from here (an older version, or not an installed build). Update it from Cotta Desktop, or run install.sh on it again.',
+              }),
             )
           : null
         const overview = section(
@@ -704,10 +749,12 @@
           return
         }
         markNav()
+        clearTimeout(reloadTimer)
         try {
           if (sectionName === 'account') await renderAccount(account.githubLogin)
           else if (id) await renderMachine(decodeURIComponent(id))
           else await renderMachines()
+          if (updating && sectionName !== 'account') reloadTimer = setTimeout(route, 15000)
         } catch (error) {
           if (error instanceof SignedOut) return start()
           show(section(element('p', { className: 'error', textContent: `Something went wrong: ${error.message}` }), action('Retry', route, '')))

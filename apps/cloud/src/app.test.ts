@@ -4,6 +4,7 @@ import {
   accessGrantMessage,
   accessGrantPayloadSchema,
   MACHINE_HEARTBEAT_SIGNATURE_HEADER,
+  MACHINE_UPDATE_WINDOW_MS,
   machineHeartbeatMessage,
   machineRegistrationMessage,
   splitAccessGrant,
@@ -166,6 +167,8 @@ describe('machine registration', () => {
         addresses: [],
         directInterface: null,
         updateAvailable: false,
+        updatable: false,
+        update: null,
       },
     ])
   })
@@ -402,6 +405,39 @@ describe('heartbeat and directory', () => {
     expect((await list()).machines[0]?.updateAvailable).toBe(false)
     latest = null
     expect(await list()).toMatchObject({ latestVersion: null, machines: [{ updateAvailable: false }] })
+  })
+
+  it('asks an updatable machine to update to the newest release at its heartbeats, until it runs it or the request stalls', async () => {
+    const { context, cookie, heartbeat, machineId } = await registeredMachine(async () => '0.2.1')
+    const beat = async (extra: Record<string, unknown> = {}) =>
+      (await (await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'darwin', updatable: true, ...extra }))).json()) as { update?: unknown }
+    const ask = () => context.app.request(`https://cloud.test/v1/machines/${machineId}/update`, { method: 'POST', headers: { Cookie: cookie, 'Content-Type': 'application/json' } })
+    const listed = async () =>
+      ((await (await context.app.request('https://cloud.test/v1/machines', { headers: { Cookie: cookie } })).json()) as { machines: Array<{ updatable: boolean; update: unknown }> }).machines[0]
+
+    // Offline, or a daemon that can't update itself: refused.
+    expect((await ask()).status).toBe(409)
+    expect(await beat({ updatable: false })).not.toHaveProperty('update')
+    expect(await (await ask()).json()).toEqual({ error: 'not_updatable' })
+
+    expect(await beat()).not.toHaveProperty('update')
+    expect(await listed()).toMatchObject({ updatable: true, update: null })
+    expect(await (await ask()).json()).toEqual({ ok: true, version: '0.2.1' })
+    const requestedAtMs = context.now()
+    expect((await beat()).update).toEqual({ version: '0.2.1', requestedAtMs })
+    expect(await listed()).toMatchObject({ update: { version: '0.2.1', state: 'pending' } })
+
+    // Past the window it is no longer sent, and shows as stalled until asked again.
+    context.advance(MACHINE_UPDATE_WINDOW_MS)
+    expect(await beat()).not.toHaveProperty('update')
+    expect(await listed()).toMatchObject({ update: { state: 'stalled' } })
+    expect((await ask()).status).toBe(200)
+    expect((await beat()).update).toMatchObject({ version: '0.2.1' })
+
+    // Running it: done, and forgotten.
+    expect(await beat({ version: '0.2.1' })).not.toHaveProperty('update')
+    expect(await listed()).toMatchObject({ update: null })
+    expect(await (await ask()).json()).toEqual({ error: 'up_to_date' })
   })
 
   it('lets the owner remove a machine, after which its heartbeats are refused', async () => {

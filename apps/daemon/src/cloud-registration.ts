@@ -196,6 +196,8 @@ export type DirectAddress = { url: string; certificateFingerprint: string; inter
 
 /** Interfaces the account asked this machine to stop listening on (see DirectListener.removeListeners). */
 export type ListenerRemovals = (requests: ReadonlyArray<{ interface: string; requestedAtMs: number }>) => void
+/** Updates the account asks this machine for: whether it can (reported in heartbeats), and who carries them out. */
+export type CloudUpdates = { updatable: () => boolean; request: (update: { version: string; requestedAtMs: number }) => void }
 
 /** One signed heartbeat. Returns the HTTP status (0 when the cloud could not be reached). */
 export async function sendHeartbeat(input: {
@@ -204,6 +206,7 @@ export async function sendHeartbeat(input: {
   version: string
   addresses?: () => DirectAddress[]
   removeListeners?: ListenerRemovals
+  updates?: CloudUpdates
   fetch?: typeof fetch
   now?: () => number
   /** Where the machine record lives (tests). */
@@ -217,6 +220,7 @@ export async function sendHeartbeat(input: {
     platform: machinePlatform(),
     user: machineUser(),
     name: machineHostname(),
+    updatable: input.updates?.updatable() ?? false,
     ...(addresses.length ? { addresses } : {}),
   }
   return postHeartbeat(input, body)
@@ -226,7 +230,7 @@ export async function sendHeartbeat(input: {
  * Keeps the machine record in step with what the cloud says: the account and its trust in a reply, and a machine the
  * cloud no longer knows (removed from the account) loses its registration, so no app of that account gets in.
  */
-function applyHeartbeatReply(record: MachineRecord, status: number, reply: unknown, dir?: string, removeListeners?: ListenerRemovals): void {
+function applyHeartbeatReply(record: MachineRecord, status: number, reply: unknown, dir?: string, removeListeners?: ListenerRemovals, updates?: CloudUpdates): void {
   if (status === 404) {
     if ((reply as { error?: unknown } | null)?.error !== 'machine_not_registered') return
     // Only the registration the heartbeat was for: a newer one (registered again meanwhile) stays.
@@ -236,6 +240,7 @@ function applyHeartbeatReply(record: MachineRecord, status: number, reply: unkno
   if (status !== 200) return
   const parsed = machineHeartbeatResponseSchema.safeParse(reply)
   if (parsed.success && parsed.data.removeListeners?.length) removeListeners?.(parsed.data.removeListeners)
+  if (parsed.success && parsed.data.update) updates?.request(parsed.data.update)
   if (!parsed.success || !parsed.data.accountId || !parsed.data.grantKeys) return
   const next: MachineRecord = { ...record, accountId: parsed.data.accountId, grantKeys: parsed.data.grantKeys, grantRevocations: parsed.data.grantRevocations ?? [] }
   if (JSON.stringify(next) === JSON.stringify(record)) return
@@ -244,7 +249,7 @@ function applyHeartbeatReply(record: MachineRecord, status: number, reply: unkno
 }
 
 async function postHeartbeat(
-  input: { identity: MachineIdentity; record: MachineRecord; removeListeners?: ListenerRemovals; fetch?: typeof fetch; dir?: string },
+  input: { identity: MachineIdentity; record: MachineRecord; removeListeners?: ListenerRemovals; updates?: CloudUpdates; fetch?: typeof fetch; dir?: string },
   body: MachineHeartbeatRequest,
 ): Promise<number> {
   const text = JSON.stringify(body)
@@ -256,7 +261,7 @@ async function postHeartbeat(
       body: text,
       signal: AbortSignal.timeout(10_000),
     })
-    applyHeartbeatReply(input.record, response.status, await response.json().catch(() => null), input.dir, input.removeListeners)
+    applyHeartbeatReply(input.record, response.status, await response.json().catch(() => null), input.dir, input.removeListeners, input.updates)
     return response.status
   } catch {
     return 0
@@ -275,6 +280,7 @@ export function startCloudHeartbeat(input: {
   version: string
   addresses?: () => DirectAddress[]
   removeListeners?: ListenerRemovals
+  updates?: CloudUpdates
   fetch?: typeof fetch
   intervalMs?: number
   log?: (message: string) => void

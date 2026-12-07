@@ -14,6 +14,7 @@ import {
   isLoopbackCallback,
   MACHINE_HEARTBEAT_SIGNATURE_HEADER,
   MACHINE_ONLINE_WINDOW_MS,
+  MACHINE_UPDATE_WINDOW_MS,
   MAX_GRANT_REVOCATIONS,
   type MachineAddress,
   machineAddressSchema,
@@ -22,6 +23,7 @@ import {
   machineRegistrationMessage,
   machineRegistrationRequestSchema,
   machineRenameRequestSchema,
+  RELEASE_VERSION_PATTERN,
 } from '@cotta/shared/cloud-protocol'
 import { type Context, Hono, type Next } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
@@ -242,6 +244,23 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       else await db.prepare('DELETE FROM machine_listener_removals WHERE machine_id = ? AND interface = ?').bind(machineId, removal.interface).run()
     }
     return pending
+  }
+
+  /**
+   * The update to send a machine running `version`: the one the account asked for, until the machine runs it (then it is
+   * forgotten) or the request is older than the window (then it stays, as stalled, until asked again).
+   */
+  async function pendingUpdate(machineId: string, version: string, current: number): Promise<{ version: string; requestedAtMs: number } | null> {
+    const row = await db
+      .prepare('SELECT update_version, update_requested_at_ms FROM machines WHERE machine_id = ?')
+      .bind(machineId)
+      .first<{ update_version: string | null; update_requested_at_ms: number | null }>()
+    if (!row?.update_version || row.update_requested_at_ms === null) return null
+    if (compareVersions(version, row.update_version) >= 0) {
+      await db.prepare('UPDATE machines SET update_version = NULL, update_requested_at_ms = NULL WHERE machine_id = ?').bind(machineId).run()
+      return null
+    }
+    return current - row.update_requested_at_ms < MACHINE_UPDATE_WINDOW_MS ? { version: row.update_version, requestedAtMs: row.update_requested_at_ms } : null
   }
 
   app.onError((error, c) => {
@@ -633,7 +652,7 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     // A daemon that doesn't name its user keeps the one known.
     await db
       .prepare(
-        'UPDATE machines SET last_seen_at_ms = ?, version = ?, platform = ?, os_user = COALESCE(?, os_user), name = CASE WHEN renamed = 1 THEN name ELSE COALESCE(?, name) END, addresses_json = ?, direct_interface = ? WHERE machine_id = ?',
+        'UPDATE machines SET last_seen_at_ms = ?, version = ?, platform = ?, os_user = COALESCE(?, os_user), name = CASE WHEN renamed = 1 THEN name ELSE COALESCE(?, name) END, updatable = ?, addresses_json = ?, direct_interface = ? WHERE machine_id = ?',
       )
       .bind(
         current,
@@ -641,6 +660,7 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
         parsed.data.platform,
         parsed.data.user ?? null,
         parsed.data.name ?? null,
+        parsed.data.updatable ? 1 : 0,
         addresses.length ? JSON.stringify(addresses) : null,
         parsed.data.addresses?.length ? (parsed.data.directInterface ?? null) : null,
         machineId,
@@ -648,7 +668,8 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       .run()
     const trust = await machineTrust(machine.account_id)
     const removeListeners = await pendingListenerRemovals(machineId, addresses)
-    return c.json({ ok: true, serverTimeMs: current, ...trust, ...(removeListeners.length ? { removeListeners } : {}) })
+    const update = await pendingUpdate(machineId, parsed.data.version, current)
+    return c.json({ ok: true, serverTimeMs: current, ...trust, ...(removeListeners.length ? { removeListeners } : {}), ...(update ? { update } : {}) })
   })
 
   // ---- Machine directory (the account's view; the cloud can remove a machine, never grant access to one) ----
@@ -659,7 +680,7 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     const latest = (await options.latestVersion?.().catch(() => null)) ?? null
     const { results } = await db
       .prepare(
-        'SELECT machine_id, name, platform, os_user, public_key, version, registered_at_ms, last_seen_at_ms, addresses_json, direct_interface FROM machines WHERE account_id = ? ORDER BY registered_at_ms',
+        'SELECT machine_id, name, platform, os_user, public_key, version, registered_at_ms, last_seen_at_ms, addresses_json, direct_interface, updatable, update_version, update_requested_at_ms FROM machines WHERE account_id = ? ORDER BY registered_at_ms',
       )
       .bind(c.get('account').accountId)
       .all<{
@@ -673,6 +694,9 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
         last_seen_at_ms: number | null
         addresses_json: string | null
         direct_interface: string | null
+        updatable: number
+        update_version: string | null
+        update_requested_at_ms: number | null
       }>()
     const { results: removals } = await db
       .prepare('SELECT r.machine_id, r.interface, r.requested_at_ms FROM machine_listener_removals r JOIN machines m ON m.machine_id = r.machine_id WHERE m.account_id = ?')
@@ -697,6 +721,15 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
         addresses: addressesOf(row),
         directInterface: row.direct_interface,
         updateAvailable: Boolean(latest && row.version && compareVersions(row.version, latest) < 0),
+        updatable: row.updatable === 1,
+        update:
+          row.update_version && row.update_requested_at_ms !== null && !(row.version && compareVersions(row.version, row.update_version) >= 0)
+            ? {
+                version: row.update_version,
+                requestedAtMs: row.update_requested_at_ms,
+                state: current - row.update_requested_at_ms < MACHINE_UPDATE_WINDOW_MS ? ('pending' as const) : ('stalled' as const),
+              }
+            : null,
       })),
     )
     return c.json({ machines, latestVersion: latest })
@@ -712,6 +745,26 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       .bind(parsed.data.name, c.req.param('machineId'), c.get('account').accountId)
       .run()
     return renamed.meta.changes ? c.json({ ok: true, name: parsed.data.name }) : c.json({ error: 'machine_not_found' }, 404)
+  })
+
+  // Asks the machine to update to the newest release, at its next heartbeat. The cloud names only the version: the
+  // machine installs it from the official GitHub releases itself, and only when it is newer than what it runs.
+  app.post('/v1/machines/:machineId/update', requireAccount, async (c) => {
+    const machineId = c.req.param('machineId') as string
+    const machine = await db
+      .prepare('SELECT version, last_seen_at_ms, updatable FROM machines WHERE machine_id = ? AND account_id = ?')
+      .bind(machineId, c.get('account').accountId)
+      .first<{ version: string | null; last_seen_at_ms: number | null; updatable: number }>()
+    if (!machine) return c.json({ error: 'machine_not_found' }, 404)
+    const current = now()
+    if (machine.last_seen_at_ms === null || current - machine.last_seen_at_ms >= MACHINE_ONLINE_WINDOW_MS) return c.json({ error: 'machine_offline' }, 409)
+    if (machine.updatable !== 1) return c.json({ error: 'not_updatable' }, 409)
+    const latest = (await options.latestVersion?.().catch(() => null)) ?? null
+    // Checked here too: a reply with a malformed update would fail the machine's whole reply, trust included.
+    if (!latest || !RELEASE_VERSION_PATTERN.test(latest)) return c.json({ error: 'latest_version_unknown' }, 503)
+    if (machine.version && compareVersions(machine.version, latest) >= 0) return c.json({ error: 'up_to_date' }, 409)
+    await db.prepare('UPDATE machines SET update_version = ?, update_requested_at_ms = ? WHERE machine_id = ?').bind(latest, current, machineId).run()
+    return c.json({ ok: true, version: latest })
   })
 
   // Has the machine stop listening on one interface for direct connections, at its next heartbeat. Only narrows: adding

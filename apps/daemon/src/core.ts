@@ -9,6 +9,7 @@ import { type IndexChangeInput, IndexChangeNotifier } from './index-change-notif
 import { LiveRuntimeStore } from './live-runtime-store.js'
 import { LiveTurnManager } from './live-turn-manager.js'
 import { loadOrCreateMachineIdentity } from './machine-identity.js'
+import { cloudUpdateHandler, createMachineUpdater } from './machine-update.js'
 import { defaultModelCatalogProvider, type ModelCatalogProvider } from './model-catalog.js'
 import { ensureModelCatalog } from './model-catalog-startup.js'
 import { RawTranscriptCoordinator } from './raw-transcript-coordinator.js'
@@ -195,12 +196,16 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
   // Unregistered machines still run locally; registering (`cotta register`, or from Desktop) turns on cloud presence
   // at the next heartbeat, without a restart.
   if (!machineRecord()) console.log('Machine is not on a Cotta account yet, so no app can use it; run cotta register.')
+  // One updater for the account's requests (heartbeat replies) and the apps' (POST /api/v2/machine/update), so the two
+  // never start installers over each other.
+  const updater = createMachineUpdater()
   const stopCloudHeartbeat = startCloudHeartbeat({
     identity: machineIdentity,
     record: machineRecord,
     version: cottaVersion(),
     addresses: () => directAddresses(),
     removeListeners: (requests) => removeListeners(requests),
+    updates: { updatable: () => updater.installed(), request: cloudUpdateHandler(updater, cottaVersion()) },
   })
   const sessionContextUsageStore = new SessionContextUsageStore(cottaDb)
   const sessionPinStore = new SessionPinStore(cottaDb)
@@ -367,6 +372,7 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
       ...projectRoutesInput,
       claudeSessionRegistry,
       terminalRegistry,
+      updater,
     },
     /** Releases every owned resource in the established order. Idempotent: later calls share the first close. */
     close(): Promise<void> {

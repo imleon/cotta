@@ -20,10 +20,16 @@ fn main() -> anyhow::Result<()> {
     println!("{} sessions; cold {cold:.2?}, warm {warm:.2?}", catalog.len());
     let projects = history.projects(None, 100).map_err(|e| anyhow::anyhow!("{e:?}"))?;
     for project in &projects.items {
-        let sessions = history.sessions(&project.project_id, None, 100).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let sessions = history
+            .sessions(&project.project_id, None, 100)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let worktrees: std::collections::BTreeSet<_> = sessions.items.iter().filter_map(|s| s.worktree.clone()).collect();
         let entrypoints: std::collections::BTreeSet<_> = sessions.items.iter().filter_map(|s| s.entrypoint.clone()).collect();
-        let failed = sessions.items.iter().filter(|s| s.activity == cotta_protocol::sessions::SessionActivity::Failed).count();
+        let failed = sessions
+            .items
+            .iter()
+            .filter(|s| s.activity == cotta_protocol::sessions::SessionActivity::Failed)
+            .count();
         println!(
             "{:>4} sessions  {}  worktrees {worktrees:?}  entrypoints {entrypoints:?}  failed {failed}",
             project.session_count, project.path

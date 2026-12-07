@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cotta_protocol::sessions::{List, ProjectSummary, SessionActivity, SessionPhase, SessionSummary};
+use cotta_protocol::sessions::{List, ProjectSummary, SessionActivity, SessionOwner, SessionPhase, SessionSummary};
 use cotta_protocol::timeline::{FullToolResult, Turn};
 
 use super::index::{self, Index};
@@ -153,9 +153,10 @@ impl History {
                         last_activity_ms: summary.last_activity_ms,
                         last_prompt: summary.last_prompt,
                         turn_count: summary.turn_count,
-                        activity: match self.live.state(id).phase {
-                            SessionPhase::Busy => SessionActivity::Running,
-                            SessionPhase::Waiting => SessionActivity::Waiting,
+                        activity: match self.live.state(id) {
+                            state if state.owner == Some(SessionOwner::External) => SessionActivity::External,
+                            state if state.phase == SessionPhase::Busy => SessionActivity::Running,
+                            state if state.phase == SessionPhase::Waiting => SessionActivity::Waiting,
                             _ if summary.last_turn_failed => SessionActivity::Failed,
                             _ => SessionActivity::Idle,
                         },

@@ -261,6 +261,60 @@ async fn an_idle_claude_code_is_closed() {
 }
 
 #[tokio::test]
+async fn a_claude_code_outside_cotta_takes_the_session_over() {
+    use crate::runtime::external::{ExternalSession, ExternalStatus};
+    let setup = setup(IDLE_CLOSE);
+    let id = setup.manager.create(&setup.cwd, turn("hang on")).await.unwrap().session_id;
+    until(&setup.manager, &id, |s| s.phase == SessionPhase::Busy).await;
+    let own = setup.manager.own_pids();
+    assert_eq!(own.len(), 1);
+    let outside = |status| ExternalSession {
+        pid: 4242,
+        status,
+        background: false,
+    };
+
+    // Opened in a terminal and idle: shown as theirs only once Cotta's turn is over; it may run on.
+    setup
+        .manager
+        .external_changed(vec![(id.clone(), Some(outside(ExternalStatus::Idle)))]);
+    assert_eq!(setup.manager.state(&id).owner, Some(SessionOwner::Cotta));
+    // Working there: Cotta's turn is failed and its Claude Code closed.
+    setup
+        .manager
+        .external_changed(vec![(id.clone(), Some(outside(ExternalStatus::Busy)))]);
+    let state = until(&setup.manager, &id, |s| {
+        s.active_turn_id.is_none() && s.owner == Some(SessionOwner::External)
+    })
+    .await;
+    assert_eq!(state.phase, SessionPhase::Busy);
+    assert_eq!(state.last_error.as_deref(), Some(TAKEN_OVER));
+    assert!(!setup.live.running(&id));
+    assert_eq!(setup.manager.submit(&id, None, turn("mine")).await, Err(RuntimeError::External));
+    for _ in 0..100 {
+        if setup.manager.own_pids().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(setup.manager.own_pids().is_empty());
+
+    // Let go: Cotta runs it again.
+    setup.manager.external_changed(vec![(id.clone(), None)]);
+    assert_eq!(setup.manager.state(&id).owner, None);
+    setup.manager.submit(&id, None, turn("mine")).await.unwrap();
+    let state = until(&setup.manager, &id, settled).await;
+    assert_eq!((state.owner, state.last_error), (Some(SessionOwner::Cotta), None));
+
+    // A session Cotta never ran is shown as held outside too.
+    setup
+        .manager
+        .external_changed(vec![("other".into(), Some(outside(ExternalStatus::Waiting)))]);
+    let other = setup.manager.state("other");
+    assert_eq!((other.owner, other.phase), (Some(SessionOwner::External), SessionPhase::Waiting));
+}
+
+#[tokio::test]
 async fn a_busy_session_outlives_the_daemon_and_is_taken_over() {
     let setup = setup(IDLE_CLOSE);
     let records = setup.dir.join("runtimes");

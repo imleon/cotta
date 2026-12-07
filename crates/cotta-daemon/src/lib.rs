@@ -59,6 +59,18 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
     if recovered > 0 {
         println!("Took over {recovered} running session(s).");
     }
+    // Kept until the daemon stops: dropping it stops the watch.
+    let _external = runtime::external::watch(
+        runtime::external::sessions_dir(&history::sessions::claude_projects_dir()),
+        Arc::new({
+            let runtime = runtime.clone();
+            move || runtime.own_pids()
+        }),
+        Arc::new({
+            let runtime = runtime.clone();
+            move |changes| runtime.external_changed(changes)
+        }),
+    );
     let state = Arc::new(server::ServerState {
         authenticator: auth::Authenticator::new(
             Arc::new(move || trust.trust()),

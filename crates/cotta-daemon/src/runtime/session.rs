@@ -3,7 +3,7 @@
 //! the turn's id in the transcript; a retry with the same id is answered as before. Permission requests and questions
 //! wait in the session's state until answered. What the session is doing goes to its followers (`state` events), and
 //! so does the text Claude Code streams, until the transcript has it.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::claude::{self, Claude, Incoming};
+use super::external::{ExternalSession, ExternalStatus};
 use super::records::{Records, RuntimeRecord};
 use super::shim;
 use crate::history::live::Live;
@@ -27,6 +28,8 @@ pub const IDLE_CLOSE: Duration = Duration::from_secs(10 * 60);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// Turn ids remembered per session, to answer retries.
 const REMEMBERED_TURNS: usize = 64;
+/// Why Cotta's turn ended when a Claude Code outside Cotta took the session up.
+const TAKEN_OVER: &str = "Claude Code outside Cotta took the session over.";
 
 pub struct Config {
     /// The shim: `[<cotta>, "shim"]`.
@@ -49,6 +52,8 @@ pub enum RuntimeError {
     /// A turn is running: interrupt it or wait.
     Busy,
     InvalidTurnId,
+    /// A Claude Code outside Cotta has the session open.
+    External,
     RequestNotFound,
     /// The answers do not fit the questions asked.
     InvalidAnswers,
@@ -64,6 +69,7 @@ impl RuntimeError {
             RuntimeError::SessionNotFound => "session_not_found",
             RuntimeError::Busy => "session_busy",
             RuntimeError::InvalidTurnId => "invalid_turn_id",
+            RuntimeError::External => "session_external",
             RuntimeError::RequestNotFound => "request_not_found",
             RuntimeError::InvalidAnswers => "invalid_answers",
             RuntimeError::InvalidUpdate => "invalid_update",
@@ -109,6 +115,8 @@ pub struct Manager {
     config: Config,
     live: Arc<Live>,
     records: Option<Records>,
+    /// Sessions a Claude Code outside Cotta holds.
+    external: Mutex<HashMap<String, ExternalSession>>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
 
@@ -142,6 +150,7 @@ impl Manager {
     pub fn new(config: Config, live: Arc<Live>) -> Arc<Manager> {
         Arc::new(Manager {
             records: config.records.clone().map(Records::new),
+            external: Mutex::default(),
             config,
             live,
             sessions: Mutex::default(),
@@ -261,7 +270,7 @@ impl Manager {
     fn publish(&self, session: &Session, inner: &mut Inner) {
         inner.state.phase = phase(&inner.state);
         inner.state.owner = inner.claude.is_some().then_some(SessionOwner::Cotta);
-        self.live.set_state(&session.id, inner.state.clone());
+        self.live.set_state(&session.id, self.shown(&session.id, inner.state.clone()));
         let Some(records) = &self.records else { return };
         match &inner.claude {
             Some(claude) => {
@@ -282,6 +291,76 @@ impl Manager {
                 if let Some(socket) = inner.saved_socket.take() {
                     records.delete(&session.id, &socket);
                 }
+            }
+        }
+    }
+
+    /// The state as shown: a Claude Code outside Cotta holding the session owns it, unless Cotta's runs a turn.
+    fn shown(&self, session_id: &str, mut state: SessionState) -> SessionState {
+        let external = self.external.lock().unwrap().get(session_id).cloned();
+        if let Some(external) = external
+            && state.active_turn_id.is_none()
+        {
+            state.owner = Some(SessionOwner::External);
+            state.phase = match external.status {
+                ExternalStatus::Busy => SessionPhase::Busy,
+                ExternalStatus::Waiting => SessionPhase::Waiting,
+                ExternalStatus::Idle if external.background => SessionPhase::Background,
+                ExternalStatus::Idle => SessionPhase::Idle,
+            };
+        }
+        state
+    }
+
+    /// The pids of Cotta's own Claude Codes, which are not outside it.
+    pub fn own_pids(&self) -> HashSet<u32> {
+        let sessions: Vec<Arc<Session>> = self.sessions.lock().unwrap().values().cloned().collect();
+        sessions
+            .iter()
+            .filter_map(|s| s.inner.lock().unwrap().claude.as_ref().and_then(|c| c.pid()))
+            .collect()
+    }
+
+    /// Claude Codes outside Cotta took sessions up or let them go (see [`super::external`]). One that works on a
+    /// session Cotta runs takes it over: Cotta's turn is interrupted and failed, and its Claude Code closed, so the two
+    /// never write the same transcript.
+    pub fn external_changed(self: &Arc<Self>, changes: Vec<(String, Option<ExternalSession>)>) {
+        for (session_id, external) in changes {
+            let active = external.as_ref().is_some_and(ExternalSession::active);
+            {
+                let mut map = self.external.lock().unwrap();
+                match external {
+                    Some(external) => map.insert(session_id.clone(), external),
+                    None => map.remove(&session_id),
+                };
+            }
+            let Some(session) = self.session(&session_id) else {
+                let mut state = self.live.state(&session_id);
+                state.owner = None;
+                state.phase = SessionPhase::Idle;
+                self.live.set_state(&session_id, self.shown(&session_id, state));
+                continue;
+            };
+            let claude = {
+                let mut inner = session.inner.lock().unwrap();
+                self.publish(&session, &mut inner);
+                if active { inner.claude.clone() } else { None }
+            };
+            if let Some(claude) = claude {
+                let manager = self.clone();
+                tokio::spawn(async move {
+                    // Failed first: the result the interrupt brings must not settle it.
+                    let busy = {
+                        let mut inner = session.inner.lock().unwrap();
+                        let busy = inner.state.active_turn_id.is_some();
+                        manager.end_turn(&session, &mut inner, Some(TAKEN_OVER.into()));
+                        busy
+                    };
+                    if busy {
+                        let _ = claude.interrupt().await;
+                    }
+                    manager.retire(&session, &claude);
+                });
             }
         }
     }
@@ -337,9 +416,16 @@ impl Manager {
             }
             merge(&inner.state.turn_options, &turn.turn_options)
         };
+        if self.external.lock().unwrap().contains_key(&session.id) {
+            return Err(RuntimeError::External);
+        }
         let claude = self.ready(&session, &wanted).await?;
         {
             let mut inner = session.inner.lock().unwrap();
+            // Taken up outside while Claude Code started.
+            if self.external.lock().unwrap().contains_key(&session.id) {
+                return Err(RuntimeError::External);
+            }
             inner.accepted.push_back(turn_id.clone());
             if inner.accepted.len() > REMEMBERED_TURNS {
                 inner.accepted.pop_front();

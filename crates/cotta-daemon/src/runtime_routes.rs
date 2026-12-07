@@ -30,7 +30,7 @@ pub fn routes() -> Router<Arc<ServerState>> {
 fn failure(session_id: &str, failure: RuntimeError) -> Response {
     let status = match &failure {
         RuntimeError::SessionNotFound | RuntimeError::RequestNotFound => StatusCode::NOT_FOUND,
-        RuntimeError::Busy => StatusCode::CONFLICT,
+        RuntimeError::Busy | RuntimeError::External => StatusCode::CONFLICT,
         RuntimeError::InvalidTurnId | RuntimeError::InvalidAnswers | RuntimeError::InvalidUpdate => StatusCode::BAD_REQUEST,
         RuntimeError::Unavailable(reason) => {
             eprintln!("Session {session_id}: {reason}");

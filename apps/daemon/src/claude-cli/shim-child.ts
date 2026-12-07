@@ -21,11 +21,11 @@ export interface ClaudeChild extends EventEmitter {
 
 /**
  * The shim protocols this daemon speaks (apps/shim/PROTOCOL.md): the current one, which the shims it starts speak,
- * and the previous one, held by shims a previous daemon left running. Raise SHIM_PROTOCOL with the shim's PROTOCOL;
- * a test checks they agree. A shim outside the range is left alone.
+ * and, for one release after a change, the previous one, held by shims a previous daemon left running. Raise
+ * SHIM_PROTOCOL with the shim's PROTOCOL; a test checks they agree. A shim outside the range is left alone.
  */
 export const SHIM_PROTOCOL: number = 2
-export const SHIM_PROTOCOL_MIN: number = 1
+export const SHIM_PROTOCOL_MIN: number = 2
 const CONNECT_TIMEOUT_MS = 10_000
 const CONNECT_RETRY_MS = 25
 // macOS limits a unix socket path to 104 bytes (Linux 108).
@@ -285,7 +285,7 @@ export class ShimChild extends EventEmitter implements ClaudeChild {
     if (this.detached) return
     if (kind === 'H') {
       const hello = JSON.parse(body.toString('utf8')) as { shim?: string; protocol?: unknown; mode?: unknown; version?: unknown; pid?: number }
-      if (hello.shim !== 'cotta-shim' || (hello.mode !== undefined && hello.mode !== 'claude')) {
+      if (hello.shim !== 'cotta-shim' || hello.mode !== 'claude') {
         this.fail(`What listens at ${this.socketPath} is not a cotta-shim this daemon knows (perhaps one from an older Cotta); leaving it alone.`)
         return
       }

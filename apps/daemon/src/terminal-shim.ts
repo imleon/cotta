@@ -220,8 +220,7 @@ class ShimTerminalConnection implements TerminalConnection {
       this.fail(`What listens at ${this.socketPath} is not a terminal cotta-shim; leaving it alone.`)
       return false
     }
-    // Terminal mode came with protocol 2.
-    if (typeof hello.protocol !== 'number' || hello.protocol < Math.max(2, SHIM_PROTOCOL_MIN) || hello.protocol > SHIM_PROTOCOL) {
+    if (typeof hello.protocol !== 'number' || hello.protocol < SHIM_PROTOCOL_MIN || hello.protocol > SHIM_PROTOCOL) {
       this.fail(`cotta-shim at ${this.socketPath} speaks protocol ${String(hello.protocol)}, which this daemon does not; leaving it alone.`)
       return false
     }

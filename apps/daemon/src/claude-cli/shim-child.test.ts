@@ -147,8 +147,9 @@ describe.skipIf(!shim)('ShimChild', { timeout: 20_000 }, () => {
 
   it.each([
     ["an older Cotta's runner", '{"runner":"cotta-runner","protocol":1,"pid":1}', 'not a cotta-shim this daemon knows'],
-    ['a newer protocol', `{"shim":"cotta-shim","protocol":${SHIM_PROTOCOL + 1},"pid":1}`, `speaks protocol ${SHIM_PROTOCOL + 1}`],
-    ['an older protocol than it keeps', `{"shim":"cotta-shim","protocol":${SHIM_PROTOCOL_MIN - 1},"pid":1}`, `speaks protocol ${SHIM_PROTOCOL_MIN - 1}`],
+    ['a newer protocol', `{"shim":"cotta-shim","protocol":${SHIM_PROTOCOL + 1},"mode":"claude","pid":1}`, `speaks protocol ${SHIM_PROTOCOL + 1}`],
+    ['an older protocol than it keeps', `{"shim":"cotta-shim","protocol":${SHIM_PROTOCOL_MIN - 1},"mode":"claude","pid":1}`, `speaks protocol ${SHIM_PROTOCOL_MIN - 1}`],
+    ['a protocol 1 shim (its greeting names no mode)', '{"shim":"cotta-shim","protocol":1,"pid":1}', 'not a cotta-shim this daemon knows'],
   ])('leaves alone %s: it says so and sends it nothing', async (_name, hello, message) => {
     const socketPath = join(directory, 'other.sock')
     const received: Buffer[] = []

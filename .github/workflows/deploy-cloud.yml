@@ -1,9 +1,10 @@
 name: Deploy cloud
 
 # Deploys apps/cloud (the Worker and its D1 migrations) to Cloudflare. Only a run by hand deploys: migrations change
-# the production database. A push that changes this file only checks, so an edit to it is tried before it is needed. The token is the cloud-production environment's CLOUDFLARE_API_TOKEN, an API token (not the
-# Global API Key) with Workers Scripts Edit and D1 Edit on this one account. The Worker's own secrets
-# (GITHUB_CLIENT_SECRET, ACCESS_GRANT_KEYS) live in Cloudflare and a deploy keeps them.
+# the production database. A push that changes this file only checks, so an edit to it is tried before it is needed.
+# The token is the cloud-production environment's CLOUDFLARE_API_TOKEN, an API token (not the Global API Key) with
+# Workers Scripts Edit and D1 Edit on this one account. The Worker's own secrets (GITHUB_CLIENT_SECRET,
+# ACCESS_GRANT_KEYS) live in Cloudflare and a deploy keeps them.
 on:
   push:
     branches: [main, 'feat/**']

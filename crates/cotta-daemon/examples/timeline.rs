@@ -5,7 +5,7 @@
 //! transcripts; nothing of them is kept.
 use std::collections::BTreeMap;
 
-use cotta_daemon::history::index::{project_page, scan};
+use cotta_daemon::history::index::{Entry, project_page, scan};
 use cotta_daemon::history::{Timeline, parse_lines};
 use cotta_protocol::timeline::{Block, BlockContent, Turn};
 
@@ -36,6 +36,7 @@ fn difference(label: &str, a: &[Turn], b: &[Turn]) {
 fn main() {
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     let (mut files, mut turns_total, mut blocks_total, mut mismatches) = (0, 0, 0, 0);
+    let (mut results_checked, mut results_bad) = (0, 0);
     for path in std::env::args().skip(1) {
         let Ok(bytes) = std::fs::read(&path) else { continue };
         let lines = parse_lines(&bytes);
@@ -90,10 +91,45 @@ fn main() {
             println!("MISMATCH {path}: paged one turn at a time");
             difference("paged vs whole", &paged, turns);
         }
+
+        // Every result read whole from its turn's range is the one the preview stands for.
+        let entry = Entry {
+            session_id: String::new(),
+            path: path.clone().into(),
+            consumed: index.consumed,
+            turns: index.turns.clone(),
+            context: index.context.clone(),
+            summary: index.summary.clone(),
+        };
+        for turn in turns {
+            for block in &turn.blocks {
+                let BlockContent::ToolCall(call) = &block.content else { continue };
+                let Some(result) = &call.result else { continue };
+                let full = entry.result(&turn.meta.turn_id, &block.id).unwrap();
+                let fits = full.as_ref().is_some_and(|f| {
+                    f.text.len() as u64 == result.bytes
+                        && f.text.starts_with(result.preview.as_deref().unwrap_or(""))
+                        && f.is_error == result.is_error
+                });
+                if !fits {
+                    bad = true;
+                    results_bad += 1;
+                    println!(
+                        "RESULT {path}: {} in turn {}: {:?}",
+                        block.id,
+                        turn.meta.turn_id,
+                        full.map(|f| f.text.len())
+                    );
+                } else {
+                    results_checked += 1;
+                }
+            }
+        }
         mismatches += usize::from(bad);
         println!("{path}: {} turns, {resets} resets while following", turns.len());
     }
     println!("\n{files} files, {turns_total} turns, {blocks_total} blocks, {mismatches} mismatches");
+    println!("{results_checked} full results match their previews, {results_bad} do not");
     for (kind, count) in kinds {
         println!("{count:>7}  {kind}");
     }

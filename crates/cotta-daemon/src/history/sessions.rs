@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cotta_protocol::sessions::{List, ProjectSummary, SessionActivity, SessionSummary};
-use cotta_protocol::timeline::Turn;
+use cotta_protocol::timeline::{FullToolResult, Turn};
 
 use super::index::{self, Index};
 use super::live::{Follower, Live};
@@ -233,6 +233,15 @@ impl History {
             before: page.before,
             seq: format!("o{}", entry.consumed),
         }))
+    }
+
+    /// The whole result of a tool call: None when there is no such session, Some(None) when the turn, the call or
+    /// its result is not there.
+    pub fn result(&self, session_id: &str, turn_id: &str, block_id: &str) -> anyhow::Result<Option<Option<FullToolResult>>> {
+        let Some(path) = self.transcript(session_id) else {
+            return Ok(None);
+        };
+        Ok(Some(self.index.entry(session_id, &path)?.result(turn_id, block_id)?))
     }
 
     /// The session's follower, for its events; None when there is no such session.

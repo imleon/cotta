@@ -8,12 +8,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use cotta_protocol::timeline::{BlockContent, TaskState, TokenUsage, Turn, TurnStatus};
+use cotta_protocol::timeline::{BlockContent, FullToolResult, TaskState, TokenUsage, Turn, TurnStatus};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::branch::{self, Node};
 use super::project::{Projector, parse_timestamp};
+use super::tools;
 use super::{Line, parse_with_offsets};
 
 const SCHEMA_VERSION: i64 = 2;
@@ -202,14 +203,38 @@ impl Entry {
             }));
         }
         let (from, to) = (self.turns[start].start, self.turns[end - 1].end);
-        let mut file = std::fs::File::open(&self.path)?;
-        file.seek(SeekFrom::Start(from))?;
-        let mut bytes = vec![0; (to - from) as usize];
-        file.read_exact(&mut bytes)?;
+        let bytes = self.read(from, to)?;
         let turns = project_page(&bytes, from, &self.context, end == self.turns.len(), running);
         Ok(Some(Page {
             turns,
             before: (start > 0).then(|| self.turns[start].turn_id.clone()),
+        }))
+    }
+
+    fn read(&self, from: u64, to: u64) -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(&self.path)?;
+        file.seek(SeekFrom::Start(from))?;
+        let mut bytes = vec![0; (to - from) as usize];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// The whole result of a tool called in a turn (a tool call's block id is its tool use id); None when the turn,
+    /// the call or its result is not there.
+    pub fn result(&self, turn_id: &str, tool_use_id: &str) -> anyhow::Result<Option<FullToolResult>> {
+        let Some(range) = self.turns.iter().find(|t| t.turn_id == turn_id) else {
+            return Ok(None);
+        };
+        let bytes = self.read(range.start, range.end)?;
+        let (lines, _) = parse_with_offsets(&bytes, range.start);
+        let found = lines
+            .iter()
+            .filter(|l| !self.context.excluded.contains(&l.start) && l.value["type"] == "user")
+            .flat_map(|l| l.value["message"]["content"].as_array().into_iter().flatten())
+            .find(|part| part["type"] == "tool_result" && part["tool_use_id"] == tool_use_id);
+        Ok(found.map(|part| FullToolResult {
+            text: tools::result_text(&part["content"], "").0.unwrap_or_default(),
+            is_error: part["is_error"] == true,
         }))
     }
 }
@@ -412,6 +437,10 @@ mod tests {
         assert_eq!(older.turns[0].meta.turn_id, "p1");
         assert_eq!(older.before, None);
         assert!(entry.page(Some("nope"), 2, false).unwrap().is_none());
+        let full = entry.result("p1", "t1").unwrap().unwrap();
+        assert_eq!((full.text.as_str(), full.is_error), ("launched", false));
+        assert_eq!(entry.result("p2b", "t1").unwrap(), None);
+        assert_eq!(entry.result("nope", "t1").unwrap(), None);
         // Read back from the index, unchanged.
         let again = index.entry("s1", &file).unwrap();
         assert_eq!(again.turns, entry.turns);

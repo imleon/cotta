@@ -293,6 +293,15 @@ pub struct ToolResult {
     pub images: Vec<ImageRef>,
 }
 
+/// `GET /api/v2/sessions/:id/turns/:turnId/blocks/:blockId/result`: the whole text of a tool's result.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FullToolResult {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_error: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileMutation {

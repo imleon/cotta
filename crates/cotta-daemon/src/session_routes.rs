@@ -30,6 +30,25 @@ pub fn routes() -> Router<Arc<ServerState>> {
         .route("/api/v2/projects/{project_id}/sessions", get(sessions))
         .route("/api/v2/sessions/{session_id}/timeline", get(timeline))
         .route("/api/v2/sessions/{session_id}/events", get(events))
+        .route(
+            "/api/v2/sessions/{session_id}/turns/{turn_id}/blocks/{block_id}/result",
+            get(result),
+        )
+}
+
+async fn result(State(state): State<Arc<ServerState>>, Path((session_id, turn_id, block_id)): Path<(String, String, String)>) -> Response {
+    let history = state.history.clone();
+    let id = session_id.clone();
+    match tokio::task::spawn_blocking(move || history.result(&id, &turn_id, &block_id)).await {
+        Ok(Ok(Some(Some(result)))) => Json(result).into_response(),
+        Ok(Ok(Some(None))) => error(StatusCode::NOT_FOUND, "result_not_found"),
+        Ok(Ok(None)) => error(StatusCode::NOT_FOUND, "session_not_found"),
+        Ok(Err(failure)) => {
+            eprintln!("Result in {session_id}: {failure:#}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "history_unavailable")
+        }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "history_unavailable"),
+    }
 }
 
 #[derive(Deserialize)]

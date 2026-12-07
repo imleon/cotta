@@ -12,6 +12,7 @@ pub mod history;
 pub mod home;
 pub mod identity;
 pub mod record;
+pub mod runtime;
 pub mod server;
 pub mod service;
 pub mod session_routes;

@@ -95,6 +95,35 @@ fn login_environment(shell: &str) -> Vec<(String, String)> {
     base
 }
 
+/// Variables of the user's login session itself, which a login shell inherits rather than sets.
+const SESSION_VARIABLES: &[&str] = &["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
+
+/// The environment Claude Code (and its shim, and terminals) start with: what a fresh login gives the user, as if
+/// they opened a terminal or came in over SSH. That is the login's own variables, the session's, and what their
+/// shell's profile and rc files set (the detected environment, PATH included). Nothing of the daemon's process: not
+/// its service manager's variables, nor its own (`COTTA_*`); so it is the same whether launchd, systemd or
+/// `cotta start` runs the daemon. Without a detected environment, the daemon's PATH stands in for the shell's.
+pub fn login_session_environment(detected: Option<&DetectedEnvironment>) -> Vec<(String, String)> {
+    let shell = detected.map_or_else(user_shell, |d| d.shell.clone());
+    let mut env: BTreeMap<String, String> = login_environment(&shell).into_iter().collect();
+    for name in SESSION_VARIABLES {
+        if let Some(value) = std::env::var(name).ok().filter(|v| !v.is_empty()) {
+            env.insert((*name).into(), value);
+        }
+    }
+    for (name, value) in detected.and_then(|d| d.env.as_ref()).into_iter().flatten() {
+        if carried_variable(name) {
+            env.insert(name.clone(), value.clone());
+        }
+    }
+    let path = match detected {
+        Some(detected) => merge_path(&detected.path, LOGIN_PATH),
+        None => std::env::var("PATH").unwrap_or_else(|_| LOGIN_PATH.into()),
+    };
+    env.insert("PATH".into(), path);
+    env.into_iter().collect()
+}
+
 /// `cotta __env-probe <a> <b>`: prints this process's environment as base64 JSON between markers assembled from the
 /// two arguments, so the marker never appears whole in the command line and cannot occur in the payload.
 pub fn print_probe(a: &str, b: &str) {
@@ -238,7 +267,8 @@ pub unsafe fn apply(environment: &DetectedEnvironment) {
     unsafe { std::env::set_var("PATH", path) };
 }
 
-fn find_on_path(name: &str, path: &str) -> Option<String> {
+/// The first executable `name` on `path`'s absolute entries.
+pub fn find_on_path(name: &str, path: &str) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
     path.split(':').filter(|d| d.starts_with('/')).find_map(|directory| {
         let candidate = std::path::Path::new(directory).join(name);

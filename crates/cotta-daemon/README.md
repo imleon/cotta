@@ -1,8 +1,9 @@
 # Cotta daemon
 
 The `cotta` daemon runs on each machine you use with the Cotta app. It drives Claude Code, reads your existing
-Claude Code transcripts, and serves the Machine API to the apps of your Cotta account. Its source is in
-[`crates/cotta-daemon`](../../crates/cotta-daemon); this directory holds its installer, `install.sh`.
+Claude Code transcripts, and serves the Machine API to the apps of your Cotta account. One binary: the server, its
+CLI, and the shim that holds Claude Code and the terminals (`crates/cotta-shim`). `install.sh` here installs a
+release of it.
 
 ## Prerequisites
 

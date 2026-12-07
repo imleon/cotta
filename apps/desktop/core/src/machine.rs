@@ -139,9 +139,15 @@ pub(crate) async fn register(
     Err((message, (!tail.trim().is_empty()).then_some(tail)))
 }
 
+/// The installer of `version`, as tagged (before 0.2.0-alpha.27 it was at apps/daemon/install.sh: an app installs only
+/// its own version, so older apps keep fetching it from there).
+fn install_script_url(version: &str) -> String {
+    format!("https://raw.githubusercontent.com/{REPOSITORY}/v{version}/crates/cotta-daemon/install.sh")
+}
+
 /// The line a user runs on a machine to install `version` by hand.
 pub fn manual_install_command(version: &str) -> String {
-    format!("curl -fsSL https://raw.githubusercontent.com/{REPOSITORY}/v{version}/apps/daemon/install.sh | sh -s -- --version {version}")
+    format!("curl -fsSL {} | sh -s -- --version {version}", install_script_url(version))
 }
 
 /// The script that installs `version` from its GitHub release (as `install.sh` does by hand); `service` also
@@ -150,7 +156,7 @@ pub fn install_script(version: &str, service: bool) -> Result<String, String> {
     if !version.chars().all(|c| c.is_ascii_alphanumeric() || ".+-".contains(c)) {
         return Err(format!("not a release version: {version}"));
     }
-    let url = format!("https://raw.githubusercontent.com/{REPOSITORY}/v{version}/apps/daemon/install.sh");
+    let url = install_script_url(version);
     Ok([
         "set -e".to_owned(),
         r#"command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || { echo "Installing Cotta needs curl or wget on this machine." >&2; exit 1; }"#.to_owned(),

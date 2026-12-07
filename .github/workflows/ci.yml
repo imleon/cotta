@@ -1,6 +1,6 @@
 name: CI
 
-# What needs no Mac runs here, on GitHub's runners, for main and the development branches alike. The desktop-rs checks
+# What needs no Mac runs here, on GitHub's runners, for main and the development branches alike. The desktop app's checks
 # need macOS (cotta-core uses the Keychain), so they run on the build Mac with the app's build (release.yml).
 on:
   push:

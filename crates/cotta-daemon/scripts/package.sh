@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the Rust daemon's tarball for the platform this runs on, in the layout apps/daemon/install.sh installs:
+# Builds the Rust daemon's tarball for the platform this runs on, in the layout install.sh installs:
 #   cotta-<version>-<platform>/bin/cotta   (the daemon, its CLI, and the shim as `cotta shim`)
 # into <out> (default dist-rs), with its sha256. The version is the repository's (package.json) unless COTTA_VERSION
 # is set: the same as the app built from this commit, so the app finds the daemon up to date. RUST_TARGET builds for

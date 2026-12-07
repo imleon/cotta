@@ -1,12 +1,12 @@
 #!/bin/sh
-# Builds Cotta.app (Apple Silicon) from apps/desktop-rs and packs it two ways, into target/package:
+# Builds Cotta.app (Apple Silicon) from apps/desktop and packs it two ways, into target/package:
 #   Cotta-darwin-arm64.app.zip (+ .sha256)  what the app downloads to update itself (core/src/update.rs)
 #   Cotta-<version>-arm64.dmg               for a first install
 # The version is the repository's (package.json) unless COTTA_VERSION is set. The bundle is signed with
 # COTTA_SIGN_IDENTITY (default "Cotta Local Signing", in the build runner's login Keychain); an update is only
 # installed when it is signed with the same certificate as the running app. COTTA_TOOLING=1 builds in Rune's tooling,
 # for the end-to-end tests (the Release workflow's e2e job). CARGO_TARGET_DIR is honoured, so a self-hosted runner can
-# keep its build outside the checkout. Run by the Release workflow's desktop-rs job.
+# keep its build outside the checkout. Run by the Release workflow's desktop job.
 set -eu
 
 here=$(cd "$(dirname "$0")/.." && pwd)

@@ -1,6 +1,6 @@
-# Crates shared by the daemon and the app (docs/next-generation/daemon.md §6): the Machine API contract, and identity,
-# grant and signature formats. The daemon itself joins here when the Rust rewrite lands. apps/desktop-rs (macOS only,
-# Rune) is its own workspace and uses these by path.
+# The daemon (cotta-daemon, with the shim) and the crates it shares with the app (docs/next-generation/daemon.md §6):
+# the Machine API contract, and identity, grant and signature formats. apps/desktop (macOS only, Rune) is its own
+# workspace and uses these by path.
 [workspace]
 resolver = "3"
 members = ["cotta-auth", "cotta-daemon", "cotta-protocol", "cotta-shim"]

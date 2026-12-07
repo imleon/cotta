@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs the Cotta daemon for the current user (stage 4, E3/E9): no root; one binary, nothing else to install.
 #
-#   curl -fsSL https://raw.githubusercontent.com/imleon/cotta/main/apps/daemon/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/imleon/cotta/main/crates/cotta-daemon/install.sh | sh
 #   sh install.sh [--version <v>] [--archive <file.tar.gz>] [--no-service] [--connect <address> [--port <p>]]
 #
 # Downloads cotta-<version>-<platform>.tar.gz from GitHub Releases, verifies its sha256, unpacks it to

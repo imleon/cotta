@@ -12,8 +12,7 @@ on:
     branches: [main, 'feat/**']
     # Not evaluated for tags: a tag always builds.
     paths:
-      - apps/daemon/install.sh
-      - apps/desktop-rs/**
+      - apps/desktop/**
       - crates/**
       # The version.
       - package.json
@@ -64,26 +63,27 @@ jobs:
             dist-release/*.tar.gz
             dist-release/*.tar.gz.sha256
 
-  # Cotta.app for Apple Silicon (apps/desktop-rs), signed with the maintainer's self-signed certificate, which the
+  # Cotta.app for Apple Silicon (apps/desktop), signed with the maintainer's self-signed certificate, which the
   # build Mac's `runner` user holds in its login Keychain (trusted there): the Keychain item holding the app's client
   # key only opens for that signer. Its dmg is for a first install; its zip and sha256 are what the app downloads to
   # update itself.
-  desktop-rs:
+  desktop:
     if: github.repository == 'imleon/cotta'
     runs-on: [self-hosted, macOS, ARM64, cotta-build]
     # A Keychain prompt on the runner's screen would otherwise hold the job for GitHub's 6 hours.
     timeout-minutes: 30
     env:
-      # Outside the checkout, which every job cleans: Rune builds incrementally from one run to the next.
+      # Outside the checkout, which every job cleans: Rune builds incrementally from one run to the next. (Named
+      # from when the app was apps/desktop-rs; kept so the build Mac's cache stays warm.)
       CARGO_TARGET_DIR: ${{ github.workspace }}/../desktop-rs-target
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      # The unit tests and lints of apps/desktop-rs: they need macOS, so they run here rather than in ci.yml.
+      # The unit tests and lints of apps/desktop: they need macOS, so they run here rather than in ci.yml.
       - name: Check and test
-        working-directory: apps/desktop-rs
+        working-directory: apps/desktop
         run: |
           cargo fmt --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -92,26 +92,26 @@ jobs:
         run: |
           security find-identity -v -p codesigning | grep -q '"Cotta Local Signing"' \
             || { echo "::error::The runner user's login Keychain has no valid \"Cotta Local Signing\" identity."; exit 1; }
-      - run: apps/desktop-rs/scripts/package.sh
+      - run: apps/desktop/scripts/package.sh
         env:
           # Any run but a tag's is tested end to end (e2e job), which drives the app with Rune's tooling.
           COTTA_TOOLING: ${{ startsWith(github.ref, 'refs/tags/') && '0' || '1' }}
       - name: Check the signature
-        run: codesign -dvv apps/desktop-rs/target/package/Cotta.app 2>&1 | grep -E '^(Identifier|Authority)='
+        run: codesign -dvv apps/desktop/target/package/Cotta.app 2>&1 | grep -E '^(Identifier|Authority)='
       - uses: actions/upload-artifact@v7
         with:
-          name: desktop-rs-darwin-arm64
+          name: desktop-darwin-arm64
           path: |
-            apps/desktop-rs/target/package/*.dmg
-            apps/desktop-rs/target/package/*.app.zip
-            apps/desktop-rs/target/package/*.app.zip.sha256
+            apps/desktop/target/package/*.dmg
+            apps/desktop/target/package/*.app.zip
+            apps/desktop/target/package/*.app.zip.sha256
 
-  # The end-to-end scenarios (apps/desktop-rs/e2e) against this run's daemon and app, installed for the build Mac's
+  # The end-to-end scenarios (apps/desktop/e2e) against this run's daemon and app, installed for the build Mac's
   # `runner` user over its own Cotta (registered and signed in to the account once; see docs). Each run also writes a
   # made-up session (e2e/fixture.sh) into ~/.claude/projects/-Users-runner-cotta-e2e.
   e2e:
     if: github.repository == 'imleon/cotta' && !startsWith(github.ref, 'refs/tags/')
-    needs: [daemon, desktop-rs]
+    needs: [daemon, desktop]
     runs-on: [self-hosted, macOS, ARM64, cotta-build]
     timeout-minutes: 30
     steps:
@@ -122,15 +122,15 @@ jobs:
           path: ${{ runner.temp }}/daemon
       - uses: actions/download-artifact@v8
         with:
-          name: desktop-rs-darwin-arm64
+          name: desktop-darwin-arm64
           path: ${{ runner.temp }}/app
       # The daemon finds new transcript files when it starts (and every half hour), so the fixture goes in first.
       - name: Put the fixture session in place
-        run: apps/desktop-rs/e2e/fixture.sh
+        run: apps/desktop/e2e/fixture.sh
       # install.sh ends with `cotta service install`, which reloads the LaunchAgent: launchd starts the new daemon.
       - name: Install the daemon
         run: |
-          sh apps/daemon/install.sh --archive "$(ls "$RUNNER_TEMP"/daemon/*.tar.gz | head -1)"
+          sh crates/cotta-daemon/install.sh --archive "$(ls "$RUNNER_TEMP"/daemon/*.tar.gz | head -1)"
           sleep 5
       # A daemon this job started itself would be killed with the job's processes when it ends.
       - name: Check that a restart stays with launchd
@@ -172,7 +172,7 @@ jobs:
               -S "apple-tool:,apple:,cdhash:$cdhash" -k "$(cat "$password_file")" "$keychain" > /dev/null
             echo "$account: lets in cdhash $cdhash"
           done
-      - run: apps/desktop-rs/e2e/run.sh "$HOME/Applications/Cotta.app" "$RUNNER_TEMP/e2e"
+      - run: apps/desktop/e2e/run.sh "$HOME/Applications/Cotta.app" "$RUNNER_TEMP/e2e"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -197,7 +197,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          cp apps/daemon/install.sh dist-release/
+          cp crates/cotta-daemon/install.sh dist-release/
           # Semver prereleases (tag contains a hyphen, e.g. v1.0.0-alpha.1) are marked prerelease so
           # they stay out of "Latest" and don't pollute the default download.
           prerelease_flag=""
@@ -210,12 +210,12 @@ jobs:
   # Adds the app to the release once both exist; rerunning a failed desktop build reruns this too.
   desktop-upload:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [desktop-rs, release]
+    needs: [desktop, release]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: desktop-rs-darwin-arm64
+          name: desktop-darwin-arm64
           path: dist-release
       - name: Upload the app
         env:

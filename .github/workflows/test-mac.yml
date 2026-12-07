@@ -54,10 +54,10 @@ jobs:
         with:
           run-id: ${{ steps.run.outputs.id }}
           github-token: ${{ github.token }}
-          name: desktop-rs-darwin-arm64
+          name: desktop-darwin-arm64
           path: ${{ runner.temp }}/app
       - name: Install the daemon
-        run: sh apps/daemon/install.sh --archive "$(ls "$RUNNER_TEMP"/daemon/*.tar.gz | head -1)"
+        run: sh crates/cotta-daemon/install.sh --archive "$(ls "$RUNNER_TEMP"/daemon/*.tar.gz | head -1)"
       - name: Install the app
         run: |
           osascript -e 'tell application id "io.github.imleon.cotta.desktop" to quit' 2>/dev/null || true

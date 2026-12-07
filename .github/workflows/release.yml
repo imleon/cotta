@@ -12,12 +12,11 @@ on:
     branches: [main, 'feat/**']
     # Not evaluated for tags: a tag always builds.
     paths:
-      - apps/daemon/**
+      - apps/daemon/install.sh
       - apps/desktop-rs/**
       - crates/**
-      - packages/**
+      # The version.
       - package.json
-      - package-lock.json
       - .github/workflows/release.yml
   workflow_dispatch:
 

@@ -24,7 +24,7 @@ import {
   machineRegistrationRequestSchema,
   machineRenameRequestSchema,
   RELEASE_VERSION_PATTERN,
-} from '@cotta/shared/cloud-protocol'
+} from './cloud-protocol.js'
 import { type Context, Hono, type Next } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import { z } from 'zod'

@@ -40,7 +40,6 @@ jobs:
           cache: npm
       - run: npm ci
       # What ci.yml checks for the cloud, so a deploy never waits on another workflow's result.
-      - run: npm run build --workspace @cotta/shared
       - run: npm run typecheck --workspace @cotta/cloud
       - run: npm run test --workspace @cotta/cloud
       - name: Check the token

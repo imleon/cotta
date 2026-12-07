@@ -1,4 +1,4 @@
-import { type AccessGrantPayload, accessGrantMessage, type GrantKey, grantKeySchema } from '@cotta/shared/cloud-protocol'
+import { type AccessGrantPayload, accessGrantMessage, type GrantKey, grantKeySchema } from './cloud-protocol.js'
 import { z } from 'zod'
 
 /** One grant-signing key as the `ACCESS_GRANT_KEYS` secret holds it: an Ed25519 private JWK with its key id. */

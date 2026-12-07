@@ -43,7 +43,7 @@ impl CliOutput {
     }
 }
 
-/// `cotta status --json` (apps/daemon/src/cli.ts).
+/// `cotta status --json` (crates/cotta-daemon/src/control.rs).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonStatus {

@@ -7,7 +7,7 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "includes": ["**", "!packages/shared/schema/machine-api-v2.json"]
+    "includes": ["**", "!crates/cotta-protocol/schema/machine-api-v2.json"]
   },
   "formatter": {
     "enabled": true,

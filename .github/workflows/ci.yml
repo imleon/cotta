@@ -22,9 +22,6 @@ jobs:
       - run: npm run lint
       - run: npm run format:check
       - run: npm run typecheck
-      - run: npm run schema:check --workspace @cotta/shared
-      # The daemon starts Claude Code only under cotta-shim; its tests use the real binary.
-      - run: cargo build --release --locked --manifest-path crates/Cargo.toml -p cotta-shim --bin cotta-shim
       - run: npm run test
 
   # The Rust workspace (crates/): identity and grant formats, the Machine API types, the Rust daemon, and the shim

@@ -1,5 +1,6 @@
-//! Machine API v2 types (docs/next-generation/daemon-api.md). The crate root is generated from the TS daemon's Zod
-//! contract; [`timeline`] is the revised timeline, written here in Rust as the contract for the Rust daemon.
+//! Machine API v2 types (docs/next-generation/daemon-api.md). The crate root is generated from
+//! `schema/machine-api-v2.json` (the machine endpoints, as the TS daemon defined them); [`sessions`], [`timeline`]
+//! and [`terminals`] are the revised contract, written here in Rust.
 #![allow(clippy::all, missing_docs)]
 
 pub mod sessions;

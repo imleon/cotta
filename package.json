@@ -5,14 +5,11 @@
   "type": "module",
   "packageManager": "npm@11.12.1",
   "workspaces": [
-    "apps/*",
-    "packages/*"
+    "apps/cloud"
   ],
   "scripts": {
-    "dev": "npm run dev --workspace cotta",
-    "build": "npm run build --workspace @cotta/shared && npm run build --workspace cotta",
-    "test": "npm run build --workspace @cotta/shared && npm run test --workspaces --if-present",
-    "typecheck": "npm run build --workspace @cotta/shared && npm run typecheck --workspace @cotta/shared && npm run typecheck --workspace cotta && npm run typecheck --workspace @cotta/cloud",
+    "test": "npm run test --workspace @cotta/cloud",
+    "typecheck": "npm run typecheck --workspace @cotta/cloud",
     "lint": "biome lint --error-on-warnings .",
     "format": "biome format . --write",
     "format:check": "biome format .",
@@ -26,7 +23,6 @@
     "vite": "^8.4.0"
   },
   "overrides": {
-    "@hono/node-server": "^2.1.6",
     "ws": "^8.23.1"
   }
 }

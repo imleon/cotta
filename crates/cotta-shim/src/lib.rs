@@ -20,8 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use queue::Queue;
 
-/// The wire protocol (PROTOCOL.md). Raise it with any change a daemon must know about, together with the daemon's
-/// `SHIM_PROTOCOL` (apps/daemon/src/claude-cli/shim-child.ts); a test there checks the two agree.
+/// The wire protocol (PROTOCOL.md). Raise it with any change a daemon must know about; the daemon speaks it, and the
+/// previous one down to its `PROTOCOL_MIN` (crates/cotta-daemon/src/runtime/shim.rs).
 pub const PROTOCOL: u32 = 2;
 /// This build: the package version and a hash of the sources (build.rs). The daemon retires a shim whose build is
 /// not the one it would start now, once it is idle.

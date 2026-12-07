@@ -1,4 +1,4 @@
-import { compareVersions } from '@cotta/shared/cloud-protocol'
+import { compareVersions } from './cloud-protocol.js'
 
 // Cotta's own GitHub OAuth App (identity only, no scopes) — the same app the daemon's device-flow login uses.
 // A deployment may name its own app (GITHUB_CLIENT_ID); browser sign-in also needs that app's secret.

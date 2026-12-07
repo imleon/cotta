@@ -4,14 +4,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "npm --prefix ../.. run build --workspace @cotta/shared && wrangler d1 migrations apply cotta-cloud --local && wrangler dev",
-    "deploy": "npm --prefix ../.. run build --workspace @cotta/shared && wrangler d1 migrations apply cotta-cloud --remote && wrangler deploy",
+    "dev": "wrangler d1 migrations apply cotta-cloud --local && wrangler dev",
+    "deploy": "wrangler d1 migrations apply cotta-cloud --remote && wrangler deploy",
     "test": "vitest run src",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "grant-key": "node scripts/new-grant-key.mjs"
   },
   "dependencies": {
-    "@cotta/shared": "*",
     "hono": "^4.13.23",
     "zod": "^4.6.7"
   },

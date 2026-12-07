@@ -8,7 +8,7 @@ import {
   machineHeartbeatMessage,
   machineRegistrationMessage,
   splitAccessGrant,
-} from '@cotta/shared/cloud-protocol'
+} from './cloud-protocol.js'
 import { describe, expect, it } from 'vitest'
 import { browserName, createCloudApp, safeReturnPath } from './app.js'
 import type { GitHubClient, GitHubTokenPoll } from './github.js'

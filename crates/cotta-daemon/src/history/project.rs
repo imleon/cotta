@@ -861,7 +861,7 @@ mod tests {
         }
     }
 
-    /// The cases of the TS projection's tests (apps/daemon/src/v2/project-turn.test.ts), under the revised contract:
+    /// The cases of the TS projection's tests (project-turn.test.ts, removed with the TS daemon), under the revised contract:
     /// tools get titles and keep a special display only where one is rendered; results are previews.
     #[test]
     fn tools_as_the_ts_projection_tested_them() {

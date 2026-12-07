@@ -4,7 +4,7 @@ CLAUDE.md
 settings.json
 node_modules/
 dist/
-apps/daemon/LICENSE
+dist-rs/
 data/
 .env
 *.log

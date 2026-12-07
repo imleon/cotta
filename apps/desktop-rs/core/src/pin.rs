@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn reads_the_key_of_a_v1_certificate() {
-        // A daemon's self-signed X.509 v1 certificate (P-256), as apps/daemon makes them.
+        // A daemon's self-signed X.509 v1 certificate (P-256), as the TS daemon made them (the Rust daemon keeps using one it finds).
         let pem = include_str!("../tests/v1-certificate.pem");
         let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
         let der = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body).unwrap();

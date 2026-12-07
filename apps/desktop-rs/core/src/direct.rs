@@ -7,7 +7,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::future::select_ok;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use tokio::sync::{mpsc, watch};
 
 use crate::client::{ClientError, KnownMachine, MachineClient};
@@ -15,6 +16,7 @@ use crate::cloud::{Cloud, CloudMachine, host_port};
 use crate::compat::{Fit, Reached, fit, probe};
 use crate::identity::ClientIdentity;
 use crate::machine::{MachineHandle, manual_install_command};
+use crate::route::{LocalNetwork, Route, local_networks, route_to};
 use crate::state::{Incompatible, MachineAction, MachineState, Unreachable, compare_versions};
 
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
@@ -133,25 +135,27 @@ impl Direct {
     }
 
     fn lost(&mut self, message: String) -> Next {
-        self.retry_later(message);
+        self.retry_later(message, None);
         Next::Wait
     }
 
     /// The machine as unreachable, for `message`.
     fn unreachable(&self, message: String) -> Unreachable {
         Unreachable {
-            last_seen_ms: (self.options.record)().and_then(|r| r.last_seen_at_ms),
+            // Only while the account has it offline: an online machine's would be when this message was made.
+            last_seen_ms: (self.options.record)().filter(|r| !r.online).and_then(|r| r.last_seen_at_ms),
             ..Unreachable::new(message)
         }
     }
 
     /// Unreachable: tried again by itself, backing off.
-    fn retry_later(&mut self, message: String) {
+    fn retry_later(&mut self, message: String, details: Option<String>) {
         let attempt = self.reconnect_attempt.unwrap_or(0);
         let delay = RECONNECT_DELAYS[attempt.min(RECONNECT_DELAYS.len() - 1)];
         self.reconnect_attempt = Some(attempt + 1);
         let unreachable = Unreachable {
             retry_at: Some(Instant::now() + Duration::from_secs(delay)),
+            details,
             ..self.unreachable(message)
         };
         self.set(MachineState::Unreachable(unreachable));
@@ -165,7 +169,8 @@ impl Direct {
     }
 
     /// The first of the machine's addresses to answer with its certificate: the last one used, if it does, else any.
-    async fn reach(&mut self, record: &CloudMachine) -> Result<Reached, ClientError> {
+    /// None answering: what went wrong at each.
+    async fn reach(&mut self, record: &CloudMachine) -> Result<Reached, Vec<(String, ClientError)>> {
         let addresses: Vec<(String, String)> = record
             .usable_addresses()
             .map(|a| (a.url.trim_end_matches('/').to_owned(), a.certificate_fingerprint.clone()))
@@ -178,11 +183,21 @@ impl Direct {
                 return Ok(reached);
             }
         }
-        let probes: Vec<_> = addresses
+        let mut probes: FuturesUnordered<_> = addresses
             .iter()
-            .map(|(url, certificate)| probe(url.clone(), self.pinned(certificate)))
+            .map(|(url, certificate)| {
+                let (url, probe) = (url.clone(), probe(url.clone(), self.pinned(certificate)));
+                async move { (url, probe.await) }
+            })
             .collect();
-        select_ok(probes).await.map(|(reached, _)| reached)
+        let mut failures = Vec::new();
+        while let Some((url, result)) = probes.next().await {
+            match result {
+                Ok(reached) => return Ok(reached),
+                Err(error) => failures.push((url, error)),
+            }
+        }
+        Err(failures)
     }
 
     /// Takes the machine along the chain: reachable, compatible, accessible, usable (and updated, if older).
@@ -195,25 +210,29 @@ impl Direct {
         let label = record.name.clone();
         if record.usable_addresses().next().is_none() {
             // Tried again when its addresses on the account change.
-            let message = if record.online {
-                format!(
-                    "{label} doesn't accept direct connections. On it, run `cotta connect --listen <the address this Mac reaches it at>`; Cotta connects once your account hears of it."
-                )
+            let unreachable = if record.online {
+                Unreachable {
+                    details: Some(no_address_details(&label, &local_networks())),
+                    ..self.unreachable(format!("{label} accepts connections only from itself."))
+                }
             } else {
-                format!("{label} is offline, and listed no address Cotta can reach it at.")
+                self.unreachable(format!("{label} is offline, and listed no address Cotta can reach it at."))
             };
-            self.set(MachineState::Unreachable(self.unreachable(message)));
+            self.set(MachineState::Unreachable(unreachable));
             return Next::Wait;
         }
         let reached = match self.reach(&record).await {
             Ok(reached) => reached,
-            Err(error) => {
-                let message = if error.certificate_mismatch() {
-                    format!("{label} answered with another certificate than it reported to your account.")
+            Err(failures) => {
+                if failures.iter().any(|(_, error)| error.certificate_mismatch()) {
+                    self.retry_later(
+                        format!("{label} answered with another certificate than it reported to your account."),
+                        None,
+                    );
                 } else {
-                    format!("{label} could not be reached at {}: {error}", addresses_text(&record))
-                };
-                self.retry_later(message);
+                    let (message, details) = unreached(&label, &record, &failures, &local_networks());
+                    self.retry_later(message, Some(details));
+                }
                 return Next::Wait;
             }
         };
@@ -254,7 +273,7 @@ impl Direct {
                 return Next::Wait;
             }
             Err(error) => {
-                self.retry_later(format!("Signing in to {label} failed: {error}"));
+                self.retry_later(format!("Signing in to {label} failed: {error}"), None);
                 return Next::Wait;
             }
         }
@@ -320,9 +339,76 @@ impl Direct {
     }
 }
 
-/// The machine's addresses, for a message.
-fn addresses_text(record: &CloudMachine) -> String {
-    record.usable_addresses().map(|a| host_port(&a.url)).collect::<Vec<_>>().join(", ")
+/// This Mac's networks, for a message: `This Mac's networks: en0 192.168.1.23/24, utun4 100.70.0.1 (Tailscale).`
+fn networks_text(networks: &[LocalNetwork]) -> Option<String> {
+    (!networks.is_empty()).then(|| {
+        let list: Vec<String> = networks.iter().map(LocalNetwork::describe).collect();
+        format!("This Mac's networks: {}.", list.join(", "))
+    })
+}
+
+/// Why an online machine with no address can't be reached, and what to run on it.
+fn no_address_details(label: &str, networks: &[LocalNetwork]) -> String {
+    let mut lines = vec![
+        format!("Cotta on {label} listens only on 127.0.0.1, for apps on {label} itself, so other machines can't connect."),
+        format!(
+            "To let this Mac connect, run on {label}: `cotta connect --listen <its IP on a network this Mac is on>` (its LAN or Tailscale IP). This Mac connects within a minute after."
+        ),
+    ];
+    lines.extend(networks_text(networks));
+    lines.join("\n")
+}
+
+/// The message and details when none of a machine's addresses answered: what went wrong at each, and whether this Mac
+/// can route there at all.
+fn unreached(label: &str, record: &CloudMachine, failures: &[(String, ClientError)], networks: &[LocalNetwork]) -> (String, String) {
+    let mut lines = Vec::new();
+    let mut off_network = false;
+    for address in record.usable_addresses() {
+        let url = address.url.trim_end_matches('/');
+        let Some((_, error)) = failures.iter().find(|(failed, _)| failed == url) else {
+            continue;
+        };
+        let parsed = url::Url::parse(url).ok();
+        let host = parsed.as_ref().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+        let port = parsed.as_ref().and_then(url::Url::port_or_known_default).unwrap_or_default();
+        let error_text = error.to_string();
+        let hint = match route_to(&host, networks) {
+            Route::NotOnNetwork => {
+                off_network = true;
+                Some("This Mac isn't on that network (another LAN, or the inside of a jump host or NAT).".to_owned())
+            }
+            Route::NoTailscale => {
+                off_network = true;
+                Some("That is a Tailscale address, and this Mac isn't on Tailscale.".to_owned())
+            }
+            _ if error_text.contains("refused") => Some(format!("Nothing listens on port {port} there: is Cotta running on {label}?")),
+            Route::OnNetwork(interface) if error_text.contains("timed out") => Some(format!(
+                "This Mac is on that network ({interface}): a firewall on {label} may be blocking port {port}."
+            )),
+            _ => None,
+        };
+        let on = address.interface.as_deref().map(|i| format!(" ({i})")).unwrap_or_default();
+        lines.push(format!(
+            "{}{on}: {error_text}.{}",
+            host_port(url),
+            hint.map(|h| format!(" {h}")).unwrap_or_default()
+        ));
+    }
+    if off_network {
+        lines.push(format!(
+            "To connect from here, run on {label}: `cotta connect --listen <its IP on a network this Mac is on>`."
+        ));
+        lines.extend(networks_text(networks));
+    }
+    let message = match record.usable_addresses().count() {
+        1 => format!(
+            "{label} could not be reached at {}.",
+            host_port(&record.usable_addresses().next().map(|a| a.url.clone()).unwrap_or_default())
+        ),
+        _ => format!("{label} could not be reached at any of its addresses."),
+    };
+    (message, lines.join("\n"))
 }
 
 #[cfg(test)]
@@ -339,6 +425,72 @@ mod tests {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as i64)
+    }
+
+    fn lan() -> Vec<LocalNetwork> {
+        vec![LocalNetwork {
+            interface: "en0".into(),
+            address: "192.168.1.23".parse().unwrap(),
+            mask: "255.255.255.0".parse().unwrap(),
+        }]
+    }
+
+    /// Each address says what went wrong there, and whether this Mac is on its network at all.
+    #[test]
+    fn says_why_each_address_failed() {
+        let record: CloudMachine = serde_json::from_value(json!({
+            "machineId": "m1",
+            "name": "Mac.lan",
+            "fingerprint": "SHA256:m",
+            "online": true,
+            "addresses": [
+                { "url": "https://10.0.3.7:7443", "certificateFingerprint": "sha256:ab", "interface": "en0" },
+                { "url": "https://192.168.1.40:7443", "certificateFingerprint": "sha256:ab", "interface": "en1" },
+                { "url": "https://100.101.1.2:7443", "certificateFingerprint": "sha256:ab", "interface": "utun3" },
+            ],
+        }))
+        .unwrap();
+        let failures = vec![
+            ("https://10.0.3.7:7443".to_owned(), ClientError::Transport("timed out".into())),
+            ("https://192.168.1.40:7443".to_owned(), ClientError::Transport("timed out".into())),
+            ("https://100.101.1.2:7443".to_owned(), ClientError::Transport("timed out".into())),
+        ];
+        let (message, details) = unreached("Mac.lan", &record, &failures, &lan());
+        assert_eq!(message, "Mac.lan could not be reached at any of its addresses.");
+        let lines: Vec<&str> = details.lines().collect();
+        assert_eq!(
+            lines[0],
+            "10.0.3.7:7443 (en0): timed out. This Mac isn't on that network (another LAN, or the inside of a jump host or NAT)."
+        );
+        assert_eq!(
+            lines[1],
+            "192.168.1.40:7443 (en1): timed out. This Mac is on that network (en0): a firewall on Mac.lan may be blocking port 7443."
+        );
+        assert_eq!(
+            lines[2],
+            "100.101.1.2:7443 (utun3): timed out. That is a Tailscale address, and this Mac isn't on Tailscale."
+        );
+        assert!(lines[3].starts_with("To connect from here, run on Mac.lan: `cotta connect --listen"));
+        assert_eq!(lines[4], "This Mac's networks: en0 192.168.1.23/24.");
+
+        let refused = vec![(
+            "https://192.168.1.40:7443".to_owned(),
+            ClientError::Transport("Connection refused (os error 61)".into()),
+        )];
+        let (_, details) = unreached("Mac.lan", &record, &refused, &lan());
+        assert_eq!(
+            details,
+            "192.168.1.40:7443 (en1): Connection refused (os error 61). Nothing listens on port 7443 there: is Cotta running on Mac.lan?"
+        );
+    }
+
+    /// An online machine with no address listens only on loopback: say so, with the command and this Mac's networks.
+    #[test]
+    fn says_what_to_run_when_a_machine_has_no_address() {
+        let details = no_address_details("Mac.lan", &lan());
+        assert!(details.contains("listens only on 127.0.0.1"));
+        assert!(details.contains("`cotta connect --listen <its IP on a network this Mac is on>`"));
+        assert!(details.ends_with("This Mac's networks: en0 192.168.1.23/24."));
     }
 
     /// A daemon older than the app's release is asked to update, then used on the new version.

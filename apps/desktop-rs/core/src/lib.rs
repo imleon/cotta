@@ -11,6 +11,7 @@ pub mod install;
 pub mod machine;
 pub mod paths;
 pub mod pin;
+pub mod route;
 pub mod sse;
 pub mod ssh;
 pub mod state;

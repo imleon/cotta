@@ -3,7 +3,18 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { installService, LAUNCH_AGENT_LABEL, launchAgentPlist, type ServiceRunner, type ServiceSpec, serviceEnvironment, servicePlatform, systemdUnit, uninstallService } from './service.js'
+import {
+  installService,
+  LAUNCH_AGENT_LABEL,
+  launchAgentPlist,
+  type ServiceRunner,
+  type ServiceSpec,
+  serviceEnvironment,
+  servicePlatform,
+  startService,
+  systemdUnit,
+  uninstallService,
+} from './service.js'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -101,5 +112,39 @@ describe('service install', () => {
     const none = io()
     expect(installService(spec(root), none, { platform: { kind: 'none', file: join(root, 'unit') }, runner: runner() })).toBe(1)
     expect(none.error).toHaveBeenCalledWith(expect.stringContaining('Run `cotta start` instead'))
+  })
+})
+
+describe('service start', () => {
+  it('starts a loaded LaunchAgent, loads one that is not, and leaves a missing one to the caller', async () => {
+    const root = await home()
+    const platform = servicePlatform({ platform: 'darwin', home: root })
+    expect(startService(io(), { platform, runner: runner() })).toBe('none')
+
+    installService(spec(root), io(), { platform, runner: runner() })
+    const loaded = runner()
+    expect(startService(io(), { platform, runner: loaded })).toBe(0)
+    expect(loaded.mock.calls.map(([, args]) => args[0])).toEqual(['print', 'kickstart'])
+
+    const unloaded = runner({ [`launchctl print gui/${process.getuid?.()}/${LAUNCH_AGENT_LABEL}`]: { status: 113 } })
+    expect(startService(io(), { platform, runner: unloaded })).toBe(0)
+    expect(unloaded.mock.calls.map(([, args]) => args[0])).toEqual(['print', 'bootstrap'])
+
+    const out = io()
+    const failing = runner({ [`launchctl kickstart gui/${process.getuid?.()}/${LAUNCH_AGENT_LABEL}`]: { status: 5 } })
+    expect(startService(out, { platform, runner: failing })).toBe(1)
+    expect(out.error).toHaveBeenCalledWith('launchctl kickstart failed: exit 5')
+  })
+
+  it('starts an enabled systemd unit; a disabled one is left to the caller', async () => {
+    const root = await home()
+    const platform = { kind: 'systemd' as const, file: join(root, 'cotta.service') }
+    installService(spec(root), io(), { platform, runner: runner(), user: 'u' })
+    const enabled = runner({ 'systemctl --user is-enabled cotta.service': { status: 0, stdout: 'enabled\n' } })
+    expect(startService(io(), { platform, runner: enabled })).toBe(0)
+    expect(enabled.mock.calls.at(-1)?.[1]).toEqual(['--user', 'start', 'cotta.service'])
+
+    const disabled = runner({ 'systemctl --user is-enabled cotta.service': { status: 1, stdout: 'disabled\n' } })
+    expect(startService(io(), { platform, runner: disabled })).toBe('none')
   })
 })

@@ -123,12 +123,19 @@ jobs:
       # The daemon finds new transcript files when it starts (and every half hour), so the fixture goes in first.
       - name: Put the fixture session in place
         run: apps/desktop-rs/e2e/fixture.sh
-      # install.sh ends with `cotta service install`, which reloads the LaunchAgent: launchd starts the new daemon. Not
-      # `cotta restart`: that starts it as a child of this job, which the runner kills when the job ends.
+      # install.sh ends with `cotta service install`, which reloads the LaunchAgent: launchd starts the new daemon.
       - name: Install the daemon
         run: |
           sh apps/daemon/install.sh --archive "$(ls "$RUNNER_TEMP"/daemon/*.tar.gz | head -1)"
           sleep 5
+      # A daemon this job started itself would be killed with the job's processes when it ends.
+      - name: Check that a restart stays with launchd
+        run: |
+          "$HOME/.cotta/current/bin/cotta" restart
+          served=$("$HOME/.cotta/current/bin/cotta" status --json | tail -1 | sed -n 's/.*"pid":\([0-9]*\).*/\1/p')
+          held=$(launchctl print "gui/$(id -u)/io.github.imleon.cotta" | sed -n 's/^[[:space:]]*pid = //p')
+          echo "server pid $served, LaunchAgent pid $held"
+          [ -n "$served" ] && [ "$served" = "$held" ]
       - name: Install the app
         run: |
           osascript -e 'tell application id "io.github.imleon.cotta.desktop" to quit' 2>/dev/null || true

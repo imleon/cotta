@@ -187,6 +187,38 @@ export function uninstallService(io: Io, options: { platform?: ServicePlatform; 
   return 0
 }
 
+/**
+ * Starts the server through its installed service, so launchd or systemd keeps managing it: restarts it after a crash,
+ * and does not lose it when the shell that ran `cotta start` (a CI job, an SSH session) goes away. A LaunchAgent that is
+ * installed but not loaded is loaded; a systemd unit that is not enabled counts as not installed. 'none' when there is no
+ * service to start: the caller starts the server itself. The server must not be running: a service started next to one
+ * fails on its lock.
+ */
+export function startService(io: Io, options: { platform?: ServicePlatform; runner?: ServiceRunner } = {}): 'none' | number {
+  const runner = options.runner ?? run
+  const platform = options.platform ?? servicePlatform({ runner })
+  if (platform.kind === 'none' || !existsSync(platform.file)) return 'none'
+  if (platform.kind === 'launchd') {
+    const target = `${launchdDomain()}/${LAUNCH_AGENT_LABEL}`
+    const loaded = runner('launchctl', ['print', target]).status === 0
+    // Loading runs it (RunAtLoad); a loaded one that stopped cleanly is started again.
+    const args = loaded ? ['kickstart', target] : ['bootstrap', launchdDomain(), platform.file]
+    const result = runner('launchctl', args)
+    if (result.status !== 0) {
+      io.error(`launchctl ${args[0]} failed: ${result.stderr.trim() || `exit ${result.status}`}`)
+      return 1
+    }
+    return 0
+  }
+  if (runner('systemctl', ['--user', 'is-enabled', SYSTEMD_UNIT]).stdout.trim() !== 'enabled') return 'none'
+  const result = runner('systemctl', ['--user', 'start', SYSTEMD_UNIT])
+  if (result.status !== 0) {
+    io.error(`systemctl --user start ${SYSTEMD_UNIT} failed: ${result.stderr.trim() || `exit ${result.status}`}`)
+    return 1
+  }
+  return 0
+}
+
 export function serviceStatus(io: Io, options: { platform?: ServicePlatform; runner?: ServiceRunner } = {}): number {
   const runner = options.runner ?? run
   const platform = options.platform ?? servicePlatform({ runner })

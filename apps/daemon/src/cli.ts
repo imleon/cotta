@@ -25,9 +25,10 @@ import {
 const HELP = `Usage: cotta <command> [options]
 
 Commands:
-  start [-f|--foreground]                          Start the server (background by default)
-  stop                                             Stop the running server
-  restart                                          Restart the server in the background
+  start [-f|--foreground]                          Start the server: through its service when installed, else in the
+                                                   background (-f: in this terminal)
+  stop                                             Stop the running server (its service does not restart it)
+  restart                                          Stop, then start as above
   status [--json]                                  Show whether the server is running (--json: for clients such as Desktop)
   identity                                         Show this machine's identity fingerprint
   register [--cloud <url>] [--name <name>] [--replace]
@@ -105,10 +106,18 @@ async function prepareStart(): Promise<number | null> {
   return null
 }
 
+/**
+ * Starts the server in the background: through the installed service when there is one, so launchd or systemd keeps it
+ * (a server spawned here dies with whatever ran this, such as a CI job), else as a detached process.
+ */
 async function startBackground(): Promise<number> {
   // The daemon's own lock still rejects anyone who slips in between setup and spawn.
   const prepared = await prepareStart()
   if (prepared !== null) return prepared
+
+  const viaService = (await import('./service.js')).startService({ log: console.log, error: console.error })
+  if (viaService === 0) return awaitStart(null, ' by its service')
+  if (viaService !== 'none') return viaService
 
   mkdirSync(dirname(logFilePath()), { recursive: true })
   const logFd = openSync(logFilePath(), 'a')
@@ -122,23 +131,32 @@ async function startBackground(): Promise<number> {
     exitCode = code ?? 1
   })
   child.unref()
+  return awaitStart({ pid: child.pid, exited: () => exitCode }, '')
+}
 
+/**
+ * Waits for the server to answer: the `child` spawned here, or with none any server (a service's may restart before it
+ * answers).
+ */
+async function awaitStart(child: { pid: number | undefined; exited: () => number | null } | null, how: string): Promise<number> {
   const deadline = Date.now() + START_TIMEOUT_MS
   while (Date.now() < deadline) {
+    const exitCode = child?.exited() ?? null
     if (exitCode !== null) {
       console.error(`Cotta failed to start (exit ${exitCode}). Last log lines from ${logFilePath()}:`)
       console.error(logTail())
       return 1
     }
     const record = readPidRecord()
-    if (record && record.pid === child.pid && (await responds(record))) {
-      console.log(`Cotta started at ${serverUrl(record)} (pid ${record.pid}).`)
+    if (record && (!child || record.pid === child.pid) && (await responds(record))) {
+      console.log(`Cotta started${how} at ${serverUrl(record)} (pid ${record.pid}).`)
       console.log(`Logs: ${logFilePath()}`)
       return 0
     }
     await sleep(200)
   }
-  console.error(`Cotta is still starting (pid ${child.pid}); check ${logFilePath()} or run \`cotta status\`.`)
+  console.error(`Cotta has not answered yet; run \`cotta status\` later. Last log lines from ${logFilePath()}:`)
+  console.error(logTail())
   return 1
 }
 

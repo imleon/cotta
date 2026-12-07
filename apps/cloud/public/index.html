@@ -631,16 +631,6 @@
             heading('Cotta account', action('Sign out', signOut)),
             element('p', { className: 'muted' }, 'Signed in with GitHub as ', element('strong', { textContent: githubLogin }), '.'),
           ),
-          section(
-            heading('Signed-in apps'),
-            element(
-              'p',
-              { className: 'muted small' },
-              'Cotta Desktop signs in to use your machines: every machine of your account admits a signed-in app. See and revoke them on ',
-              element('a', { href: '#/machines', textContent: 'Machines & apps' }),
-              '.',
-            ),
-          ),
           section(heading('Signed-in browsers'), element('p', { className: 'muted small', textContent: 'Browsers signed in to this console.' }), list),
         )
       }

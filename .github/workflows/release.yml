@@ -84,6 +84,15 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      # The unit tests and lints of apps/desktop-rs: they need macOS, so they run here rather than in ci.yml.
+      - name: Check and test
+        working-directory: apps/desktop-rs
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
       - name: Check the signing identity
         run: |
           security find-identity -v -p codesigning | grep -q '"Cotta Local Signing"' \

@@ -1,10 +1,10 @@
 [package]
-name = "cotta-api"
+name = "cotta-protocol"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Machine API v2 types, generated from packages/shared/schema/machine-api-v2.json."
+description = "Machine API v2 types, generated from packages/shared/schema/machine-api-v2.json (until the Rust types become the source)."
 
 [dependencies]
 serde = { workspace = true }

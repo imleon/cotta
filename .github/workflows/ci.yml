@@ -27,6 +27,19 @@ jobs:
       - run: cargo build --release --locked --manifest-path apps/shim/Cargo.toml
       - run: npm run test
 
+  # Crates shared by the daemon and the app (crates/, Rust): identity and grant formats, the Machine API types.
+  crates:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
   # The shim that holds Claude Code's pipes (apps/shim, Rust).
   shim:
     runs-on: ubuntu-latest

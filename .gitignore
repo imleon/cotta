@@ -24,3 +24,4 @@ out/
 release/
 .DS_Store
 apps/shim/target/
+crates/target/

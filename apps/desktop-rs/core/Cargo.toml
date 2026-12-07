@@ -7,7 +7,8 @@ publish.workspace = true
 description = "Cotta desktop core: connections, client key, Machine API v2 client and events. No Rune dependency."
 
 [dependencies]
-cotta-api = { workspace = true }
+cotta-auth = { workspace = true }
+cotta-protocol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }

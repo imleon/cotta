@@ -1,6 +1,6 @@
 //! A session's timeline as the app holds it: the turns loaded so far, kept current by the session's event stream
 //! (docs/next-generation/daemon-api.md §3.4.1).
-use cotta_api::{SessionEventV2, SessionStateV2, SessionTimelineV2, TimelineBlockV2, TurnV2};
+use cotta_protocol::{SessionEventV2, SessionStateV2, SessionTimelineV2, TimelineBlockV2, TurnV2};
 use serde_json::Value;
 
 /// Decodes a turn, keeping it when one of its blocks is of a kind this app doesn't know (a newer daemon's): that block

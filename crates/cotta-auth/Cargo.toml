@@ -1,0 +1,14 @@
+[package]
+name = "cotta-auth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Cotta's identity and trust formats, shared by the daemon and the app: key ids and fingerprints, the signed messages, and account access grants."
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = "0.22"
+ed25519-dalek = "2"
+sha2 = "0.10"

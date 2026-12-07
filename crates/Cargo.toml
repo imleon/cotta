@@ -1,0 +1,17 @@
+# Crates shared by the daemon and the app (docs/next-generation/daemon.md §6): the Machine API contract, and identity,
+# grant and signature formats. The daemon itself joins here when the Rust rewrite lands. apps/desktop-rs (macOS only,
+# Rune) is its own workspace and uses these by path.
+[workspace]
+resolver = "3"
+members = ["cotta-auth", "cotta-protocol"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["serde", "v4"] }

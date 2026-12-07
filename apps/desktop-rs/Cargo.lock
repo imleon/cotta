@@ -732,16 +732,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
-name = "cotta-api"
+name = "cotta-auth"
 version = "0.0.1"
 dependencies = [
- "prettyplease",
- "schemars",
+ "base64 0.22.1",
+ "ed25519-dalek",
  "serde",
  "serde_json",
- "syn 2.0.119",
- "typify",
- "uuid",
+ "sha2",
 ]
 
 [[package]]
@@ -749,7 +747,8 @@ name = "cotta-core"
 version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
- "cotta-api",
+ "cotta-auth",
+ "cotta-protocol",
  "ed25519-dalek",
  "futures-util",
  "libc",
@@ -770,13 +769,26 @@ dependencies = [
 name = "cotta-desktop"
 version = "0.0.1"
 dependencies = [
- "cotta-api",
  "cotta-core",
+ "cotta-protocol",
  "futures-util",
  "rune",
  "rune-kit",
  "serde_json",
  "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "cotta-protocol"
+version = "0.0.1"
+dependencies = [
+ "prettyplease",
+ "schemars",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+ "typify",
  "uuid",
 ]
 

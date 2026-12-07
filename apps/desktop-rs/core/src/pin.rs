@@ -8,16 +8,13 @@ use std::time::Duration;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use sha2::{Digest, Sha256};
 
 /// What a pinned connection's error says when the certificate is another one; see `certificate_mismatch`.
 pub(crate) const MISMATCH: &str = "cotta-certificate-mismatch";
 
 /// `sha256:<hex>` of a certificate's DER, as daemons report it.
 pub fn fingerprint(der: &[u8]) -> String {
-    let digest = Sha256::digest(der);
-    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    format!("sha256:{hex}")
+    cotta_auth::certificate_fingerprint(der)
 }
 
 #[derive(Debug)]

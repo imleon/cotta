@@ -11,7 +11,7 @@ name = "cotta"
 path = "src/main.rs"
 
 [dependencies]
-cotta-api = { workspace = true }
+cotta-protocol = { workspace = true }
 cotta-core = { workspace = true }
 rune = { workspace = true }
 rune-kit = { workspace = true, features = ["markdown", "syntax"] }

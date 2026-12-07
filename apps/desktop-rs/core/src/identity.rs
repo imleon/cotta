@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signer, SigningKey};
-use sha2::{Digest, Sha256};
 
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {
@@ -123,7 +122,7 @@ impl ClientIdentity {
         ClientIdentity {
             key,
             public_key: URL_SAFE_NO_PAD.encode(raw),
-            client_id: URL_SAFE_NO_PAD.encode(Sha256::digest(raw)),
+            client_id: cotta_auth::key_id(&raw),
         }
     }
 
@@ -147,14 +146,13 @@ impl ClientIdentity {
     }
 }
 
-/// What a trusted client signs to sign in: bound to one machine, one client and one nonce (`clientAuthMessageText`).
-pub fn client_auth_message(machine_fingerprint: &str, client_id: &str, nonce: &str) -> String {
-    format!("cotta-client-auth:v1\n{machine_fingerprint}\n{client_id}\n{nonce}")
-}
+/// What a client signs to sign in: bound to one machine, one client and one nonce.
+pub use cotta_auth::client_auth_message;
 
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    use sha2::{Digest, Sha256};
 
     use super::*;
 

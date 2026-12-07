@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cotta_api as api;
+use cotta_protocol as api;
 use futures_util::{Stream, StreamExt};
 use reqwest::Method;
 use serde::Deserialize;

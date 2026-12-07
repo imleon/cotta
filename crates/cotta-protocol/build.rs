@@ -3,7 +3,7 @@
 use std::path::Path;
 
 fn main() {
-    let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packages/shared/schema/machine-api-v2.json");
+    let schema = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/shared/schema/machine-api-v2.json");
     println!("cargo:rerun-if-changed={}", schema.display());
     let text = std::fs::read_to_string(&schema).expect("read machine-api-v2.json");
     let root: schemars::schema::RootSchema = serde_json::from_str(&text).expect("parse machine-api-v2.json");

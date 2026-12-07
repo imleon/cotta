@@ -1,16 +1,18 @@
 //! Followers: the sessions apps are watching, kept current as their transcripts grow (daemon-api.md §3.4.1). A
 //! follower holds the session's timeline, reads what is appended, and numbers the events it makes: `seq` is
 //! `<epoch>-<n>`, the epoch telling one follower from the next, so a client resumes (`Last-Event-ID`) only from events
-//! this follower still has; otherwise it gets a `reset` and reads the timeline again. The transcript is the only
-//! source: nothing else makes events yet (the runtime adds the text being streamed).
-use std::collections::{HashMap, VecDeque};
+//! this follower still has; otherwise it gets a `reset` and reads the timeline again. The transcript makes the
+//! timeline's events; the runtime adds the session's state, whether its latest turn runs, and the text Claude Code is
+//! streaming (a provisional block, replaced by the transcript's once its line is written).
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cotta_protocol::timeline::{TimelineEvent, Turn};
+use cotta_protocol::sessions::SessionState;
+use cotta_protocol::timeline::{Block, BlockContent, TimelineEvent, Turn};
 use tokio::sync::broadcast;
 
 use super::{Timeline, parse_lines, parse_with_offsets};
@@ -36,6 +38,10 @@ pub struct Follower {
     consumed: u64,
     head: Vec<u8>,
     timeline: Timeline,
+    /// The runtime says the latest turn runs.
+    running: bool,
+    /// The block Claude Code is streaming, in its turn, until the transcript has it.
+    streaming: Option<(String, Block)>,
     buffer: VecDeque<Numbered>,
     sender: broadcast::Sender<Numbered>,
 }
@@ -49,20 +55,64 @@ pub enum Resume {
 }
 
 impl Follower {
-    fn load(path: PathBuf, epoch: u64) -> std::io::Result<Follower> {
-        let bytes = std::fs::read(&path)?;
+    /// A follower of the transcript at `path`; a new session's, not written yet, starts empty.
+    fn load(path: PathBuf, epoch: u64, running: bool) -> std::io::Result<Follower> {
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
         let (_, consumed) = parse_with_offsets(&bytes, 0);
         let lines = parse_lines(&bytes[..consumed as usize]);
+        let mut timeline = Timeline::new(&lines);
+        timeline.set_running(running);
         Ok(Follower {
             epoch,
             path,
             seq: 0,
             consumed,
             head: bytes[..bytes.len().min(HEAD)].to_vec(),
-            timeline: Timeline::new(&lines),
+            timeline,
+            running,
+            streaming: None,
             buffer: VecDeque::new(),
             sender: broadcast::channel(BUFFER).0,
         })
+    }
+
+    /// The block being streamed, with its turn, while the transcript does not have it yet.
+    pub fn streaming(&self) -> Option<&(String, Block)> {
+        self.streaming.as_ref()
+    }
+
+    fn set_running(&mut self, running: bool) {
+        self.running = running;
+        for event in self.timeline.set_running(running) {
+            self.emit(event);
+        }
+    }
+
+    /// A block Claude Code started streaming: shown at once, its text following as deltas.
+    fn stream_block(&mut self, turn_id: String, block: Block) {
+        self.streaming = Some((turn_id.clone(), block.clone()));
+        self.emit(TimelineEvent::Block { turn_id, block });
+    }
+
+    fn stream_delta(&mut self, block_id: &str, append: &str) {
+        let Some((turn_id, block)) = self.streaming.as_mut().filter(|(_, b)| b.id == block_id) else {
+            return;
+        };
+        match &mut block.content {
+            BlockContent::AssistantText { text, .. } => text.push_str(append),
+            BlockContent::Thinking { text, .. } => text.get_or_insert_with(String::new).push_str(append),
+            _ => return,
+        }
+        let event = TimelineEvent::BlockDelta {
+            turn_id: turn_id.clone(),
+            block_id: block_id.to_owned(),
+            append: append.to_owned(),
+        };
+        self.emit(event);
     }
 
     pub fn seq(&self) -> String {
@@ -123,7 +173,12 @@ impl Follower {
 
     /// Reads what was appended; the whole file again when it was replaced, shortened or forked.
     pub fn poll(&mut self) -> std::io::Result<()> {
-        let mut file = std::fs::File::open(&self.path)?;
+        let mut file = match std::fs::File::open(&self.path) {
+            Ok(file) => file,
+            // A new session's transcript, not written yet.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && self.consumed == 0 => return Ok(()),
+            Err(error) => return Err(error),
+        };
         let size = file.metadata()?.len();
         let mut head = vec![0; (size as usize).min(HEAD)];
         file.read_exact(&mut head)?;
@@ -150,11 +205,19 @@ impl Follower {
             Some(events) => events.into_iter().for_each(|e| self.emit(e)),
             None => return self.reload(),
         }
+        // The transcript has the streamed block now (its event replaced the provisional one).
+        let landed = self
+            .streaming
+            .as_ref()
+            .is_some_and(|(_, block)| self.timeline.turns().iter().flat_map(|t| &t.blocks).any(|b| b.id == block.id));
+        if landed {
+            self.streaming = None;
+        }
         Ok(())
     }
 
     fn reload(&mut self) -> std::io::Result<()> {
-        let fresh = Follower::load(self.path.clone(), self.epoch)?;
+        let fresh = Follower::load(self.path.clone(), self.epoch, self.running)?;
         self.consumed = fresh.consumed;
         self.head = fresh.head;
         self.timeline = fresh.timeline;
@@ -176,11 +239,68 @@ pub struct Live {
     epochs: AtomicU64,
     /// File changes are watched: polling is only the safety net.
     watched: AtomicBool,
+    /// What the runtime says, kept for followers started later: each session's state, and which run a turn.
+    states: Mutex<HashMap<String, SessionState>>,
+    running: Mutex<HashSet<String>>,
+    /// Where the transcripts of sessions the runtime started will be (before Claude Code writes them).
+    paths: Mutex<HashMap<String, PathBuf>>,
 }
 
 impl Live {
     pub fn get(&self, session_id: &str) -> Option<Arc<Mutex<Follower>>> {
         self.followers.lock().unwrap().get(session_id).map(|f| f.follower.clone())
+    }
+
+    /// The session's running state, as the runtime last set it (idle when it never did).
+    pub fn state(&self, session_id: &str) -> SessionState {
+        self.states.lock().unwrap().get(session_id).cloned().unwrap_or_default()
+    }
+
+    pub fn running(&self, session_id: &str) -> bool {
+        self.running.lock().unwrap().contains(session_id)
+    }
+
+    /// The runtime's state for a session: kept, and sent to its watchers when it changed.
+    pub fn set_state(&self, session_id: &str, state: SessionState) {
+        let changed = self.states.lock().unwrap().insert(session_id.to_owned(), state.clone()).as_ref() != Some(&state);
+        if changed && let Some(follower) = self.get(session_id) {
+            follower.lock().unwrap().emit(TimelineEvent::State { state });
+        }
+    }
+
+    /// Whether the session's latest turn runs, as the runtime says.
+    pub fn set_running(&self, session_id: &str, running: bool) {
+        let changed = if running {
+            self.running.lock().unwrap().insert(session_id.to_owned())
+        } else {
+            self.running.lock().unwrap().remove(session_id)
+        };
+        if changed && let Some(follower) = self.get(session_id) {
+            follower.lock().unwrap().set_running(running);
+        }
+    }
+
+    /// A block Claude Code started streaming in the session's turn `turn_id`.
+    pub fn stream_block(&self, session_id: &str, turn_id: &str, block: Block) {
+        if let Some(follower) = self.get(session_id) {
+            follower.lock().unwrap().stream_block(turn_id.to_owned(), block);
+        }
+    }
+
+    /// Text streamed onto that block.
+    pub fn stream_delta(&self, session_id: &str, block_id: &str, append: &str) {
+        if let Some(follower) = self.get(session_id) {
+            follower.lock().unwrap().stream_delta(block_id, append);
+        }
+    }
+
+    /// Where a session the runtime started keeps its transcript, before it exists.
+    pub fn set_path(&self, session_id: &str, path: PathBuf) {
+        self.paths.lock().unwrap().insert(session_id.to_owned(), path);
+    }
+
+    pub fn path(&self, session_id: &str) -> Option<PathBuf> {
+        self.paths.lock().unwrap().get(session_id).cloned()
     }
 
     /// Says that file changes are watched (and followers woken), so they need not poll often.
@@ -204,7 +324,7 @@ impl Live {
         }
         // Epochs start from the clock, so a restarted daemon never reuses one.
         let epoch = crate::auth::now_ms() * 1000 + self.epochs.fetch_add(1, Ordering::Relaxed) % 1000;
-        let follower = Arc::new(Mutex::new(Follower::load(path, epoch)?));
+        let follower = Arc::new(Mutex::new(Follower::load(path, epoch, self.running(session_id))?));
         let wake = Arc::new(tokio::sync::Notify::new());
         followers.insert(
             session_id.to_owned(),
@@ -271,7 +391,7 @@ mod tests {
             format!("{}\n", json!({ "type": "user", "uuid": "p1", "message": { "content": "one" } })),
         )
         .unwrap();
-        let mut follower = Follower::load(path.clone(), 7).unwrap();
+        let mut follower = Follower::load(path.clone(), 7, false).unwrap();
         assert_eq!(follower.seq(), "7-0");
         assert_eq!(follower.turns().len(), 1);
 
@@ -313,6 +433,58 @@ mod tests {
         follower.poll().unwrap();
         assert!(matches!(&*follower.buffer.back().unwrap().1, TimelineEvent::Reset));
         assert_eq!(follower.turns()[0].meta.turn_id, "p1b");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_streamed_block_shows_until_the_transcript_has_it() {
+        let dir = std::env::temp_dir().join(format!("cotta-live-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        // A new session: no transcript yet.
+        let mut follower = Follower::load(path.clone(), 3, true).unwrap();
+        follower.poll().unwrap();
+        assert!(follower.turns().is_empty());
+        std::fs::write(
+            &path,
+            format!("{}\n", json!({ "type": "user", "uuid": "p1", "message": { "content": "one" } })),
+        )
+        .unwrap();
+        follower.poll().unwrap();
+
+        let block = Block {
+            id: "m1:0".into(),
+            timestamp_ms: None,
+            content: BlockContent::AssistantText {
+                text: String::new(),
+                streaming: true,
+            },
+        };
+        follower.stream_block("p1".into(), block);
+        follower.stream_delta("m1:0", "h");
+        follower.stream_delta("other", "x");
+        follower.stream_delta("m1:0", "i");
+        let deltas: Vec<_> = follower
+            .buffer
+            .iter()
+            .filter_map(|(_, e)| match &**e {
+                TimelineEvent::BlockDelta { append, .. } => Some(append.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, ["h", "i"]);
+        assert!(matches!(&follower.streaming().unwrap().1.content, BlockContent::AssistantText { text, .. } if text == "hi"));
+
+        append(
+            &path,
+            json!({ "type": "assistant", "uuid": "a1", "parentUuid": "p1",
+                    "message": { "id": "m1", "content": [{ "type": "text", "text": "hi" }] } }),
+        );
+        follower.poll().unwrap();
+        assert!(follower.streaming().is_none());
+        assert!(
+            matches!(&*follower.buffer.back().unwrap().1, TimelineEvent::Block { block, .. } if block.id == "m1:0" && matches!(&block.content, BlockContent::AssistantText { streaming: false, .. }))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

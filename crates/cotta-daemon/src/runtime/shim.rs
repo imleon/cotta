@@ -335,7 +335,7 @@ fn strip_newline(line: &mut Vec<u8>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The shim is this crate's own `cotta shim`; in unit tests, the workspace's standalone build of the same code.

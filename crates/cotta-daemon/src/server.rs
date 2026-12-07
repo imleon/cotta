@@ -32,6 +32,7 @@ pub struct ServerState {
     pub authenticator: Authenticator,
     pub machine: Machine,
     pub history: Arc<crate::history::sessions::History>,
+    pub runtime: Arc<crate::runtime::session::Manager>,
 }
 
 /// A v2 error response.
@@ -46,6 +47,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v2/auth/challenge", post(challenge))
         .route("/api/v2/auth/session", post(open_session).get(current_session))
         .merge(crate::session_routes::routes())
+        .merge(crate::runtime_routes::routes())
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not_found") })
         .layer(middleware::from_fn_with_state(state.clone(), require_session))
         .with_state(state)
@@ -175,13 +177,18 @@ mod tests {
         let home = crate::home::Home {
             root: std::env::temp_dir().join(format!("cotta-server-{}", rand::random::<u64>())),
         };
+        let history = Arc::new(crate::history::sessions::History::open(&home, projects.clone()).unwrap());
+        // Short: the shims' socket paths must fit.
+        let sockets = std::path::PathBuf::from(format!("/tmp/cv-{:08x}", rand::random::<u32>()));
+        let config = crate::runtime::session::tests::config(&sockets, &projects, crate::runtime::session::IDLE_CLOSE);
         let state = ServerState {
             authenticator: Authenticator::new(Arc::new(move || Some(trust.clone())), "SHA256:machine".into(), Arc::new(|| 1_000)),
             machine: Machine {
                 public_key: "machine-key".into(),
                 fingerprint: "SHA256:machine".into(),
             },
-            history: Arc::new(crate::history::sessions::History::open(&home, projects).unwrap()),
+            runtime: crate::runtime::session::Manager::new(config, history.live.clone()),
+            history,
         };
         router(Arc::new(state))
     }
@@ -377,6 +384,141 @@ mod tests {
             (StatusCode::NOT_FOUND, Some("session_not_found"))
         );
         let _ = std::fs::remove_dir_all(projects);
+    }
+
+    #[tokio::test]
+    async fn runs_a_session_over_the_api() {
+        let fixture = Fixture::new();
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("cotta-run-{}", rand::random::<u64>()));
+        let (projects, work) = (root.join("claude/projects"), root.join("work"));
+        std::fs::create_dir_all(projects.join("-seed")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let seed = json!({ "type": "user", "uuid": "p1", "cwd": work, "message": { "content": "earlier" } });
+        std::fs::write(projects.join("-seed/s0.jsonl"), format!("{seed}\n")).unwrap();
+        let app = app_reading(&fixture, projects.clone());
+        let token = sign_in(&app, &fixture).await;
+        let project_id = crate::history::projects::project_id(&work);
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let turn = json!({ "turnId": turn_id, "text": "please approve" });
+
+        let (status, accepted) = call(
+            &app,
+            "POST",
+            &format!("/api/v2/projects/{project_id}/sessions"),
+            Some(&token),
+            Some(turn.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(accepted["turnId"], turn_id.as_str());
+        let session_id = accepted["sessionId"].as_str().unwrap().to_owned();
+        let session = format!("/api/v2/sessions/{session_id}");
+        let state = loop {
+            let (status, state) = call(&app, "GET", &session, Some(&token), None).await;
+            assert_eq!(status, StatusCode::OK);
+            if state["phase"] == "waiting" {
+                break state;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(state["owner"], "cotta");
+        assert_eq!(state["activeTurnId"], turn_id.as_str());
+        let request_id = state["pendingApprovals"][0]["requestId"].as_str().unwrap();
+        // The session is listed as waiting.
+        let (_, sessions) = call(&app, "GET", &format!("/api/v2/projects/{project_id}/sessions"), Some(&token), None).await;
+        let listed = sessions["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["sessionId"] == session_id.as_str())
+            .cloned();
+        assert_eq!(listed.unwrap()["activity"], "waiting");
+        let (status, body) = call(
+            &app,
+            "POST",
+            &format!("{session}/turns"),
+            Some(&token),
+            Some(json!({ "turnId": uuid::Uuid::new_v4(), "text": "x" })),
+        )
+        .await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (StatusCode::CONFLICT, Some("session_busy"))
+        );
+
+        let (status, _) = call(
+            &app,
+            "POST",
+            &format!("{session}/permissions/{request_id}"),
+            Some(&token),
+            Some(json!({ "decision": "allow" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, body) = call(
+            &app,
+            "POST",
+            &format!("{session}/permissions/{request_id}"),
+            Some(&token),
+            Some(json!({ "decision": "allow" })),
+        )
+        .await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("request_not_found"))
+        );
+        loop {
+            let (_, state) = call(&app, "GET", &session, Some(&token), None).await;
+            if state["phase"] == "idle" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (_, page) = call(&app, "GET", &format!("{session}/timeline"), Some(&token), None).await;
+        assert_eq!(page["turns"][0]["turnId"], turn_id.as_str());
+        assert!(
+            page["turns"][0]["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["kind"] == "tool_call")
+        );
+
+        // A retry is answered as before; the session's options change for the turns to come.
+        let (status, retried) = call(&app, "POST", &format!("{session}/turns"), Some(&token), Some(turn)).await;
+        assert_eq!((status, retried["replayed"].as_bool()), (StatusCode::OK, Some(true)));
+        let (_, state) = call(&app, "PATCH", &session, Some(&token), Some(json!({ "model": "opus" }))).await;
+        assert_eq!(state["turnOptions"]["model"], "opus");
+        let (status, body) = call(
+            &app,
+            "POST",
+            &format!("{session}/turns"),
+            Some(&token),
+            Some(json!({ "turnId": "not-a-uuid", "text": "x" })),
+        )
+        .await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("invalid_turn_id"))
+        );
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/api/v2/sessions/nope/turns",
+            Some(&token),
+            Some(json!({ "turnId": turn_id, "text": "x" })),
+        )
+        .await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("session_not_found"))
+        );
+        let (status, _) = call(&app, "POST", &format!("{session}/interrupt"), Some(&token), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     async fn call(

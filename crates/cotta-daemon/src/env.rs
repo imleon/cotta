@@ -190,7 +190,8 @@ pub fn probe_shell_environment(shell: &str, timeout: Duration) -> Option<BTreeMa
     parse_probe(&output?, &marker)
 }
 
-fn now_iso() -> String {
+/// Now, as `2026-01-01T00:00:00.000Z`.
+pub fn now_iso() -> String {
     let ms = crate::auth::now_ms();
     let (secs, millis) = ((ms / 1000) as i64, ms % 1000);
     let days = secs.div_euclid(86_400);

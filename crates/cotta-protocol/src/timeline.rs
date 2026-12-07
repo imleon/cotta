@@ -402,6 +402,8 @@ pub enum TimelineEvent {
     Block { turn_id: String, block: Block },
     /// Text streamed onto a block (`assistant_text`, `thinking`); never before the block itself.
     BlockDelta { turn_id: String, block_id: String, append: String },
+    /// The session's running state changed (replaces it whole).
+    State { state: crate::sessions::SessionState },
     /// The events since the client's `seq` are gone: read the timeline again.
     Reset,
 }

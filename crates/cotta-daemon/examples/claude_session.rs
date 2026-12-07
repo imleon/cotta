@@ -49,8 +49,12 @@ async fn main() -> anyhow::Result<()> {
         init["models"].as_array().map_or(0, Vec::len),
         init["commands"].as_array().map_or(0, Vec::len)
     );
-    claude.send_user(&json!({ "type": "user", "session_id": "", "parent_tool_use_id": null,
-                              "message": { "role": "user", "content": prompt } }));
+    let turn_id = uuid::Uuid::new_v4().to_string();
+    println!("turn {turn_id}");
+    claude.send_user(
+        &json!({ "type": "user", "session_id": "", "parent_tool_use_id": null, "uuid": turn_id,
+                              "entrypoint": "cotta", "message": { "role": "user", "content": prompt } }),
+    );
     let mut deltas = 0;
     while let Some(event) = tokio::time::timeout(Duration::from_secs(120), incoming.recv()).await? {
         let t = started.elapsed().as_secs_f64();

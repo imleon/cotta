@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cotta_protocol::sessions::{List, ProjectSummary, SessionActivity, SessionSummary};
+use cotta_protocol::sessions::{List, ProjectSummary, SessionActivity, SessionPhase, SessionSummary};
 use cotta_protocol::timeline::{FullToolResult, Turn};
 
 use super::index::{self, Index};
@@ -153,11 +153,11 @@ impl History {
                         last_activity_ms: summary.last_activity_ms,
                         last_prompt: summary.last_prompt,
                         turn_count: summary.turn_count,
-                        // Running, waiting and external come with the runtime.
-                        activity: if summary.last_turn_failed {
-                            SessionActivity::Failed
-                        } else {
-                            SessionActivity::Idle
+                        activity: match self.live.state(id).phase {
+                            SessionPhase::Busy => SessionActivity::Running,
+                            SessionPhase::Waiting => SessionActivity::Waiting,
+                            _ if summary.last_turn_failed => SessionActivity::Failed,
+                            _ => SessionActivity::Idle,
                         },
                         worktree: place.worktree,
                         branch: place.branch,
@@ -193,6 +193,23 @@ impl History {
         paginate(items, |p| (p.last_activity_ms.unwrap_or(0), p.project_id.clone()), cursor, limit)
     }
 
+    /// A project's directory, from the sessions in it.
+    pub fn project_path(&self, project_id: &str) -> anyhow::Result<Option<PathBuf>> {
+        Ok(self
+            .catalog()?
+            .into_iter()
+            .find(|l| l.session.project_id == project_id)
+            .map(|l| l.project))
+    }
+
+    /// The directory a session works in (where it started).
+    pub fn cwd(&self, session_id: &str) -> anyhow::Result<Option<PathBuf>> {
+        let Some(path) = self.transcript(session_id).filter(|p| p.is_file()) else {
+            return Ok(None);
+        };
+        Ok(self.index.summary(session_id, &path)?.cwd.map(PathBuf::from))
+    }
+
     /// A project's sessions, most recently active first.
     pub fn sessions(&self, project_id: &str, cursor: Option<&str>, limit: usize) -> Result<List<SessionSummary>, ListError> {
         let sessions: Vec<SessionSummary> = self
@@ -207,24 +224,45 @@ impl History {
         paginate(sessions, |s| (s.last_activity_ms.unwrap_or(0), s.session_id.clone()), cursor, limit)
     }
 
-    /// The transcript of a session, in whichever project folder it is.
+    /// The transcript of a session, in whichever project folder it is; for one Cotta started, where it will be until
+    /// Claude Code writes it.
     pub fn transcript(&self, session_id: &str) -> Option<PathBuf> {
         if !valid_session_id(session_id) {
             return None;
         }
         let name = format!("{session_id}.jsonl");
         std::fs::read_dir(&self.projects)
-            .ok()?
-            .flatten()
-            .map(|project| project.path().join(&name))
-            .find(|path| path.is_file())
+            .ok()
+            .and_then(|folders| {
+                folders
+                    .flatten()
+                    .map(|project| project.path().join(&name))
+                    .find(|path| path.is_file())
+            })
+            .or_else(|| self.live.path(session_id))
     }
 
     /// One page of a session's timeline, newest turns last; None when there is no such session (or turn `before`).
     pub fn timeline(&self, session_id: &str, before: Option<&str>, limit: usize) -> anyhow::Result<Option<TimelinePage>> {
-        if let Some(follower) = self.live.get(session_id) {
+        let follower = match self.live.get(session_id) {
+            Some(follower) => Some(follower),
+            // A session Cotta started, not written yet: its follower has it as it comes.
+            None if self.transcript(session_id).is_some_and(|p| !p.is_file()) => self.follow(session_id)?,
+            None => None,
+        };
+        if let Some(follower) = follower {
             let follower = follower.lock().unwrap();
-            return Ok(page_of(follower.turns(), before, limit).map(|(turns, before)| TimelinePage {
+            let Some((mut turns, before)) = page_of(follower.turns(), before, limit) else {
+                return Ok(None);
+            };
+            // The block being streamed, which the transcript does not have yet.
+            if let Some((turn_id, block)) = follower.streaming()
+                && let Some(turn) = turns.iter_mut().find(|t| &t.meta.turn_id == turn_id)
+                && !turn.blocks.iter().any(|b| b.id == block.id)
+            {
+                turn.blocks.push(block.clone());
+            }
+            return Ok(Some(TimelinePage {
                 turns,
                 before,
                 seq: follower.seq(),
@@ -232,7 +270,7 @@ impl History {
         }
         let Some(path) = self.transcript(session_id) else { return Ok(None) };
         let entry = self.index.entry(session_id, &path)?;
-        Ok(entry.page(before, limit, false)?.map(|page| TimelinePage {
+        Ok(entry.page(before, limit, self.live.running(session_id))?.map(|page| TimelinePage {
             turns: page.turns,
             before: page.before,
             seq: format!("o{}", entry.consumed),

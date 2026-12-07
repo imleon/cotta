@@ -13,6 +13,7 @@ pub mod home;
 pub mod identity;
 pub mod record;
 pub mod runtime;
+pub mod runtime_routes;
 pub mod server;
 pub mod service;
 pub mod session_routes;
@@ -41,6 +42,18 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
     let records = Arc::new(record::RecordReader::new(home.clone()));
     let heartbeat_now = Arc::new(tokio::sync::Notify::new());
     let trust = records.clone();
+    let history = Arc::new(history::sessions::History::open(&home, history::sessions::claude_projects_dir())?);
+    let runtime = runtime::session::Manager::new(
+        runtime::session::Config {
+            shim: vec![std::env::current_exe()?.to_string_lossy().into_owned(), "shim".into()],
+            socket_dir: runtime::shim::socket_dir(&home.root)?,
+            projects_dir: history::sessions::claude_projects_dir(),
+            env: env::login_session_environment(env::read_detected(&home).as_ref()),
+            claude: None,
+            idle_close: runtime::session::IDLE_CLOSE,
+        },
+        history.live.clone(),
+    );
     let state = Arc::new(server::ServerState {
         authenticator: auth::Authenticator::new(
             Arc::new(move || trust.trust()),
@@ -51,7 +64,8 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
             public_key: identity.public_key.clone(),
             fingerprint: identity.fingerprint.clone(),
         },
-        history: Arc::new(history::sessions::History::open(&home, history::sessions::claude_projects_dir())?),
+        history,
+        runtime,
     });
     println!(
         "Cotta {} (machine {}, certificate {})",

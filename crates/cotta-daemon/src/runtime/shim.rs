@@ -175,6 +175,16 @@ impl Shim {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(errors);
+        // systemd-run reaches the user's manager over the session bus: what it needs, as this process found it.
+        if !systemd_scope().is_empty() {
+            for name in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+                if let Some(value) = std::env::var_os(name)
+                    && !launch.env.iter().any(|(k, _)| k == name)
+                {
+                    command.env(name, value);
+                }
+            }
+        }
         // The shim calls setsid() itself; it is only reaped here, never stopped with this process.
         let mut child = command.spawn().with_context(|| format!("Unable to run the shim ({program})"))?;
         let started = Instant::now();

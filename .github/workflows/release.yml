@@ -120,13 +120,14 @@ jobs:
         with:
           name: desktop-rs-darwin-arm64
           path: ${{ runner.temp }}/app
-      - name: Install the daemon
-        run: sh apps/daemon/install.sh --archive "$(ls "$RUNNER_TEMP"/daemon/*.tar.gz | head -1)"
-      # The daemon finds new transcript files when it starts (and every half hour), so it restarts after.
+      # The daemon finds new transcript files when it starts (and every half hour), so the fixture goes in first.
       - name: Put the fixture session in place
+        run: apps/desktop-rs/e2e/fixture.sh
+      # install.sh ends with `cotta service install`, which reloads the LaunchAgent: launchd starts the new daemon. Not
+      # `cotta restart`: that starts it as a child of this job, which the runner kills when the job ends.
+      - name: Install the daemon
         run: |
-          apps/desktop-rs/e2e/fixture.sh
-          "$HOME/.cotta/current/bin/cotta" restart
+          sh apps/daemon/install.sh --archive "$(ls "$RUNNER_TEMP"/daemon/*.tar.gz | head -1)"
           sleep 5
       - name: Install the app
         run: |

@@ -292,6 +292,11 @@ impl Claude {
         self.shim.outdated()
     }
 
+    /// Lets go of Claude Code, which runs on under its shim for a later daemon (see [`Claude::attach`]).
+    pub fn detach(&self) {
+        self.shim.detach();
+    }
+
     /// Sends a user message (stream-json input).
     pub fn send_user(&self, message: &Value) -> bool {
         self.write(message)

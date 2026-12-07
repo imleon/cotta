@@ -232,7 +232,8 @@ impl Shim {
         let (commands, mut outgoing) = mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(async move {
             while let Some(bytes) = outgoing.recv().await {
-                if write.write_all(&bytes).await.is_err() {
+                // Nothing to write: let go (see `detach`).
+                if bytes.is_empty() || write.write_all(&bytes).await.is_err() {
                     break;
                 }
             }
@@ -305,6 +306,12 @@ impl Shim {
     /// Closes Claude Code's stdin: it exits once done.
     pub fn close_input(&self) -> bool {
         self.send(b"E\n".to_vec())
+    }
+
+    /// Lets go of the shim: the connection closes once what was sent before is written, and Claude Code runs on, for
+    /// a later daemon to take over.
+    pub fn detach(&self) -> bool {
+        self.send(Vec::new())
     }
 
     /// Everything up to `seq` is handled: the shim drops it.

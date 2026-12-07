@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::claude::{self, Claude, Incoming};
+use super::records::{Records, RuntimeRecord};
 use super::shim;
 use crate::history::live::Live;
 
@@ -38,6 +39,8 @@ pub struct Config {
     /// Claude Code's executable; found on the environment's PATH when none.
     pub claude: Option<String>,
     pub idle_close: Duration,
+    /// Where runtime records are kept, for a later daemon to take the shims over; none keeps no records.
+    pub records: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -90,6 +93,8 @@ struct Inner {
     idle_token: u64,
     /// Whether the session's transcript exists, so Claude Code resumes it.
     started: bool,
+    /// The shim the session's runtime record names.
+    saved_socket: Option<PathBuf>,
 }
 
 struct Session {
@@ -103,6 +108,7 @@ struct Session {
 pub struct Manager {
     config: Config,
     live: Arc<Live>,
+    records: Option<Records>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
 
@@ -135,10 +141,84 @@ fn now_ms() -> u64 {
 impl Manager {
     pub fn new(config: Config, live: Arc<Live>) -> Arc<Manager> {
         Arc::new(Manager {
+            records: config.records.clone().map(Records::new),
             config,
             live,
             sessions: Mutex::default(),
         })
+    }
+
+    /// Takes over the shims a previous daemon left running. A shim that is gone, or will not take this daemon, is
+    /// forgotten: what its Claude Code wrote is in the transcript. The number taken over.
+    pub async fn recover(self: &Arc<Self>) -> usize {
+        let Some(records) = &self.records else { return 0 };
+        let mut recovered = 0;
+        for record in records.list() {
+            if self.knows(&record.session_id) {
+                continue;
+            }
+            let attached = match record.socket.exists() {
+                true => Claude::attach(&record.socket, 0).await,
+                false => Err(anyhow::anyhow!("its shim has exited")),
+            };
+            let (claude, incoming) = match attached {
+                Ok(attached) => attached,
+                Err(failure) => {
+                    println!("Not taking over session {}: {failure:#}", record.session_id);
+                    records.delete(&record.session_id, &record.socket);
+                    continue;
+                }
+            };
+            let session = self.session_or_new(&record.session_id, &record.cwd, true);
+            let generation = {
+                let mut inner = session.inner.lock().unwrap();
+                inner.generation += 1;
+                inner.claude = Some(claude.clone());
+                inner.applied = record.applied;
+                inner.accepted = record.accepted.into();
+                inner.state.turn_options = record.turn_options;
+                inner.state.background_tasks = record.background_tasks;
+                inner.state.active_turn_id = record.active_turn_id;
+                if inner.state.active_turn_id.is_some() {
+                    self.live.set_running(&session.id, true);
+                } else {
+                    self.schedule_idle_close(&session, &mut inner);
+                }
+                self.publish(&session, &mut inner);
+                inner.generation
+            };
+            tokio::spawn(self.clone().drive(session.clone(), generation, claude, incoming));
+            recovered += 1;
+        }
+        recovered
+    }
+
+    /// Before the daemon exits: a session busy with a turn, a request or background tasks is left to run under its
+    /// shim (its record saved), for the next daemon to take over; an idle one is closed, which costs less than a
+    /// process kept. Waits a little for those to exit, so their shims do not wait for a daemon that will not come.
+    pub async fn shutdown(&self) {
+        let sessions: Vec<Arc<Session>> = self.sessions.lock().unwrap().values().cloned().collect();
+        let mut closing = Vec::new();
+        for session in sessions {
+            let mut inner = session.inner.lock().unwrap();
+            let Some(claude) = inner.claude.clone() else { continue };
+            if phase(&inner.state) == SessionPhase::Idle {
+                claude.close(CLOSE_GRACE);
+                closing.push(session.clone());
+            } else {
+                // Its record stays; this daemon forgets it (its driver's end changes nothing).
+                inner.generation += 1;
+                inner.claude = None;
+                inner.saved_socket = None;
+                claude.detach();
+            }
+        }
+        for _ in 0..60 {
+            if closing.iter().all(|s| s.inner.lock().unwrap().claude.is_none()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// The session's state; idle when Cotta does not run it.
@@ -169,6 +249,7 @@ impl Manager {
                         streaming: Streaming::default(),
                         idle_token: 0,
                         started,
+                        saved_socket: None,
                     }),
                     lifecycle: tokio::sync::Mutex::new(()),
                 })
@@ -181,6 +262,28 @@ impl Manager {
         inner.state.phase = phase(&inner.state);
         inner.state.owner = inner.claude.is_some().then_some(SessionOwner::Cotta);
         self.live.set_state(&session.id, inner.state.clone());
+        let Some(records) = &self.records else { return };
+        match &inner.claude {
+            Some(claude) => {
+                records.save(&RuntimeRecord {
+                    session_id: session.id.clone(),
+                    cwd: session.cwd.clone(),
+                    socket: claude.socket().to_owned(),
+                    pid: claude.pid(),
+                    active_turn_id: inner.state.active_turn_id.clone(),
+                    background_tasks: inner.state.background_tasks.clone(),
+                    turn_options: inner.state.turn_options.clone(),
+                    applied: inner.applied.clone(),
+                    accepted: inner.accepted.iter().cloned().collect(),
+                });
+                inner.saved_socket = Some(claude.socket().to_owned());
+            }
+            None => {
+                if let Some(socket) = inner.saved_socket.take() {
+                    records.delete(&session.id, &socket);
+                }
+            }
+        }
     }
 
     /// Starts a new session in `cwd` with its first turn.

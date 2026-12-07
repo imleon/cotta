@@ -56,6 +56,7 @@ pub(crate) fn config(dir: &Path, projects_dir: &Path, idle_close: Duration) -> C
         ],
         claude: Some(fake_claude()),
         idle_close,
+        records: Some(dir.join("runtimes")),
     }
 }
 
@@ -257,4 +258,49 @@ async fn an_idle_claude_code_is_closed() {
     assert_eq!(state.last_error, None);
     // The session's options outlive its Claude Code.
     assert_eq!(state.turn_options.permission_mode.as_deref(), Some("acceptEdits"));
+}
+
+#[tokio::test]
+async fn a_busy_session_outlives_the_daemon_and_is_taken_over() {
+    let setup = setup(IDLE_CLOSE);
+    let records = setup.dir.join("runtimes");
+    let idle = setup.manager.create(&setup.cwd, turn("hi")).await.unwrap().session_id;
+    let busy = setup.manager.create(&setup.cwd, turn("please approve")).await.unwrap().session_id;
+    until(&setup.manager, &idle, settled).await;
+    let before = until(&setup.manager, &busy, |s| s.phase == SessionPhase::Waiting).await;
+    assert_eq!(std::fs::read_dir(&records).unwrap().count(), 2);
+
+    // The daemon stops: the idle session closes, the busy one runs on under its shim.
+    setup.manager.shutdown().await;
+    assert!(!records.join(format!("{idle}.json")).exists());
+    assert!(records.join(format!("{busy}.json")).exists());
+
+    // The next daemon takes it over; the unanswered request comes again.
+    let live = Arc::new(Live::default());
+    let next = Manager::new(config(&setup.dir, &setup.dir.join("claude/projects"), IDLE_CLOSE), live.clone());
+    assert_eq!(next.recover().await, 1);
+    let state = until(&next, &busy, |s| s.phase == SessionPhase::Waiting).await;
+    assert_eq!(state.active_turn_id, before.active_turn_id);
+    assert_eq!(state.owner, Some(SessionOwner::Cotta));
+    assert!(live.running(&busy));
+    let approval = &state.pending_approvals[0];
+    assert_eq!(approval.tool_use_id, before.pending_approvals[0].tool_use_id);
+    let allow = PermissionDecision {
+        decision: PermissionChoice::Allow,
+        message: None,
+    };
+    next.decide(&busy, &approval.request_id, allow).unwrap();
+    until(&next, &busy, settled).await;
+    assert!(transcript(&setup, &busy).contains("allowed"));
+    // A retry of the turn it took over is still answered as before.
+    let retry = SubmitTurn {
+        turn_id: before.active_turn_id.unwrap(),
+        ..turn("please approve")
+    };
+    assert!(next.submit(&busy, None, retry).await.unwrap().replayed);
+
+    // Idle now: the next shutdown closes it, and its record goes.
+    next.shutdown().await;
+    assert!(!records.join(format!("{busy}.json")).exists());
+    assert_eq!(next.state(&busy).owner, None);
 }

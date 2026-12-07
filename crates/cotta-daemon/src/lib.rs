@@ -51,9 +51,14 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
             env: env::login_session_environment(env::read_detected(&home).as_ref()),
             claude: None,
             idle_close: runtime::session::IDLE_CLOSE,
+            records: Some(home.root.join("runtimes")),
         },
         history.live.clone(),
     );
+    let recovered = runtime.recover().await;
+    if recovered > 0 {
+        println!("Took over {recovered} running session(s).");
+    }
     let state = Arc::new(server::ServerState {
         authenticator: auth::Authenticator::new(
             Arc::new(move || trust.trust()),
@@ -65,7 +70,7 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
             fingerprint: identity.fingerprint.clone(),
         },
         history,
-        runtime,
+        runtime: runtime.clone(),
     });
     println!(
         "Cotta {} (machine {}, certificate {})",
@@ -122,6 +127,8 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
         _ = terminate.recv() => {}
     }
     listener.close();
+    // Busy sessions run on under their shims, for the next daemon; idle ones close.
+    runtime.shutdown().await;
     println!("Cotta stopped.");
     Ok(true)
 }

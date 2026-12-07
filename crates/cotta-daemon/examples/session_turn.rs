@@ -32,6 +32,7 @@ async fn main() -> anyhow::Result<()> {
             env: cotta_daemon::env::login_session_environment(None),
             claude: None,
             idle_close: Duration::from_secs(1),
+            records: None,
         },
         live.clone(),
     );

@@ -1,10 +1,13 @@
 name: Deploy cloud
 
-# Deploys apps/cloud (the Worker and its D1 migrations) to Cloudflare. Only run by hand: migrations change the
-# production database. The token is the cloud-production environment's CLOUDFLARE_API_TOKEN, an API token (not the
+# Deploys apps/cloud (the Worker and its D1 migrations) to Cloudflare. Only a run by hand deploys: migrations change
+# the production database. A push that changes this file only checks, so an edit to it is tried before it is needed. The token is the cloud-production environment's CLOUDFLARE_API_TOKEN, an API token (not the
 # Global API Key) with Workers Scripts Edit and D1 Edit on this one account. The Worker's own secrets
 # (GITHUB_CLIENT_SECRET, ACCESS_GRANT_KEYS) live in Cloudflare and a deploy keeps them.
 on:
+  push:
+    branches: [main, 'feat/**']
+    paths: [.github/workflows/deploy-cloud.yml]
   workflow_dispatch:
     inputs:
       check_only:
@@ -46,5 +49,5 @@ jobs:
         working-directory: apps/cloud
         run: npx wrangler d1 migrations list cotta-cloud --remote
       - name: Deploy
-        if: ${{ !inputs.check_only }}
+        if: github.event_name == 'workflow_dispatch' && !inputs.check_only
         run: npm run deploy --workspace @cotta/cloud

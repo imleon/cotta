@@ -109,7 +109,71 @@ fn new_socket_path(dir: &Path) -> PathBuf {
     dir.join(format!("{:012x}.sock", rand::random::<u64>() >> 16))
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+/// Starts a shim at `socket` (`mode` is its mode and options, as `["terminal", "--cols", "80"]`) running
+/// `launch.command`, and connects to it. Its start-up errors go to `<socket>.err`, left for the caller to remove.
+pub async fn spawn(launch: &Launch, socket: &Path, mode: &[String]) -> anyhow::Result<UnixStream> {
+    let errors = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(with_suffix(socket, ".err"))?;
+    std::fs::set_permissions(with_suffix(socket, ".err"), std::fs::Permissions::from_mode(0o600))?;
+    let argv: Vec<String> = systemd_scope().iter().chain(&launch.shim).cloned().collect();
+    let (program, prefix) = argv.split_first().context("no shim program")?;
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(prefix)
+        .args(mode)
+        .arg("--socket")
+        .arg(socket)
+        .arg("--cwd")
+        .arg(&launch.cwd)
+        .arg("--")
+        .arg(&launch.command)
+        .args(&launch.args)
+        .env_clear()
+        .envs(launch.env.iter().map(|(k, v)| (k, v)))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(errors);
+    // systemd-run reaches the user's manager over the session bus: what it needs, as this process found it.
+    if !systemd_scope().is_empty() {
+        for name in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+            if let Some(value) = std::env::var_os(name)
+                && !launch.env.iter().any(|(k, _)| k == name)
+            {
+                command.env(name, value);
+            }
+        }
+    }
+    // The shim calls setsid() itself; it is only reaped here, never stopped with this process.
+    let mut child = command.spawn().with_context(|| format!("Unable to run the shim ({program})"))?;
+    let started = Instant::now();
+    let stream = loop {
+        match UnixStream::connect(socket).await {
+            Ok(stream) => break stream,
+            Err(error) if started.elapsed() < CONNECT_TIMEOUT => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    let reason = std::fs::read_to_string(with_suffix(socket, ".err")).unwrap_or_default();
+                    remove_leftovers(socket);
+                    bail!("The shim exited before it accepted a connection ({status}): {}", reason.trim());
+                }
+                let _ = error;
+                tokio::time::sleep(CONNECT_RETRY).await;
+            }
+            Err(error) => {
+                let _ = child.start_kill();
+                bail!("Unable to reach the shim at {}: {error}", socket.display());
+            }
+        }
+    };
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    Ok(stream)
+}
+
+pub fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
@@ -151,64 +215,7 @@ impl Shim {
     /// Starts Claude Code under a new shim and connects to it.
     pub async fn start(launch: &Launch) -> anyhow::Result<(Shim, mpsc::UnboundedReceiver<Event>)> {
         let socket = new_socket_path(&launch.socket_dir);
-        let errors = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(with_suffix(&socket, ".err"))?;
-        std::fs::set_permissions(with_suffix(&socket, ".err"), std::fs::Permissions::from_mode(0o600))?;
-        let argv: Vec<String> = systemd_scope().iter().chain(&launch.shim).cloned().collect();
-        let (program, prefix) = argv.split_first().context("no shim program")?;
-        let mut command = tokio::process::Command::new(program);
-        command
-            .args(prefix)
-            .arg("claude")
-            .arg("--socket")
-            .arg(&socket)
-            .arg("--cwd")
-            .arg(&launch.cwd)
-            .arg("--")
-            .arg(&launch.command)
-            .args(&launch.args)
-            .env_clear()
-            .envs(launch.env.iter().map(|(k, v)| (k, v)))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(errors);
-        // systemd-run reaches the user's manager over the session bus: what it needs, as this process found it.
-        if !systemd_scope().is_empty() {
-            for name in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
-                if let Some(value) = std::env::var_os(name)
-                    && !launch.env.iter().any(|(k, _)| k == name)
-                {
-                    command.env(name, value);
-                }
-            }
-        }
-        // The shim calls setsid() itself; it is only reaped here, never stopped with this process.
-        let mut child = command.spawn().with_context(|| format!("Unable to run the shim ({program})"))?;
-        let started = Instant::now();
-        let stream = loop {
-            match UnixStream::connect(&socket).await {
-                Ok(stream) => break stream,
-                Err(error) if started.elapsed() < CONNECT_TIMEOUT => {
-                    if let Ok(Some(status)) = child.try_wait() {
-                        let reason = std::fs::read_to_string(with_suffix(&socket, ".err")).unwrap_or_default();
-                        remove_leftovers(&socket);
-                        bail!("The shim exited before it accepted a connection ({status}): {}", reason.trim());
-                    }
-                    let _ = error;
-                    tokio::time::sleep(CONNECT_RETRY).await;
-                }
-                Err(error) => {
-                    let _ = child.start_kill();
-                    bail!("Unable to reach the shim at {}: {error}", socket.display());
-                }
-            }
-        };
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
+        let stream = spawn(launch, &socket, &["claude".into()]).await?;
         let connected = Shim::handshake(socket.clone(), stream, 0).await?;
         let _ = std::fs::remove_file(with_suffix(&socket, ".err"));
         Ok(connected)

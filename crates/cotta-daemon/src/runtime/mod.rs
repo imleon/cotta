@@ -5,3 +5,4 @@ pub mod external;
 pub mod records;
 pub mod session;
 pub mod shim;
+pub mod terminal;

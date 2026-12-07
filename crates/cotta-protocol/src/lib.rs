@@ -3,6 +3,7 @@
 #![allow(clippy::all, missing_docs)]
 
 pub mod sessions;
+pub mod terminals;
 pub mod timeline;
 
 include!(concat!(env!("OUT_DIR"), "/v2.rs"));

@@ -20,6 +20,7 @@ pub mod server;
 pub mod service;
 pub mod session_routes;
 pub mod settings;
+pub mod terminal_routes;
 
 use std::sync::Arc;
 
@@ -64,6 +65,16 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
     if recovered > 0 {
         println!("Took over {recovered} running session(s).");
     }
+    let terminals = Arc::new(runtime::terminal::Terminals::new(
+        vec![std::env::current_exe()?.to_string_lossy().into_owned(), "shim".into()],
+        runtime::shim::socket_dir(&home.root)?,
+        env::login_session_environment(env::read_detected(&home).as_ref()),
+        env::user_shell(),
+    ));
+    let recovered = terminals.recover().await;
+    if recovered > 0 {
+        println!("Took over {recovered} terminal(s).");
+    }
     // Kept until the daemon stops: dropping it stops the watch.
     let _external = runtime::external::watch(
         runtime::external::sessions_dir(&history::sessions::claude_projects_dir()),
@@ -89,6 +100,7 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
         history,
         runtime.clone(),
         settings,
+        terminals,
     ));
     println!(
         "Cotta {} (machine {}, certificate {})",

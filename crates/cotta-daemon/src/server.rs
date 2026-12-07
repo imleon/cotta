@@ -34,6 +34,7 @@ pub struct ServerState {
     pub history: Arc<crate::history::sessions::History>,
     pub runtime: Arc<crate::runtime::session::Manager>,
     pub settings: Arc<crate::settings::Settings>,
+    pub terminals: Arc<crate::runtime::terminal::Terminals>,
     /// Claude Code's status, once found (`machine/info`, rechecked on request).
     pub claude_cli: tokio::sync::Mutex<Option<serde_json::Value>>,
     pub started: std::time::Instant,
@@ -48,6 +49,7 @@ impl ServerState {
         history: Arc<crate::history::sessions::History>,
         runtime: Arc<crate::runtime::session::Manager>,
         settings: Arc<crate::settings::Settings>,
+        terminals: Arc<crate::runtime::terminal::Terminals>,
     ) -> ServerState {
         ServerState {
             authenticator,
@@ -55,6 +57,7 @@ impl ServerState {
             history,
             runtime,
             settings,
+            terminals,
             claude_cli: tokio::sync::Mutex::new(None),
             started: std::time::Instant::now(),
             epoch: uuid::Uuid::new_v4().to_string(),
@@ -76,6 +79,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .merge(crate::session_routes::routes())
         .merge(crate::runtime_routes::routes())
         .merge(crate::machine_routes::routes())
+        .merge(crate::terminal_routes::routes())
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not_found") })
         .layer(middleware::from_fn_with_state(state.clone(), require_session))
         .with_state(state)
@@ -211,6 +215,12 @@ mod tests {
         let mut config = crate::runtime::session::tests::config(&sockets, &projects, crate::runtime::session::IDLE_CLOSE);
         let settings = Arc::new(crate::settings::Settings::open(home.root.join("settings.json")));
         config.settings = Some(settings.clone());
+        let terminals = Arc::new(crate::runtime::terminal::Terminals::new(
+            config.shim.clone(),
+            config.socket_dir.clone(),
+            config.env.clone(),
+            "/bin/sh".into(),
+        ));
         let state = ServerState::new(
             Authenticator::new(Arc::new(move || Some(trust.clone())), "SHA256:machine".into(), Arc::new(|| 1_000)),
             Machine {
@@ -220,6 +230,7 @@ mod tests {
             history.clone(),
             crate::runtime::session::Manager::new(config, history.live.clone()),
             settings,
+            terminals,
         );
         router(Arc::new(state))
     }
@@ -471,6 +482,71 @@ mod tests {
             (StatusCode::NOT_FOUND, Some("session_not_found"))
         );
         let _ = std::fs::remove_dir_all(projects);
+    }
+
+    #[tokio::test]
+    async fn a_terminal_over_its_websocket() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+        let fixture = Fixture::new();
+        let app = app(&fixture);
+        let token = sign_in(&app, &fixture).await;
+        let (status, info) = call(&app, "POST", "/api/v2/terminals", Some(&token), Some(json!({ "cwd": "/tmp" }))).await;
+        assert_eq!(status, StatusCode::CREATED, "{info}");
+        let id = info["terminalId"].as_str().unwrap().to_owned();
+        let (status, _) = call(&app, "POST", "/api/v2/terminals", Some(&token), Some(json!({ "cwd": "nowhere" }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // From a web page: refused.
+        let page = Request::builder()
+            .uri("/api/v2/terminals")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::ORIGIN, "https://example.com")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(page).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, app.clone()).into_future());
+        let mut request = format!("ws://{address}/api/v2/terminals/{id}/ws").into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let (_, list) = call(&app, "GET", "/api/v2/terminals", Some(&token), None).await;
+        assert_eq!(list["items"][0]["attached"], true);
+        socket
+            .send(Message::text(json!({ "type": "resize", "cols": 120, "rows": 40 }).to_string()))
+            .await
+            .unwrap();
+        socket
+            .send(Message::text(
+                json!({ "type": "input", "data": "echo $((6 * 7))-ok; exit 3\n" }).to_string(),
+            ))
+            .await
+            .unwrap();
+        let mut output = String::new();
+        let mut notice = None;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(Ok(message)) = socket.next().await {
+                match message {
+                    Message::Binary(bytes) => output.push_str(&String::from_utf8_lossy(&bytes)),
+                    Message::Text(text) => notice = Some(serde_json::from_str::<serde_json::Value>(&text).unwrap()),
+                    Message::Close(_) => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(output.contains("42-ok"), "{output:?}");
+        assert_eq!(notice, Some(json!({ "type": "exit", "exitCode": 3, "signal": null })));
+        // The shell has exited: the terminal is gone.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let (_, list) = call(&app, "GET", "/api/v2/terminals", Some(&token), None).await;
+        assert_eq!(list["items"], json!([]));
+        let (status, _) = call(&app, "DELETE", &format!("/api/v2/terminals/{id}"), Some(&token), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: Find the Release run
         id: run
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         with:
           script: |
             let id = context.payload.inputs?.release_run

@@ -86,7 +86,7 @@ pub struct Block {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum BlockContent {
     /// The turn's input, or (`queued`) a message sent while it ran.
     UserMessage {
@@ -195,7 +195,7 @@ pub enum ToolStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum ToolDisplay {
     Bash {
         command: String,
@@ -392,9 +392,21 @@ pub enum NoticeSource {
     AwaySummary,
 }
 
+/// `GET /api/v2/sessions/:id/timeline`: a page of turns, oldest first, and the `seq` to follow it from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelinePage {
+    pub turns: Vec<Turn>,
+    /// For `?before=`: the page before this one; none at the start of the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// For the events' `Last-Event-ID`: what this page already shows.
+    pub seq: String,
+}
+
 /// A session's events (`GET .../events`), each with the session's `seq`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum TimelineEvent {
     /// A turn is new or its metadata changed (status, duration, models, tokens, subagents).
     TurnMeta { turn: TurnMeta },

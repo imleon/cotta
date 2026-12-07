@@ -66,17 +66,7 @@ pub fn valid_session_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// A page of the timeline and the `seq` to follow it from.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TimelinePage {
-    pub turns: Vec<Turn>,
-    /// For `?before=`: the page before this one; none at the start of the session.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub before: Option<String>,
-    /// For the events' `Last-Event-ID`: what this page already shows.
-    pub seq: String,
-}
+pub use cotta_protocol::timeline::TimelinePage;
 
 pub struct History {
     projects: PathBuf,

@@ -44,6 +44,9 @@ pub struct Projector {
     abandoned: HashMap<String, u32>,
     /// Whether the session is running a turn now (the runtime knows; the transcript does not say).
     running: bool,
+    /// How background tasks ended, by the tool use that started them: known up front when projecting a page, whose
+    /// notifications come in later turns.
+    tasks: HashMap<String, TaskState>,
 }
 
 /// Milliseconds since the epoch from an ISO 8601 UTC time (`2026-11-27T16:13:58.149Z`).
@@ -213,8 +216,31 @@ impl Projector {
         }
     }
 
+    /// For a page: what later turns report about this page's background tasks.
+    pub fn with_tasks(mut self, tasks: HashMap<String, TaskState>) -> Projector {
+        self.tasks = tasks;
+        self
+    }
+
     pub fn turns(&self) -> &[Turn] {
         &self.turns
+    }
+
+    /// How the background tasks started so far ended (those that did), by the tool use that started them.
+    pub fn task_outcomes(&self) -> HashMap<String, TaskState> {
+        self.turns
+            .iter()
+            .flat_map(|t| &t.blocks)
+            .filter_map(|b| match &b.content {
+                BlockContent::ToolCall(call) => Some((call.tool_use_id.clone(), call.task.clone()?)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Ends the latest turn: on a page, the next turn (not on the page) ended it.
+    pub fn close_last(&mut self) {
+        self.close(&mut Vec::new());
     }
 
     /// The events for what changed, in order (a turn's metadata before its blocks).
@@ -503,6 +529,9 @@ impl Projector {
                 call.file_mutation = tools::file_mutation(&call.tool_name, &call.input, output);
                 if matches!(call.tool_name.as_str(), "Agent" | "Task") {
                     call.subagent = tools::subagent(&call.input, output);
+                    if let (Some(agent), Some(task)) = (&mut call.subagent, &call.task) {
+                        agent.status = Some(task.status.clone());
+                    }
                 }
                 if let Some(ToolDisplay::Question { answers, .. }) = &mut call.display {
                     *answers = output["answers"].as_object().cloned();
@@ -607,7 +636,7 @@ impl Projector {
                             result: None,
                             file_mutation: None,
                             subagent: None,
-                            task: None,
+                            task: self.tasks.get(tool_use_id).cloned(),
                         })),
                     };
                     let b = self.add(t, block, changes);

@@ -31,6 +31,7 @@ pub struct Machine {
 pub struct ServerState {
     pub authenticator: Authenticator,
     pub machine: Machine,
+    pub history: Arc<crate::history::sessions::History>,
 }
 
 /// A v2 error response.
@@ -44,6 +45,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v2/machine/health", get(health))
         .route("/api/v2/auth/challenge", post(challenge))
         .route("/api/v2/auth/session", post(open_session).get(current_session))
+        .merge(crate::session_routes::routes())
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not_found") })
         .layer(middleware::from_fn_with_state(state.clone(), require_session))
         .with_state(state)
@@ -164,15 +166,157 @@ mod tests {
     use crate::auth::tests::Fixture;
 
     fn app(fixture: &Fixture) -> Router {
+        app_reading(fixture, std::env::temp_dir().join("cotta-server-no-projects"))
+    }
+
+    /// An app whose daemon reads transcripts from `projects`.
+    fn app_reading(fixture: &Fixture, projects: std::path::PathBuf) -> Router {
         let trust = fixture.trust();
+        let home = crate::home::Home {
+            root: std::env::temp_dir().join(format!("cotta-server-{}", rand::random::<u64>())),
+        };
         let state = ServerState {
             authenticator: Authenticator::new(Arc::new(move || Some(trust.clone())), "SHA256:machine".into(), Arc::new(|| 1_000)),
             machine: Machine {
                 public_key: "machine-key".into(),
                 fingerprint: "SHA256:machine".into(),
             },
+            history: Arc::new(crate::history::sessions::History::open(&home, projects).unwrap()),
         };
         router(Arc::new(state))
+    }
+
+    /// Signs in as the fixture's app; its session token.
+    async fn sign_in(app: &Router, fixture: &Fixture) -> String {
+        let (_, challenge) = call(
+            app,
+            "POST",
+            "/api/v2/auth/challenge",
+            None,
+            Some(json!({ "clientId": fixture.client_id })),
+        )
+        .await;
+        let nonce = challenge["nonce"].as_str().unwrap();
+        let session = json!({
+            "clientId": fixture.client_id, "nonce": nonce,
+            "signature": fixture.sign("SHA256:machine", nonce), "grant": fixture.grant(900, 100_000),
+        });
+        let (_, opened) = call(app, "POST", "/api/v2/auth/session", None, Some(session)).await;
+        opened["token"].as_str().unwrap().to_owned()
+    }
+
+    /// Reads server-sent events from a response until `done` says so (or a few seconds pass): their ids and data.
+    async fn read_events(body: Body, done: impl Fn(&[(String, serde_json::Value)]) -> bool) -> Vec<(String, serde_json::Value)> {
+        let mut body = body;
+        let mut text = String::new();
+        let mut events = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !done(&events) && tokio::time::Instant::now() < deadline {
+            let Ok(Some(Ok(frame))) = tokio::time::timeout(std::time::Duration::from_millis(500), body.frame()).await else {
+                continue;
+            };
+            if let Ok(data) = frame.into_data() {
+                text.push_str(&String::from_utf8_lossy(&data));
+            }
+            while let Some(end) = text.find("\n\n") {
+                let chunk: String = text.drain(..end + 2).collect();
+                let id = chunk.lines().find_map(|l| l.strip_prefix("id: ")).unwrap_or_default().to_owned();
+                if let Some(data) = chunk.lines().find_map(|l| l.strip_prefix("data: ")) {
+                    events.push((id, serde_json::from_str(data).unwrap()));
+                }
+            }
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn streams_what_is_appended_and_resumes_from_the_last_event() {
+        use std::io::Write;
+        let fixture = Fixture::new();
+        let projects = std::env::temp_dir().join(format!("cotta-projects-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(projects.join("-w")).unwrap();
+        let path = projects.join("-w/s1.jsonl");
+        std::fs::write(
+            &path,
+            format!("{}\n", json!({ "type": "user", "uuid": "p1", "message": { "content": "one" } })),
+        )
+        .unwrap();
+        let app = app_reading(&fixture, projects.clone());
+        let token = sign_in(&app, &fixture).await;
+        let (_, page) = call(&app, "GET", "/api/v2/sessions/s1/timeline", Some(&token), None).await;
+        let seq = page["seq"].as_str().unwrap().to_owned();
+
+        let request = |last: &str| {
+            Request::builder()
+                .uri("/api/v2/sessions/s1/events")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("last-event-id", last)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let response = app.clone().oneshot(request(&seq)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let answer = json!({ "type": "assistant", "uuid": "a1", "parentUuid": "p1",
+                             "message": { "id": "m1", "content": [{ "type": "text", "text": "hi" }] } });
+        writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{answer}").unwrap();
+        let events = read_events(response.into_body(), |e| !e.is_empty()).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].1["type"], "block");
+        assert_eq!(events[0].1["block"]["text"], "hi");
+
+        // A second answer while the client is away: on reconnecting it gets just that one.
+        let later = json!({ "type": "assistant", "uuid": "a2", "parentUuid": "a1",
+                            "message": { "id": "m2", "content": [{ "type": "text", "text": "again" }] } });
+        writeln!(std::fs::OpenOptions::new().append(true).open(&path).unwrap(), "{later}").unwrap();
+        tokio::time::sleep(crate::history::live::POLL_INTERVAL * 3).await;
+        let response = app.clone().oneshot(request(&events[0].0)).await.unwrap();
+        let replayed = read_events(response.into_body(), |e| !e.is_empty()).await;
+        assert_eq!(replayed[0].1["block"]["text"], "again");
+        // A seq from elsewhere: read the timeline again.
+        let response = app.clone().oneshot(request("1-1")).await.unwrap();
+        let reset = read_events(response.into_body(), |e| !e.is_empty()).await;
+        assert_eq!(reset[0].1["type"], "reset");
+        let _ = std::fs::remove_dir_all(projects);
+    }
+
+    #[tokio::test]
+    async fn serves_a_sessions_timeline_a_page_at_a_time() {
+        let fixture = Fixture::new();
+        let projects = std::env::temp_dir().join(format!("cotta-projects-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(projects.join("-w")).unwrap();
+        let lines: String = (1..=3)
+            .map(|i| {
+                let parent = (i > 1).then(|| format!("p{}", i - 1));
+                let line = json!({ "type": "user", "uuid": format!("p{i}"), "parentUuid": parent,
+                                   "message": { "content": format!("prompt {i}") } });
+                format!("{line}\n")
+            })
+            .collect();
+        std::fs::write(projects.join("-w/s1.jsonl"), lines).unwrap();
+        let app = app_reading(&fixture, projects.clone());
+        let (status, _) = call(&app, "GET", "/api/v2/sessions/s1/timeline", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let token = sign_in(&app, &fixture).await;
+        let (status, page) = call(&app, "GET", "/api/v2/sessions/s1/timeline?limit=2", Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["turns"].as_array().unwrap().len(), 2);
+        assert_eq!(page["turns"][1]["turnId"], "p3");
+        assert_eq!(page["before"], "p2");
+        assert!(page["seq"].as_str().unwrap().starts_with('o'));
+        let (_, older) = call(&app, "GET", "/api/v2/sessions/s1/timeline?before=p2", Some(&token), None).await;
+        assert_eq!(older["turns"][0]["turnId"], "p1");
+        assert_eq!(older.get("before"), None);
+        let (status, body) = call(&app, "GET", "/api/v2/sessions/s1/timeline?before=x", Some(&token), None).await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("turn_not_found"))
+        );
+        let (status, body) = call(&app, "GET", "/api/v2/sessions/nope/timeline", Some(&token), None).await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("session_not_found"))
+        );
+        let _ = std::fs::remove_dir_all(projects);
     }
 
     async fn call(

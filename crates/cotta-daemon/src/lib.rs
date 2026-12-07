@@ -14,6 +14,7 @@ pub mod identity;
 pub mod record;
 pub mod server;
 pub mod service;
+pub mod session_routes;
 
 use std::sync::Arc;
 
@@ -49,6 +50,7 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
             public_key: identity.public_key.clone(),
             fingerprint: identity.fingerprint.clone(),
         },
+        history: Arc::new(history::sessions::History::open(&home, history::sessions::claude_projects_dir())?),
     });
     println!(
         "Cotta {} (machine {}, certificate {})",

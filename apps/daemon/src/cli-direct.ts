@@ -21,6 +21,23 @@ type Io = { log(message: string): void; error(message: string): void; sleep(ms: 
 
 const LISTEN_WAIT_MS = 30_000
 
+/** A port the system hands out free on `host` that is also free on loopback (all of Cotta's listeners share one). */
+async function freePortOn(host: string): Promise<number | null> {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const port = await new Promise<number | null>((resolve) => {
+      const probe = createServer()
+      probe.once('error', () => resolve(null))
+      probe.listen(0, host, () => {
+        const address = probe.address()
+        probe.close(() => resolve(typeof address === 'object' && address ? address.port : null))
+      })
+    })
+    if (port === null) return null
+    if (await portFree(LOOPBACK_HOST, port)) return port
+  }
+  return null
+}
+
 /** Whether `port` on `host` is free to listen on (asked of the system, not guessed). */
 function portFree(host: string, port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -84,15 +101,27 @@ export async function connectCommand(options: { listen?: string; remove?: string
   try {
     const settings = new SqliteSettingsStore(db)
     const config = readDirectConfig(settings)
-    const port = explicitPort ?? config.port ?? DEFAULT_DIRECT_PORT
-    const url = directUrl(found.address, port)
-    // The server may already listen there (running the command again); otherwise the port must be free there.
-    if (listenerStatus(settings, found.name)?.url !== url && !(await portFree(found.address, port))) {
-      io.error(`Port ${port} on ${found.address} is in use by another program. All of Cotta's listeners share one port: choose another with --port.`)
-      return 1
+    let port = explicitPort ?? config.port ?? DEFAULT_DIRECT_PORT
+    // The server may already listen there (running the command again); otherwise the port must be free there. One Cotta
+    // chose (another user's Cotta on this host may hold it) moves to a free one, and every listener with it.
+    let moved = false
+    if (listenerStatus(settings, found.name)?.url !== directUrl(found.address, port) && !(await portFree(found.address, port))) {
+      const free = explicitPort === null && !config.portFixed ? await freePortOn(found.address) : null
+      if (free === null) {
+        io.error(`Port ${port} on ${found.address} is in use by another program. All of Cotta's listeners share one port: choose another with --port.`)
+        return 1
+      }
+      io.log(`Port ${port} on ${found.address} is in use by another program (another user's Cotta?); Cotta moves to port ${free}.`)
+      port = free
+      moved = true
     }
+    const url = directUrl(found.address, port)
     const certificate = loadOrCreateDirectCertificate()
-    addDirectListener(settings, { interface: found.name, family: found.family, address: options.listen, addedAtMs: Date.now() }, explicitPort ?? undefined)
+    addDirectListener(
+      settings,
+      { interface: found.name, family: found.family, address: options.listen, addedAtMs: Date.now() },
+      explicitPort !== null ? { port: explicitPort, fixed: true } : moved ? { port, fixed: false } : undefined,
+    )
     if (!readMachineRecord()) io.log('This machine is not on a Cotta account yet: run `cotta register`, then the apps of that account can use it.')
 
     // Just after `service install` (the install command) the server may still be starting.

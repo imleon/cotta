@@ -256,6 +256,36 @@ describe('DirectListener', () => {
     expect(readDirectConfig(settings)).toEqual({ port: 4443, listeners: [{ interface: 'tailscale0', family: 'IPv4', address: 'tw.local', addedAtMs: 0 }] })
   })
 
+  it("moves a port it chose when another program holds it (another user's Cotta), and keeps one the user chose", async () => {
+    // Another program on loopback, at the port this Cotta chose earlier.
+    const other = createServer()
+    await new Promise<void>((resolve) => other.listen(0, '127.0.0.1', resolve))
+    closers.push(() => new Promise<void>((resolve) => other.close(() => resolve())))
+    const taken = (other.address() as AddressInfo).port
+
+    const db = await database()
+    const settings = new SqliteSettingsStore(db)
+    const certificate = createSelfSignedCertificate()
+    const logs: string[] = []
+    writeDirectConfig(settings, { port: taken, listeners: [] })
+    const listener = new DirectListener({ app: new Hono(), settings, certificate: () => certificate, interfaces: () => ({}), log: (line) => logs.push(line) })
+    closers.push(() => listener.close())
+    await listener.reconcile()
+    const moved = readDirectConfig(settings).port
+    expect(moved).not.toBe(taken)
+    expect(listener.loopbackUrl()).toBe(`https://127.0.0.1:${moved}`)
+    expect(logs.some((line) => line.includes(`port ${taken} is in use`))).toBe(true)
+
+    const fixedDb = await database()
+    const fixedSettings = new SqliteSettingsStore(fixedDb)
+    writeDirectConfig(fixedSettings, { port: taken, portFixed: true, listeners: [] })
+    const fixed = new DirectListener({ app: new Hono(), settings: fixedSettings, certificate: () => certificate, interfaces: () => ({}), log: () => {} })
+    closers.push(() => fixed.close())
+    await fixed.reconcile()
+    expect(readDirectConfig(fixedSettings)).toEqual({ port: taken, portFixed: true, listeners: [] })
+    expect(readDirectStatus(fixedSettings)?.listeners[0]?.error).toBe('port_in_use')
+  })
+
   it('opens a session over TLS end to end: the app signs the challenge for the machine it pinned', async () => {
     const db = await database()
     const settings = new SqliteSettingsStore(db)

@@ -36,8 +36,12 @@ const listenerSchema = z.object({
 })
 export type DirectListenerConfig = z.infer<typeof listenerSchema>
 
-/** The shared port (null until first chosen) and the interfaces listened on besides loopback. */
-export type DirectConfig = { port: number | null; listeners: DirectListenerConfig[] }
+/**
+ * The shared port (null until first chosen) and the interfaces listened on besides loopback. `portFixed`: the user chose
+ * the port (`--port`); otherwise Cotta chose it, and moves it when another program (another user's Cotta on the same
+ * host, say) holds it.
+ */
+export type DirectConfig = { port: number | null; portFixed?: true; listeners: DirectListenerConfig[] }
 
 const legacyConfigSchema = z.object({
   enabled: z.literal(true),
@@ -63,21 +67,35 @@ export function readDirectConfig(settings: SettingsStore): DirectConfig {
   const stored = settings.getAll(DIRECT_SETTINGS_SCOPE)
   const port = z.number().int().min(1).max(65535).safeParse(stored.port)
   const listeners = z.array(listenerSchema).safeParse(stored.listeners)
-  if (listeners.success) return { port: port.success ? port.data : null, listeners: listeners.data }
+  const fixed = port.success && stored.portFixed === true ? { portFixed: true as const } : {}
+  if (listeners.success) return { port: port.success ? port.data : null, ...fixed, listeners: listeners.data }
   const legacy = legacyConfigSchema.safeParse(stored)
   if (legacy.success) return { port: legacy.data.port, listeners: [{ interface: legacy.data.interface, family: legacy.data.family, address: legacy.data.address, addedAtMs: 0 }] }
   return { port: port.success ? port.data : null, listeners: [] }
 }
 
 export function writeDirectConfig(settings: SettingsStore, config: DirectConfig): void {
-  settings.setMany(DIRECT_SETTINGS_SCOPE, { port: config.port ?? undefined, listeners: config.listeners, enabled: undefined, address: undefined, interface: undefined, family: undefined })
+  settings.setMany(DIRECT_SETTINGS_SCOPE, {
+    port: config.port ?? undefined,
+    portFixed: config.portFixed ?? undefined,
+    listeners: config.listeners,
+    enabled: undefined,
+    address: undefined,
+    interface: undefined,
+    family: undefined,
+  })
 }
 
-/** Adds (or renews) a listener on an interface; renewing makes it newer than any removal asked for before. */
-export function addDirectListener(settings: SettingsStore, listener: DirectListenerConfig, port?: number): DirectConfig {
+/**
+ * Adds (or renews) a listener on an interface; renewing makes it newer than any removal asked for before. `port` moves
+ * the shared port: `fixed` when the user chose it.
+ */
+export function addDirectListener(settings: SettingsStore, listener: DirectListenerConfig, port?: { port: number; fixed: boolean }): DirectConfig {
   const config = readDirectConfig(settings)
+  const fixed = port ? port.fixed : config.portFixed
   const next: DirectConfig = {
-    port: port ?? config.port,
+    port: port?.port ?? config.port,
+    ...(fixed ? { portFixed: true as const } : {}),
     listeners: [...config.listeners.filter((existing) => !(existing.interface === listener.interface && existing.family === listener.family)), listener],
   }
   writeDirectConfig(settings, next)
@@ -342,15 +360,18 @@ export class DirectListener {
     const loopbackHost = this.options.loopbackHost === undefined ? LOOPBACK_HOST : this.options.loopbackHost
     const statuses: DirectStatus['listeners'] = []
 
-    // Loopback first: it settles the port when none was chosen yet (the default, or any free one), and keeps it.
+    // Loopback first: it settles the port (the default, or any free one), and keeps it. A port Cotta chose that another
+    // program holds now (another user's Cotta on this host, started first) is moved, and every listener with it; one
+    // the user chose stays, failing.
     let loopbackError: string | null = null
     const loopback = this.running.get('loopback')
     if (loopbackHost !== null && (config.port === null || !loopback || loopback.port !== config.port)) {
       await this.stop('loopback')
       loopbackError = await this.listen('loopback', loopbackHost, config.port ?? DEFAULT_DIRECT_PORT, null)
-      if (loopbackError === 'port_in_use' && config.port === null) loopbackError = await this.listen('loopback', loopbackHost, 0, null)
+      if (loopbackError === 'port_in_use' && !config.portFixed) loopbackError = await this.listen('loopback', loopbackHost, 0, null)
       const chosen = this.running.get('loopback')?.port
-      if (config.port === null && chosen) {
+      if (chosen && chosen !== config.port) {
+        if (config.port !== null) this.log(`Direct connections: port ${config.port} is in use by another program; moved to ${chosen}.`)
         config = { ...config, port: chosen }
         writeDirectConfig(this.options.settings, config)
       }

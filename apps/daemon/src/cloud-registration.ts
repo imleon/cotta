@@ -143,8 +143,7 @@ export async function registerMachine(input: {
     return 1
   }
   const registration = machineRegistrationResponseSchema.parse(await response.json())
-  io.log(`To register this machine, open:\n\n  ${registration.verificationUrl}\n\nand confirm code ${registration.userCode}.`)
-  io.log(`Machine fingerprint: ${identity.fingerprint}`)
+  io.log(`To register this machine, open:\n\n  ${registration.verificationUrl}\n\nand check that the page shows this machine's fingerprint:\n\n  ${identity.fingerprint}\n`)
   while (now() < registration.expiresAtMs) {
     await io.sleep(registration.pollIntervalMs)
     // A failed poll (a network hiccup) is retried at the next interval.

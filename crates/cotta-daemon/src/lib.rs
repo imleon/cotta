@@ -8,6 +8,7 @@ pub mod cloud;
 pub mod control;
 pub mod direct;
 pub mod env;
+pub mod history;
 pub mod home;
 pub mod identity;
 pub mod record;

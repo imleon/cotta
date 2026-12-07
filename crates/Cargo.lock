@@ -310,6 +310,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "cotta-auth",
+ "cotta-protocol",
  "ed25519-dalek",
  "http-body-util",
  "if-addrs",

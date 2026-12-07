@@ -19,6 +19,7 @@ axum = "0.8"
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+cotta-protocol = { path = "../cotta-protocol" }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 if-addrs = "0.13"
 libc = "0.2"

@@ -238,47 +238,6 @@
         "transcriptModifiedAtMs"
       ]
     },
-    "AuthClient": {
-      "type": "object",
-      "properties": {
-        "clientId": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        },
-        "fingerprint": {
-          "type": "string"
-        },
-        "approvalMethod": {
-          "type": "string",
-          "enum": [
-            "local"
-          ]
-        },
-        "approvedAtMs": {
-          "type": "number"
-        },
-        "revokedAtMs": {
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "current": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "clientId",
-        "name",
-        "fingerprint",
-        "approvalMethod",
-        "approvedAtMs",
-        "revokedAtMs",
-        "current"
-      ]
-    },
     "ImageRef": {
       "type": "object",
       "properties": {
@@ -2241,23 +2200,6 @@
       },
       "required": [
         "text"
-      ]
-    },
-    "AuthClientListV2": {
-      "type": "object",
-      "properties": {
-        "items": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/AuthClient"
-          }
-        },
-        "nextCursor": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "items"
       ]
     },
     "MachineEventV2": {

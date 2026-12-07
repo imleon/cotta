@@ -13,7 +13,6 @@ const named = {
   EffortLevel: shared.effortLevelSchema,
   ModelCatalogItem: shared.modelCatalogItemSchema,
   SubagentNode: shared.turnSubagentNodeSchema,
-  AuthClient: shared.authClientSchema,
   ImageRef: v2.imageRefSchema,
   FileMutation: v2.fileMutationSchema,
   TodoItem: v2.todoItemSchema,
@@ -52,7 +51,6 @@ const named = {
   SubagentListV2: v2.subagentListV2Schema,
   SubagentTimelineV2: v2.subagentTimelineV2Schema,
   ToolResultTextV2: v2.toolResultTextV2Schema,
-  AuthClientListV2: v2.authClientListV2Schema,
   MachineEventV2: v2.machineEventV2Schema,
 }
 

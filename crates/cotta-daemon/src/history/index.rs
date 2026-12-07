@@ -8,7 +8,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use cotta_protocol::timeline::{BlockContent, TaskState, Turn};
+use cotta_protocol::timeline::{BlockContent, TaskState, TokenUsage, Turn, TurnStatus};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -16,7 +16,7 @@ use super::branch::{self, Node};
 use super::project::{Projector, parse_timestamp};
 use super::{Line, parse_with_offsets};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnRange {
@@ -39,9 +39,15 @@ pub struct PageContext {
 pub struct Summary {
     /// Renamed, else Claude Code's title, else the first prompt (daemon-api.md §4.1, decision 19).
     pub title: Option<String>,
+    /// Where it started (it decides the project).
     pub cwd: Option<String>,
     pub entrypoint: Option<String>,
     pub last_activity_ms: Option<u64>,
+    pub last_prompt: Option<String>,
+    pub turn_count: u32,
+    pub model: Option<String>,
+    pub usage: TokenUsage,
+    pub last_turn_failed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,11 +117,20 @@ pub fn scan(bytes: &[u8]) -> Scan {
             end: starts.get(i + 1).copied().unwrap_or(consumed),
         })
         .collect();
-    let first_prompt = projector.turns().iter().flat_map(|t| &t.blocks).find_map(|b| match &b.content {
-        BlockContent::UserMessage { text, queued: false, .. } if !text.trim().is_empty() => Some(first_line(text, 200)),
-        _ => None,
-    });
-    summary.title = custom_title.or(ai_title).or(first_prompt);
+    let prompts = || {
+        projector.turns().iter().flat_map(|t| &t.blocks).filter_map(|b| match &b.content {
+            BlockContent::UserMessage { text, queued: false, .. } if !text.trim().is_empty() => Some(first_line(text, 200)),
+            _ => None,
+        })
+    };
+    summary.title = custom_title.or(ai_title).or_else(|| prompts().next());
+    summary.last_prompt = prompts().next_back();
+    summary.turn_count = projector.turns().len() as u32;
+    summary.model = projector.turns().iter().rev().find_map(|t| t.meta.models.last().cloned());
+    for turn in projector.turns() {
+        summary.usage += turn.meta.usage;
+    }
+    summary.last_turn_failed = projector.turns().last().is_some_and(|t| t.meta.status == TurnStatus::Failed);
     Scan {
         consumed,
         turns,
@@ -232,6 +247,39 @@ impl Index {
         Ok(Index {
             connection: Mutex::new(connection),
         })
+    }
+
+    /// The session's list fields: from the index while the file is unchanged, else indexed again.
+    pub fn summary(&self, session_id: &str, path: &Path) -> anyhow::Result<Summary> {
+        let (size, mtime) = file_stamp(path)?;
+        let stored: Option<String> = self
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT summary FROM sessions WHERE session_id = ?1 AND path = ?2 AND size = ?3 AND mtime_ms = ?4",
+                params![session_id, path.to_string_lossy(), size as i64, mtime],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match stored {
+            Some(summary) => Ok(serde_json::from_str(&summary)?),
+            None => Ok(self.entry(session_id, path)?.summary),
+        }
+    }
+
+    /// Forgets the sessions not in `keep` (their transcripts are gone).
+    pub fn retain(&self, keep: &HashSet<String>) -> anyhow::Result<()> {
+        let connection = self.connection.lock().unwrap();
+        let stored: Vec<String> = connection
+            .prepare("SELECT session_id FROM sessions")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        for id in stored.iter().filter(|id| !keep.contains(*id)) {
+            connection.execute("DELETE FROM turns WHERE session_id = ?1", [id])?;
+            connection.execute("DELETE FROM sessions WHERE session_id = ?1", [id])?;
+        }
+        Ok(())
     }
 
     /// The session as indexed, indexing it again when its file changed (or moved).

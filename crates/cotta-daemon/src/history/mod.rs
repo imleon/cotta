@@ -6,6 +6,7 @@ pub mod branch;
 pub mod index;
 pub mod live;
 pub mod project;
+pub mod projects;
 pub mod sessions;
 pub mod tools;
 

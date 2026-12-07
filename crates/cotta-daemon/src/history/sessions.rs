@@ -1,12 +1,55 @@
-//! Sessions for the API: finding a session's transcript, its timeline a page at a time (from its follower when an app
-//! watches it, else from the offset index), and its events.
-use std::path::PathBuf;
+//! Sessions for the API: the projects and their sessions, finding a session's transcript, its timeline a page at a time
+//! (from its follower when an app watches it, else from the offset index), and its events.
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use cotta_protocol::sessions::{List, ProjectSummary, SessionActivity, SessionSummary};
 use cotta_protocol::timeline::Turn;
 
 use super::index::{self, Index};
 use super::live::{Follower, Live};
+use super::projects::{self, Place};
+
+/// A session in the catalog, with its project's directory.
+#[derive(Clone, Debug)]
+pub struct Listed {
+    pub project: PathBuf,
+    pub session: SessionSummary,
+}
+
+#[derive(Debug)]
+pub enum ListError {
+    ProjectNotFound,
+    InvalidCursor,
+    Failed(anyhow::Error),
+}
+
+impl From<anyhow::Error> for ListError {
+    fn from(error: anyhow::Error) -> ListError {
+        ListError::Failed(error)
+    }
+}
+
+/// A keyset page of a list kept newest first: the items after `cursor` (`<ms>:<id>`, from the item before them).
+pub fn paginate<T>(mut items: Vec<T>, key: impl Fn(&T) -> (u64, String), cursor: Option<&str>, limit: usize) -> Result<List<T>, ListError> {
+    items.sort_by_key(|item| std::cmp::Reverse(key(item)));
+    let start = match cursor {
+        None => 0,
+        Some(cursor) => {
+            let (ms, id) = cursor.split_once(':').ok_or(ListError::InvalidCursor)?;
+            let after = (ms.parse::<u64>().map_err(|_| ListError::InvalidCursor)?, id.to_owned());
+            items.iter().position(|item| key(item) < after).unwrap_or(items.len())
+        }
+    };
+    let mut page: Vec<T> = items.into_iter().skip(start).take(limit + 1).collect();
+    let next_cursor = (page.len() > limit).then(|| {
+        page.truncate(limit);
+        let (ms, id) = key(page.last().unwrap());
+        format!("{ms}:{id}")
+    });
+    Ok(List { items: page, next_cursor })
+}
 
 /// Where Claude Code keeps its transcripts: `CLAUDE_CONFIG_DIR`, else `~/.claude`; one folder per project under
 /// `projects/`.
@@ -56,6 +99,108 @@ impl History {
             index: Index::open(&home.root.join("history.sqlite"))?,
             live: Arc::new(Live::default()),
         })
+    }
+
+    /// Every session with a turn, with its list fields, indexing what changed; the index forgets the sessions whose
+    /// transcripts are gone.
+    pub fn catalog(&self) -> anyhow::Result<Vec<Listed>> {
+        let mut listed = Vec::new();
+        let mut seen = HashSet::new();
+        let mut places: HashMap<String, Place> = HashMap::new();
+        let Ok(folders) = std::fs::read_dir(&self.projects) else {
+            return Ok(listed);
+        };
+        for folder in folders.flatten() {
+            let Ok(files) = std::fs::read_dir(folder.path()) else { continue };
+            for file in files.flatten() {
+                let path = file.path();
+                let Some(id) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".jsonl")) else {
+                    continue;
+                };
+                if !valid_session_id(id) || !path.is_file() || !seen.insert(id.to_owned()) {
+                    continue;
+                }
+                let summary = match self.index.summary(id, &path) {
+                    Ok(summary) => summary,
+                    Err(failure) => {
+                        eprintln!("Indexing {}: {failure:#}", path.display());
+                        continue;
+                    }
+                };
+                if summary.turn_count == 0 {
+                    continue;
+                }
+                // Without a directory (no line says), the session stays in Claude Code's folder.
+                let place = match &summary.cwd {
+                    Some(cwd) => places.entry(cwd.clone()).or_insert_with(|| projects::place(Path::new(cwd))).clone(),
+                    None => Place {
+                        project: PathBuf::from(folder.file_name()),
+                        worktree: None,
+                        branch: None,
+                    },
+                };
+                listed.push(Listed {
+                    session: SessionSummary {
+                        session_id: id.to_owned(),
+                        project_id: projects::project_id(&place.project),
+                        title: summary.title,
+                        entrypoint: summary.entrypoint,
+                        cwd: summary.cwd,
+                        last_activity_ms: summary.last_activity_ms,
+                        last_prompt: summary.last_prompt,
+                        turn_count: summary.turn_count,
+                        // Running, waiting and external come with the runtime.
+                        activity: if summary.last_turn_failed {
+                            SessionActivity::Failed
+                        } else {
+                            SessionActivity::Idle
+                        },
+                        worktree: place.worktree,
+                        branch: place.branch,
+                        model: summary.model,
+                        usage: summary.usage,
+                    },
+                    project: place.project,
+                });
+            }
+        }
+        self.index.retain(&seen)?;
+        Ok(listed)
+    }
+
+    /// The projects, most recently active first.
+    pub fn projects(&self, cursor: Option<&str>, limit: usize) -> Result<List<ProjectSummary>, ListError> {
+        let mut projects: HashMap<String, ProjectSummary> = HashMap::new();
+        for Listed { project, session } in self.catalog()? {
+            let entry = projects.entry(session.project_id.clone()).or_insert_with(|| ProjectSummary {
+                project_id: session.project_id.clone(),
+                name: project
+                    .file_name()
+                    .map_or_else(|| project.to_string_lossy(), |n| n.to_string_lossy())
+                    .into_owned(),
+                path: project.to_string_lossy().into_owned(),
+                last_activity_ms: None,
+                session_count: 0,
+            });
+            entry.session_count += 1;
+            entry.last_activity_ms = entry.last_activity_ms.max(session.last_activity_ms);
+        }
+        let items = projects.into_values().collect();
+        paginate(items, |p| (p.last_activity_ms.unwrap_or(0), p.project_id.clone()), cursor, limit)
+    }
+
+    /// A project's sessions, most recently active first.
+    pub fn sessions(&self, project_id: &str, cursor: Option<&str>, limit: usize) -> Result<List<SessionSummary>, ListError> {
+        let sessions: Vec<SessionSummary> = self
+            .catalog()?
+            .into_iter()
+            .map(|l| l.session)
+            .filter(|s| s.project_id == project_id)
+            .collect();
+        if sessions.is_empty() {
+            return Err(ListError::ProjectNotFound);
+        }
+        paginate(sessions, |s| (s.last_activity_ms.unwrap_or(0), s.session_id.clone()), cursor, limit)
     }
 
     /// The transcript of a session, in whichever project folder it is.
@@ -109,5 +254,17 @@ mod tests {
         assert!(valid_session_id("9596c60a-7ca7-4fc0-b9b3-9a49f13d1046"));
         assert!(!valid_session_id("../x"));
         assert!(!valid_session_id(""));
+    }
+
+    #[test]
+    fn pages_newest_first_from_a_cursor() {
+        let items = vec![(5, "a"), (9, "b"), (5, "c"), (1, "d")];
+        let key = |item: &(u64, &str)| (item.0, item.1.to_owned());
+        let first = paginate(items.clone(), key, None, 2).unwrap();
+        assert_eq!(first.items, [(9, "b"), (5, "c")]);
+        assert_eq!(first.next_cursor.as_deref(), Some("5:c"));
+        let second = paginate(items.clone(), key, first.next_cursor.as_deref(), 2).unwrap();
+        assert_eq!((second.items, second.next_cursor), (vec![(5, "a"), (1, "d")], None));
+        assert!(matches!(paginate(items, key, Some("x"), 2), Err(ListError::InvalidCursor)));
     }
 }

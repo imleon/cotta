@@ -1,5 +1,7 @@
-//! `GET /api/v2/sessions/:id/timeline` and `GET /api/v2/sessions/:id/events` (daemon-api.md §3.4, §4.1): a page of
-//! turns with the `seq` it shows, then the events after that `seq` as server-sent events (`id: <seq>`,
+//! The session history (daemon-api.md §3.3, §3.4, §4.1): `GET /api/v2/projects` and
+//! `GET /api/v2/projects/:id/sessions` list them, newest first, a keyset page at a time;
+//! `GET /api/v2/sessions/:id/timeline` gives a page of turns with the `seq` it shows, and
+//! `GET /api/v2/sessions/:id/events` the events after that `seq` as server-sent events (`id: <seq>`,
 //! `data: <TimelineEvent>`). A client that cannot be brought up to date gets `{"type":"reset"}` and reads the timeline
 //! again.
 use std::convert::Infallible;
@@ -16,6 +18,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::history::live::Resume;
+use crate::history::sessions::ListError;
 use crate::server::{ServerState, error};
 
 pub const DEFAULT_PAGE: usize = 20;
@@ -23,8 +26,41 @@ pub const MAX_PAGE: usize = 100;
 
 pub fn routes() -> Router<Arc<ServerState>> {
     Router::new()
+        .route("/api/v2/projects", get(projects))
+        .route("/api/v2/projects/{project_id}/sessions", get(sessions))
         .route("/api/v2/sessions/{session_id}/timeline", get(timeline))
         .route("/api/v2/sessions/{session_id}/events", get(events))
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    cursor: Option<String>,
+    limit: Option<usize>,
+}
+
+fn list_response<T: serde::Serialize>(read: Result<Result<T, ListError>, tokio::task::JoinError>) -> Response {
+    match read {
+        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(ListError::ProjectNotFound)) => error(StatusCode::NOT_FOUND, "project_not_found"),
+        Ok(Err(ListError::InvalidCursor)) => error(StatusCode::BAD_REQUEST, "invalid_cursor"),
+        Ok(Err(ListError::Failed(failure))) => {
+            eprintln!("Listing sessions: {failure:#}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "history_unavailable")
+        }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "history_unavailable"),
+    }
+}
+
+async fn projects(State(state): State<Arc<ServerState>>, Query(query): Query<ListQuery>) -> Response {
+    let limit = query.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    let history = state.history.clone();
+    list_response(tokio::task::spawn_blocking(move || history.projects(query.cursor.as_deref(), limit)).await)
+}
+
+async fn sessions(State(state): State<Arc<ServerState>>, Path(project_id): Path<String>, Query(query): Query<ListQuery>) -> Response {
+    let limit = query.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    let history = state.history.clone();
+    list_response(tokio::task::spawn_blocking(move || history.sessions(&project_id, query.cursor.as_deref(), limit)).await)
 }
 
 #[derive(Deserialize)]

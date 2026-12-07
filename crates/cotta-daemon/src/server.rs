@@ -280,6 +280,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lists_projects_and_their_sessions() {
+        let fixture = Fixture::new();
+        let projects = std::env::temp_dir().join(format!("cotta-projects-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(projects.join("-w")).unwrap();
+        let session = |id: &str, cwd: &str, at: &str, prompt: &str| {
+            let line = json!({ "type": "user", "uuid": format!("{id}-p"), "cwd": cwd, "timestamp": at, "entrypoint": "cli",
+                               "message": { "content": prompt } });
+            std::fs::write(projects.join(format!("-w/{id}.jsonl")), format!("{line}\n")).unwrap();
+        };
+        session("s1", "/nowhere/a", "2026-01-01T00:00:00.000Z", "first in a");
+        session("s2", "/nowhere/a", "2026-01-03T00:00:00.000Z", "second in a");
+        session("s3", "/nowhere/b", "2026-01-02T00:00:00.000Z", "only in b");
+        std::fs::write(projects.join("-w/empty.jsonl"), "{\"type\":\"summary\"}\n").unwrap();
+        let app = app_reading(&fixture, projects.clone());
+        let token = sign_in(&app, &fixture).await;
+
+        let (status, list) = call(&app, "GET", "/api/v2/projects", Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let ids: Vec<_> = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["projectId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["-nowhere-a", "-nowhere-b"]);
+        assert_eq!(list["items"][0]["sessionCount"], 2);
+        assert_eq!(list["items"][0]["name"], "a");
+
+        let (_, first) = call(&app, "GET", "/api/v2/projects/-nowhere-a/sessions?limit=1", Some(&token), None).await;
+        assert_eq!(first["items"][0]["sessionId"], "s2");
+        assert_eq!(first["items"][0]["title"], "second in a");
+        assert_eq!(first["items"][0]["entrypoint"], "cli");
+        assert_eq!(first["items"][0]["activity"], "idle");
+        assert_eq!(first["items"][0]["turnCount"], 1);
+        let cursor = first["nextCursor"].as_str().unwrap();
+        let (_, second) = call(
+            &app,
+            "GET",
+            &format!("/api/v2/projects/-nowhere-a/sessions?limit=1&cursor={cursor}"),
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(second["items"][0]["sessionId"], "s1");
+        assert_eq!(second.get("nextCursor"), None);
+
+        let (status, body) = call(&app, "GET", "/api/v2/projects/-nowhere-c/sessions", Some(&token), None).await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("project_not_found"))
+        );
+        let (status, body) = call(&app, "GET", "/api/v2/projects?cursor=x", Some(&token), None).await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("invalid_cursor"))
+        );
+        let _ = std::fs::remove_dir_all(projects);
+    }
+
+    #[tokio::test]
     async fn serves_a_sessions_timeline_a_page_at_a_time() {
         let fixture = Fixture::new();
         let projects = std::env::temp_dir().join(format!("cotta-projects-{}", rand::random::<u64>()));

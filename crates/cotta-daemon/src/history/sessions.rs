@@ -82,6 +82,8 @@ pub struct History {
     projects: PathBuf,
     index: Index,
     pub live: Arc<Live>,
+    /// Kept for as long as the history: dropping it stops the watch.
+    _watcher: Option<notify::RecommendedWatcher>,
 }
 
 /// Turns of a page held in memory.
@@ -94,10 +96,12 @@ fn page_of(turns: &[Turn], before: Option<&str>, limit: usize) -> Option<(Vec<Tu
 impl History {
     pub fn open(home: &crate::home::Home, projects: PathBuf) -> anyhow::Result<History> {
         crate::home::private_dir(&home.root)?;
+        let live = Arc::new(Live::default());
         Ok(History {
+            _watcher: super::watch::start(&projects, live.clone()),
             projects,
             index: Index::open(&home.root.join("history.sqlite"))?,
-            live: Arc::new(Live::default()),
+            live,
         })
     }
 

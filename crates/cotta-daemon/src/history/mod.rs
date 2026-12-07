@@ -9,6 +9,7 @@ pub mod project;
 pub mod projects;
 pub mod sessions;
 pub mod tools;
+pub mod watch;
 
 use std::collections::HashSet;
 

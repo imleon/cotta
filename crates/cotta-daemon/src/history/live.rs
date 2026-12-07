@@ -6,6 +6,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,8 +15,10 @@ use tokio::sync::broadcast;
 
 use super::{Timeline, parse_lines, parse_with_offsets};
 
-/// How often a followed transcript is looked at.
+/// How often a followed transcript is looked at when file changes cannot be watched.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// When they are: in case one went unseen.
+pub const WATCHED_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// A follower nobody listens to is let go after this long.
 pub const IDLE_LIMIT: Duration = Duration::from_secs(60);
 /// The events kept for clients that reconnect.
@@ -160,35 +163,71 @@ impl Follower {
     }
 }
 
+struct Followed {
+    follower: Arc<Mutex<Follower>>,
+    /// Woken when the transcript changes.
+    wake: Arc<tokio::sync::Notify>,
+}
+
 /// The followers, by session id.
 #[derive(Default)]
 pub struct Live {
-    followers: Mutex<HashMap<String, Arc<Mutex<Follower>>>>,
-    epochs: std::sync::atomic::AtomicU64,
+    followers: Mutex<HashMap<String, Followed>>,
+    epochs: AtomicU64,
+    /// File changes are watched: polling is only the safety net.
+    watched: AtomicBool,
 }
 
 impl Live {
     pub fn get(&self, session_id: &str) -> Option<Arc<Mutex<Follower>>> {
-        self.followers.lock().unwrap().get(session_id).cloned()
+        self.followers.lock().unwrap().get(session_id).map(|f| f.follower.clone())
     }
 
-    /// The session's follower, started (and polled) when there is none.
+    /// Says that file changes are watched (and followers woken), so they need not poll often.
+    pub fn set_watched(&self, watched: bool) {
+        self.watched.store(watched, Ordering::Relaxed);
+    }
+
+    /// A transcript changed: its follower, if any, reads it now.
+    pub fn wake(&self, session_id: &str) {
+        if let Some(followed) = self.followers.lock().unwrap().get(session_id) {
+            followed.wake.notify_one();
+        }
+    }
+
+    /// The session's follower, started when there is none. It reads its transcript when woken, and every so often in
+    /// case a change went unseen.
     pub fn follow(self: &Arc<Self>, session_id: &str, path: PathBuf) -> std::io::Result<Arc<Mutex<Follower>>> {
         let mut followers = self.followers.lock().unwrap();
-        if let Some(follower) = followers.get(session_id) {
-            return Ok(follower.clone());
+        if let Some(followed) = followers.get(session_id) {
+            return Ok(followed.follower.clone());
         }
         // Epochs start from the clock, so a restarted daemon never reuses one.
-        let epoch = crate::auth::now_ms() * 1000 + self.epochs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000;
+        let epoch = crate::auth::now_ms() * 1000 + self.epochs.fetch_add(1, Ordering::Relaxed) % 1000;
         let follower = Arc::new(Mutex::new(Follower::load(path, epoch)?));
-        followers.insert(session_id.to_owned(), follower.clone());
+        let wake = Arc::new(tokio::sync::Notify::new());
+        followers.insert(
+            session_id.to_owned(),
+            Followed {
+                follower: follower.clone(),
+                wake: wake.clone(),
+            },
+        );
         let live = self.clone();
         let id = session_id.to_owned();
         let polled = follower.clone();
         tokio::spawn(async move {
-            let mut idle = Duration::ZERO;
+            let mut heard = tokio::time::Instant::now();
             loop {
-                tokio::time::sleep(POLL_INTERVAL).await;
+                let interval = if live.watched.load(Ordering::Relaxed) {
+                    WATCHED_POLL_INTERVAL
+                } else {
+                    POLL_INTERVAL
+                };
+                tokio::select! {
+                    _ = wake.notified() => {}
+                    _ = tokio::time::sleep(interval) => {}
+                }
                 let listeners = {
                     let mut follower = polled.lock().unwrap();
                     // A transcript that went away (the session was deleted) ends the follower.
@@ -197,8 +236,9 @@ impl Live {
                     }
                     follower.sender.receiver_count()
                 };
-                idle = if listeners == 0 { idle + POLL_INTERVAL } else { Duration::ZERO };
-                if idle >= IDLE_LIMIT {
+                if listeners > 0 {
+                    heard = tokio::time::Instant::now();
+                } else if heard.elapsed() >= IDLE_LIMIT {
                     break;
                 }
             }

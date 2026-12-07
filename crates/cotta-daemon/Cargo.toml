@@ -25,6 +25,7 @@ if-addrs = "0.13"
 libc = "0.2"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+notify = "9"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

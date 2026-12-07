@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -95,6 +97,30 @@ describe('single-instance lock', () => {
       expect(isServerLocked()).toBe(false)
     } finally {
       await holder.kill()
+    }
+  }, 15_000)
+
+  it('reads a server that has not listened yet as starting, whatever answers elsewhere', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    // Another Cotta (say, another OS user's) answering health on the port this one means to use.
+    const other = createServer((_, response) => response.end('{"ok":true}'))
+    await new Promise<void>((resolve) => other.listen(0, '127.0.0.1', resolve))
+    const port = (other.address() as AddressInfo).port
+    const holder = await holdLock()
+    try {
+      writePidRecord({ pid: holder.pid, host: '127.0.0.1', port: null, startedAt: Date.now() })
+      expect(await main(['status'])).toBe(0)
+      expect(log).toHaveBeenCalledWith('Cotta is starting.')
+      expect(log).toHaveBeenCalledWith('  URL:      (not listening yet)')
+
+      log.mockClear()
+      writePidRecord({ pid: holder.pid, host: '127.0.0.1', port, startedAt: Date.now() })
+      expect(await main(['status'])).toBe(0)
+      expect(log).toHaveBeenCalledWith('Cotta is running.')
+      expect(log).toHaveBeenCalledWith(`  URL:      http://127.0.0.1:${port}`)
+    } finally {
+      await holder.kill()
+      await new Promise((resolve) => other.close(resolve))
     }
   }, 15_000)
 

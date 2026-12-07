@@ -101,11 +101,20 @@ function isBusy(error: unknown): boolean {
   return (error as { errcode?: number }).errcode === 5 // SQLITE_BUSY
 }
 
-export type PidRecord = { pid: number; host: string; port: number; startedAt: number }
+/**
+ * The running server. `port` is null until it listens: it may then take another port than it meant to (when that one is
+ * in use, possibly by another OS user's Cotta), so nothing may be reached at a port it has not listened on yet.
+ */
+export type PidRecord = { pid: number; host: string; port: number | null; startedAt: number }
 
 /** Base URL for a bind address; IPv6 literals need brackets. */
 export function serverUrl({ host, port }: { host: string; port: number }): string {
   return `http://${host.includes(':') ? `[${host}]` : host}:${port}`
+}
+
+/** Where the server listens, or null while it is still setting up. */
+export function listeningUrl(record: PidRecord): string | null {
+  return Number.isInteger(record.port) ? serverUrl({ host: record.host, port: record.port as number }) : null
 }
 
 export function readPidRecord(): PidRecord | null {

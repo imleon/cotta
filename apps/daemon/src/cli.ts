@@ -13,13 +13,13 @@ import {
   cottaVersion,
   databasePath,
   isServerLocked,
+  listeningUrl,
   lockFilePath,
   logFilePath,
   type PidRecord,
   pidFilePath,
   readPidRecord,
   releaseServerLock,
-  serverUrl,
 } from './cotta-home.js'
 
 const HELP = `Usage: cotta <command> [options]
@@ -70,7 +70,8 @@ async function confirm(question: string): Promise<boolean> {
 }
 
 function reportAlreadyRunning(record: PidRecord | null): number {
-  console.error(record ? `Cotta is already running at ${serverUrl(record)} (pid ${record.pid}).` : 'Cotta is already running.')
+  const url = record && listeningUrl(record)
+  console.error(record ? `Cotta is already running${url ? ` at ${url}` : ''} (pid ${record.pid}).` : 'Cotta is already running.')
   return 1
 }
 
@@ -79,8 +80,11 @@ function runningServer(): { record: PidRecord | null } | null {
   return isServerLocked() ? { record: readPidRecord() } : null
 }
 
+/** Whether the server answers where it listens; one still setting up has no port to ask yet. */
 function responds(record: PidRecord): Promise<boolean> {
-  return fetch(`${serverUrl(record)}/api/v2/machine/health`, { signal: AbortSignal.timeout(3000) })
+  const url = listeningUrl(record)
+  if (!url) return Promise.resolve(false)
+  return fetch(`${url}/api/v2/machine/health`, { signal: AbortSignal.timeout(3000) })
     .then((response) => response.ok)
     .catch(() => false)
 }
@@ -149,7 +153,7 @@ async function awaitStart(child: { pid: number | undefined; exited: () => number
     }
     const record = readPidRecord()
     if (record && (!child || record.pid === child.pid) && (await responds(record))) {
-      console.log(`Cotta started${how} at ${serverUrl(record)} (pid ${record.pid}).`)
+      console.log(`Cotta started${how} at ${listeningUrl(record)} (pid ${record.pid}).`)
       console.log(`Logs: ${logFilePath()}`)
       return 0
     }
@@ -217,7 +221,7 @@ async function statusJson(): Promise<number> {
     JSON.stringify({
       version: cottaVersion(),
       running: answering,
-      url: record && answering ? serverUrl(record) : null,
+      url: record && answering ? listeningUrl(record) : null,
       pid: record?.pid ?? null,
       machine: {
         publicKey: identity.publicKey,
@@ -280,7 +284,7 @@ async function status(): Promise<number> {
   }
   const uptimeMinutes = Math.floor((Date.now() - record.startedAt) / 60_000)
   console.log(`Cotta is ${(await responds(record)) ? 'running' : 'starting'}.`)
-  console.log(`  URL:      ${serverUrl(record)}`)
+  console.log(`  URL:      ${listeningUrl(record) ?? '(not listening yet)'}`)
   console.log(`  PID:      ${record.pid}`)
   console.log(`  Uptime:   ${Math.floor(uptimeMinutes / 60)}h ${uptimeMinutes % 60}m`)
   console.log(`  Database: ${databasePath()}`)

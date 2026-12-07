@@ -229,8 +229,9 @@ export async function runServer(): Promise<boolean> {
   // Take the single-instance lock before touching the database, so a second server never indexes or writes.
   // False means another server holds it; the caller reports that.
   if (!acquireServerLock()) return false
-  // Write the pid now, not on listen, so `cotta stop` can still kill a server stuck in setup; readiness is probed over HTTP.
-  writePidRecord({ pid: process.pid, host, port, startedAt: Date.now() })
+  // Write the pid now, not on listen, so `cotta stop` can still kill a server stuck in setup. No port until it listens:
+  // whatever answers on the one it means to use (another OS user's Cotta, say) is not this server.
+  writePidRecord({ pid: process.pid, host, port: null, startedAt: Date.now() })
   // The user's shell environment (PATH, proxies, Claude Code's variables), before anything spawns the CLI or its tools.
   const loaded = await loadEnvironmentAtStart()
   if (loaded.environment) console.log(`Environment from ${loaded.environment.shell}${loaded.fresh ? '' : ` (saved ${loaded.environment.detectedAt}; the shell could not be read now)`}.`)

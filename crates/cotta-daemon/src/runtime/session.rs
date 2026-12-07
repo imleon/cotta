@@ -117,6 +117,8 @@ pub struct Manager {
     records: Option<Records>,
     /// Sessions a Claude Code outside Cotta holds.
     external: Mutex<HashMap<String, ExternalSession>>,
+    /// The permission mode each session was in before it went to plan.
+    pre_plan: Mutex<HashMap<String, String>>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
 }
 
@@ -151,6 +153,7 @@ impl Manager {
         Arc::new(Manager {
             records: config.records.clone().map(Records::new),
             external: Mutex::default(),
+            pre_plan: Mutex::default(),
             config,
             live,
             sessions: Mutex::default(),
@@ -251,7 +254,11 @@ impl Manager {
                     inner: Mutex::new(Inner {
                         claude: None,
                         generation: 0,
-                        state: SessionState::default(),
+                        // Options set before Cotta ran it.
+                        state: SessionState {
+                            turn_options: self.live.state(session_id).turn_options,
+                            ..SessionState::default()
+                        },
                         applied: TurnOptions::default(),
                         accepted: VecDeque::new(),
                         requests: HashMap::new(),
@@ -414,7 +421,9 @@ impl Manager {
             if inner.state.active_turn_id.is_some() {
                 return Err(RuntimeError::Busy);
             }
-            merge(&inner.state.turn_options, &turn.turn_options)
+            let wanted = merge(&inner.state.turn_options, &turn.turn_options);
+            self.note_plan(&session.id, &inner.state.turn_options, &wanted);
+            wanted
         };
         if self.external.lock().unwrap().contains_key(&session.id) {
             return Err(RuntimeError::External);
@@ -467,7 +476,10 @@ impl Manager {
             // A shim from an older Cotta: replaced while nothing runs.
             self.retire(session, &claude);
         }
-        self.start(session, wanted).await
+        let claude = self.start(session, wanted).await?;
+        // Into plan, when it started in the mode before.
+        self.align(session, &claude, wanted).await?;
+        Ok(claude)
     }
 
     async fn align(&self, session: &Session, claude: &Claude, wanted: &TurnOptions) -> Result<(), RuntimeError> {
@@ -496,12 +508,36 @@ impl Manager {
         Ok(())
     }
 
+    /// Remembers the mode a session leaves for plan.
+    fn note_plan(&self, session_id: &str, before: &TurnOptions, after: &TurnOptions) {
+        if after.permission_mode.as_deref() == Some("plan") && before.permission_mode.as_deref() != Some("plan") {
+            let mode = before.permission_mode.clone().unwrap_or_else(|| "default".into());
+            self.pre_plan.lock().unwrap().insert(session_id.to_owned(), mode);
+        }
+    }
+
+    /// The mode Claude Code starts in. Claude Code records the mode to go back to after a plan only when it goes
+    /// into plan, so for plan it starts in the mode before and is then switched (see [`Manager::align`]).
+    fn launch_mode(&self, session_id: &str, wanted: &TurnOptions) -> String {
+        match wanted.permission_mode.as_deref() {
+            Some("plan") => self
+                .pre_plan
+                .lock()
+                .unwrap()
+                .get(session_id)
+                .cloned()
+                .unwrap_or_else(|| "default".into()),
+            Some(mode) => mode.to_owned(),
+            None => "default".into(),
+        }
+    }
+
     fn launch(&self, session: &Session, wanted: &TurnOptions, resume: bool) -> Result<shim::Launch, RuntimeError> {
         let options = claude::Options {
             session_id: session.id.clone(),
             resume,
             cwd: session.cwd.clone(),
-            permission_mode: wanted.permission_mode.clone().unwrap_or_else(|| "default".into()),
+            permission_mode: self.launch_mode(&session.id, wanted),
             model: wanted.model.clone(),
             effort: wanted.effort.clone(),
         };
@@ -534,7 +570,10 @@ impl Manager {
             let mut inner = session.inner.lock().unwrap();
             inner.generation += 1;
             inner.claude = Some(claude.clone());
-            inner.applied = wanted.clone();
+            inner.applied = TurnOptions {
+                permission_mode: Some(self.launch_mode(&session.id, wanted)),
+                ..wanted.clone()
+            };
             inner.started = true;
             inner.generation
         };
@@ -865,12 +904,16 @@ impl Manager {
     pub fn set_options(&self, session_id: &str, options: TurnOptions) -> SessionState {
         if let Some(session) = self.session(session_id) {
             let mut inner = session.inner.lock().unwrap();
-            inner.state.turn_options = merge(&inner.state.turn_options, &options);
+            let merged = merge(&inner.state.turn_options, &options);
+            self.note_plan(session_id, &inner.state.turn_options, &merged);
+            inner.state.turn_options = merged;
             self.publish(&session, &mut inner);
             return inner.state.clone();
         }
         let mut state = self.live.state(session_id);
-        state.turn_options = merge(&state.turn_options, &options);
+        let merged = merge(&state.turn_options, &options);
+        self.note_plan(session_id, &state.turn_options, &merged);
+        state.turn_options = merged;
         self.live.set_state(session_id, state.clone());
         state
     }

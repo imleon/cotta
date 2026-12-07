@@ -261,6 +261,36 @@ async fn an_idle_claude_code_is_closed() {
 }
 
 #[tokio::test]
+async fn plan_mode_starts_from_the_mode_before_it() {
+    let setup = setup(Duration::from_millis(200));
+    let first = SubmitTurn {
+        turn_options: TurnOptions {
+            permission_mode: Some("acceptEdits".into()),
+            ..TurnOptions::default()
+        },
+        ..turn("hi")
+    };
+    let id = setup.manager.create(&setup.cwd, first).await.unwrap().session_id;
+    until(&setup.manager, &id, |s| settled(s) && s.owner.is_none()).await;
+    let plan = TurnOptions {
+        permission_mode: Some("plan".into()),
+        ..TurnOptions::default()
+    };
+    assert_eq!(
+        setup.manager.set_options(&id, plan).turn_options.permission_mode.as_deref(),
+        Some("plan")
+    );
+    setup.manager.submit(&id, None, turn("hi")).await.unwrap();
+    until(&setup.manager, &id, settled).await;
+    // Started in the mode before plan, then switched: Claude Code knows where ExitPlanMode goes back to.
+    let modes = std::fs::read_to_string(setup.dir.join("claude/modes.log")).unwrap();
+    assert_eq!(
+        modes.lines().collect::<Vec<_>>(),
+        ["launch acceptEdits", "launch acceptEdits", "set plan"]
+    );
+}
+
+#[tokio::test]
 async fn a_claude_code_outside_cotta_takes_the_session_over() {
     use crate::runtime::external::{ExternalSession, ExternalStatus};
     let setup = setup(IDLE_CLOSE);

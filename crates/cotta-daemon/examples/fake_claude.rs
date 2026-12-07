@@ -7,6 +7,9 @@
 //! - `hang`: waits until interrupted;
 //! - `die`: exits (code 3) in the middle of the turn;
 //! - anything else: streams "Hello" and settles.
+//!
+//! `$CLAUDE_CONFIG_DIR/modes.log` gets the permission mode each start is launched in (`launch <mode>`), and each one
+//! set later (`set <mode>`).
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
@@ -71,6 +74,7 @@ impl Fake {
                     Some("initialize") => json!({ "models": [{ "value": "fake" }], "commands": [] }),
                     Some("get_context_usage") => json!({ "totalTokens": 1200, "maxTokens": 200000, "percentage": 0.6 }),
                     Some("set_permission_mode") => {
+                        log_mode(&format!("set {}", request["mode"].as_str().unwrap_or_default()));
                         emit(json!({ "type": "system", "subtype": "status", "permissionMode": request["mode"] }));
                         json!({})
                     }
@@ -169,6 +173,14 @@ impl Fake {
     }
 }
 
+fn log_mode(line: &str) {
+    let config = PathBuf::from(std::env::var("CLAUDE_CONFIG_DIR").unwrap());
+    std::fs::create_dir_all(&config).unwrap();
+    let path = config.join("modes.log");
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+    writeln!(file, "{line}").unwrap();
+}
+
 fn rand_id() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -191,6 +203,8 @@ fn main() {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
     let transcript = config.join("projects").join(folder).join(format!("{session_id}.jsonl"));
+    let mode = args.windows(2).find(|w| w[0] == "--permission-mode").map_or("", |w| w[1].as_str());
+    log_mode(&format!("launch {mode}"));
     // Resuming carries on the chain where the transcript left it.
     let last_uuid = std::fs::read_to_string(&transcript)
         .ok()

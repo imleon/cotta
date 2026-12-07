@@ -92,24 +92,26 @@ export function createGitHubClient(options: { clientId?: string; clientSecret?: 
   }
 }
 
-const RELEASE_FOUND_TTL_MS = 10 * 60 * 1000
-const RELEASE_FAILED_TTL_MS = 5 * 60 * 1000
+/** With a token GitHub allows 5,000 calls an hour; anonymous calls share 60 an hour with everyone on Cloudflare's IPs. */
+const RELEASE_FOUND_TTL_MS = { token: 60 * 1000, anonymous: 10 * 60 * 1000 }
+const RELEASE_FAILED_TTL_MS = { token: 60 * 1000, anonymous: 5 * 60 * 1000 }
 
 /**
  * The newest Cotta release on GitHub (pre-releases included, drafts not), without the `v`; null when GitHub cannot be
- * reached. Same rule as Desktop's machine version. Kept per Worker isolate for ten minutes (five after a failure), so
- * the directory costs GitHub at most a few calls an hour.
+ * reached. Same rule as Desktop's machine version. Kept per Worker isolate for a minute with a GitHub token (a new
+ * release shows within a minute or so), ten minutes without one (five after a failure), so anonymous calls stay few.
  */
-export function latestReleaseLookup(repository: string, options: { fetch?: typeof fetch; now?: () => number } = {}): () => Promise<string | null> {
+export function latestReleaseLookup(repository: string, options: { fetch?: typeof fetch; now?: () => number; token?: string } = {}): () => Promise<string | null> {
   const fetchImpl = options.fetch ?? fetch
   const now = options.now ?? Date.now
+  const ttl = options.token ? 'token' : 'anonymous'
   let cached: { version: string | null; until: number } | null = null
   return async () => {
     if (cached && now() < cached.until) return cached.version
     let version: string | null = null
     try {
       const response = await fetchImpl(`https://api.github.com/repos/${repository}/releases?per_page=20`, {
-        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'cotta-cloud' },
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'cotta-cloud', ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}) },
         signal: AbortSignal.timeout(5_000),
       })
       const releases = response.ok ? ((await response.json()) as unknown) : null
@@ -120,9 +122,7 @@ export function latestReleaseLookup(repository: string, options: { fetch?: typeo
     } catch {
       version = null
     }
-    cached = { version, until: now() + (version ? RELEASE_FOUND_TTL_MS : RELEASE_FAILED_TTL_MS) }
+    cached = { version, until: now() + (version ? RELEASE_FOUND_TTL_MS[ttl] : RELEASE_FAILED_TTL_MS[ttl]) }
     return version
   }
 }
-
-export const latestCottaRelease = latestReleaseLookup('imleon/cotta')

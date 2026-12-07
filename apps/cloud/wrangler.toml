@@ -3,6 +3,8 @@
 # Deploy: `npm run deploy --workspace @cotta/cloud` (remote migrations, then the Worker). Browser sign-in needs the
 # OAuth app's secret: `npx wrangler secret put GITHUB_CLIENT_SECRET`. Access grants need the signing keys:
 # `npm run grant-key --workspace @cotta/cloud`, then `npx wrangler secret put ACCESS_GRANT_KEYS` with `[<that line>]`.
+# Optional: `npx wrangler secret put GITHUB_TOKEN` (a token that reads public repositories) shows new releases within a
+# minute instead of ten.
 name = "cotta-cloud"
 main = "src/worker.ts"
 compatibility_date = "2026-11-01"

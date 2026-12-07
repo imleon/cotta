@@ -1,5 +1,5 @@
 import { createCloudApp, type Database } from './app.js'
-import { createGitHubClient, latestCottaRelease } from './github.js'
+import { createGitHubClient, latestReleaseLookup } from './github.js'
 import { createGrantSigner, type GrantSigner } from './grants.js'
 
 type WorkerEnv = {
@@ -11,10 +11,16 @@ type WorkerEnv = {
   GITHUB_CLIENT_SECRET?: string
   /** Secret: the grant-signing keys (`npm run grant-key`); without it no access grants are issued. */
   ACCESS_GRANT_KEYS?: string
+  /**
+   * Secret: a GitHub token that can read public repositories, only for finding the newest release (`wrangler secret put
+   * GITHUB_TOKEN`); with it a release shows within a minute, without it within ten.
+   */
+  GITHUB_TOKEN?: string
 }
 
 // Parsed once per isolate: the secret doesn't change while an isolate lives.
 let grantSigner: Promise<GrantSigner | null> | undefined
+let latestCottaRelease: (() => Promise<string | null>) | undefined
 
 export default {
   async fetch(request: Request, env: WorkerEnv, context: ExecutionContext): Promise<Response> {
@@ -25,6 +31,7 @@ export default {
       console.error('cloud: ACCESS_GRANT_KEYS is not a valid key list', error)
       return null
     })
+    latestCottaRelease ??= latestReleaseLookup('imleon/cotta', { token: env.GITHUB_TOKEN })
     return createCloudApp({ db: env.DB as unknown as Database, github, latestVersion: latestCottaRelease, grantSigner: await grantSigner }).fetch(request, env, context)
   },
 } satisfies ExportedHandler<WorkerEnv>

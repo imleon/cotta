@@ -27,6 +27,26 @@ describe('latest release', () => {
     expect(await lookup()).toBe('0.2.0-alpha.21')
   })
 
+  it('asks with the token when there is one, and then again after a minute', async () => {
+    let now = 0
+    const headers: Array<string | null> = []
+    const lookup = latestReleaseLookup('imleon/cotta', {
+      now: () => now,
+      token: 'gh-token',
+      fetch: (async (_url: string, init?: RequestInit) => {
+        headers.push(new Headers(init?.headers).get('Authorization'))
+        return new Response(JSON.stringify([{ tag_name: 'v0.2.0', draft: false }]), { status: 200 })
+      }) as unknown as typeof fetch,
+    })
+    expect(await lookup()).toBe('0.2.0')
+    now += 59_000
+    await lookup()
+    expect(headers).toEqual(['Bearer gh-token'])
+    now += 1_000
+    await lookup()
+    expect(headers).toHaveLength(2)
+  })
+
   it('answers null when GitHub cannot be reached', async () => {
     const lookup = latestReleaseLookup('imleon/cotta', { fetch: (async () => Promise.reject(new Error('offline'))) as unknown as typeof fetch })
     expect(await lookup()).toBeNull()

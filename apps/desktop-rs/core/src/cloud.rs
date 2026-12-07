@@ -65,6 +65,9 @@ pub struct Connection {
 pub struct CloudMachine {
     pub machine_id: String,
     pub name: String,
+    /// The OS user its daemon runs as: each user of a host runs a daemon of their own, a machine of its own.
+    #[serde(default)]
+    pub user: Option<String>,
     pub fingerprint: String,
     #[serde(default)]
     pub online: bool,
@@ -78,6 +81,14 @@ pub struct CloudMachine {
 }
 
 impl CloudMachine {
+    /// How it is shown: `imleon@Mac.lan`, or the name alone when its daemon doesn't say its user.
+    pub fn title(&self) -> String {
+        match &self.user {
+            Some(user) => format!("{user}@{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
     /// The addresses an app may connect at (not those being removed).
     pub fn usable_addresses(&self) -> impl Iterator<Item = &CloudAddress> {
         self.addresses.iter().filter(|a| !a.removing)
@@ -525,6 +536,16 @@ async fn callback(listener: &tokio::net::TcpListener, state: &str) -> Result<Str
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A machine shows as user@name once its daemon says its user (each user of a host is a machine of its own).
+    #[test]
+    fn titles_a_machine_with_its_user() {
+        let machine = |user: Option<&str>| -> CloudMachine {
+            serde_json::from_value(json!({ "machineId": "m1", "name": "Mac.lan", "fingerprint": "SHA256:m", "user": user })).unwrap()
+        };
+        assert_eq!(machine(Some("imleon")).title(), "imleon@Mac.lan");
+        assert_eq!(machine(None).title(), "Mac.lan");
+    }
 
     /// A secret store in memory.
     pub(crate) struct Memory(pub(crate) Mutex<Option<Vec<u8>>>);

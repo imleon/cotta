@@ -79,12 +79,13 @@ async function setupOtherAccount(context: ReturnType<typeof setup>): Promise<str
   return cookie
 }
 
-async function register(context: ReturnType<typeof setup>, key = machineKey(), name = 'mac-mini') {
+async function register(context: ReturnType<typeof setup>, key = machineKey(), name = 'mac-mini', user?: string) {
   const timestampMs = context.now()
   const response = await context.json('/v1/machines/registrations', {
     publicKey: key.publicKey,
     name,
     platform: 'darwin',
+    ...(user ? { user } : {}),
     timestampMs,
     signature: signed(key.privateKey, machineRegistrationMessage(key.publicKey, timestampMs)),
   })
@@ -156,6 +157,7 @@ describe('machine registration', () => {
         machineId,
         name: 'mac-mini',
         platform: 'darwin',
+        user: null,
         fingerprint: key.fingerprint,
         version: null,
         registeredAtMs: context.now(),
@@ -216,10 +218,10 @@ describe('machine registration', () => {
 })
 
 describe('heartbeat and directory', () => {
-  async function registeredMachine(latestVersion?: () => Promise<string | null>) {
+  async function registeredMachine(latestVersion?: () => Promise<string | null>, user?: string) {
     const context = setup(undefined, latestVersion)
     const cookie = await signIn(context)
-    const { response, key } = await register(context)
+    const { response, key } = await register(context, undefined, undefined, user)
     const { userCode } = (await response.json()) as { userCode: string }
     const { machineId } = (await (await context.json('/v1/machines/registrations/approve', { userCode }, { Cookie: cookie })).json()) as { machineId: string }
     const heartbeat = (body: string, signingKey = key.privateKey, id = machineId) =>
@@ -244,6 +246,19 @@ describe('heartbeat and directory', () => {
     expect(await list()).toMatchObject({ online: true, version: '0.2.0' })
     context.advance(150 * 1000)
     expect(await list()).toMatchObject({ online: false })
+  })
+
+  it("lists the OS user a machine's daemon runs as, from registration and then its heartbeats", async () => {
+    const { context, cookie, heartbeat } = await registeredMachine(undefined, 'runner')
+    const user = async () =>
+      ((await (await context.app.request('https://cloud.test/v1/machines', { headers: { Cookie: cookie } })).json()) as { machines: Array<{ user: string | null }> }).machines[0]?.user
+    expect(await user()).toBe('runner')
+    expect((await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'darwin', user: 'imleon' }))).status).toBe(200)
+    expect(await user()).toBe('imleon')
+    // A daemon that doesn't say keeps the one known.
+    expect((await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'darwin' }))).status).toBe(200)
+    expect(await user()).toBe('imleon')
+    expect((await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'darwin', user: 'two words' }))).status).toBe(400)
   })
 
   it('keeps no account preferences', async () => {

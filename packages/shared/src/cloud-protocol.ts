@@ -31,11 +31,19 @@ const machineName = z
   .max(100)
   .refine((name) => !/\p{Cc}/u.test(name), 'control characters are not allowed')
 const platform = z.enum(['darwin', 'linux'])
+/** The OS user the daemon runs as: each user of a host runs a daemon of their own, a machine of its own. */
+const osUser = z
+  .string()
+  .min(1)
+  .max(64)
+  .refine((user) => !/[\s\p{Cc}]/u.test(user), 'no spaces or control characters')
 
 export const machineRegistrationRequestSchema = z.strictObject({
   publicKey: base64UrlKey,
   name: machineName,
   platform,
+  /** Absent from daemons before it was reported. */
+  user: osUser.optional(),
   timestampMs: z.number().int().nonnegative(),
   signature: base64UrlSignature,
 })
@@ -132,6 +140,8 @@ export const machineHeartbeatRequestSchema = z.strictObject({
   timestampMs: z.number().int().nonnegative(),
   version: z.string().min(1).max(64),
   platform,
+  /** The OS user the daemon runs as; absent from daemons before it was reported. */
+  user: osUser.optional(),
   /** Absent when the machine has no direct listener. */
   addresses: z.array(machineAddressSchema).max(8).optional(),
   /** The network interface the direct listener is on (`en0`, `tailscale0`); with `addresses` only. */
@@ -162,6 +172,8 @@ export const cloudMachineSchema = z.object({
   machineId: z.string(),
   name: z.string(),
   platform,
+  /** The OS user its daemon runs as (shown as user@name); null when its daemon doesn't say. */
+  user: z.string().nullable().default(null),
   fingerprint: z.string(),
   version: z.string().nullable(),
   registeredAtMs: z.number(),

@@ -530,10 +530,10 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
       const userCode = newUserCode()
       const inserted = await db
         .prepare(
-          `INSERT INTO machine_registrations (registration_id, user_code, public_key, name, platform, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO machine_registrations (registration_id, user_code, public_key, name, platform, os_user, created_at_ms, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (user_code) DO NOTHING`,
         )
-        .bind(registrationId, userCode, request.publicKey, request.name, request.platform, current, current + REGISTRATION_TTL_MS)
+        .bind(registrationId, userCode, request.publicKey, request.name, request.platform, request.user ?? null, current, current + REGISTRATION_TTL_MS)
         .run()
       if (!inserted.meta.changes) continue
       const origin = new URL(c.req.url).origin
@@ -569,11 +569,18 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
 
   app.get('/v1/machines/registrations/lookup/:userCode', requireAccount, async (c) => {
     const row = await db
-      .prepare('SELECT public_key, name, platform, expires_at_ms, machine_id FROM machine_registrations WHERE user_code = ?')
+      .prepare('SELECT public_key, name, platform, os_user, expires_at_ms, machine_id FROM machine_registrations WHERE user_code = ?')
       .bind(normalizeUserCode(c.req.param('userCode') ?? ''))
-      .first<{ public_key: string; name: string; platform: string; expires_at_ms: number; machine_id: string | null }>()
+      .first<{ public_key: string; name: string; platform: string; os_user: string | null; expires_at_ms: number; machine_id: string | null }>()
     if (!row || (row.machine_id === null && row.expires_at_ms <= now())) return c.json({ error: 'registration_not_found' }, 404)
-    return c.json({ name: row.name, platform: row.platform, fingerprint: await keyFingerprint(row.public_key), status: row.machine_id ? 'approved' : 'pending', expiresAtMs: row.expires_at_ms })
+    return c.json({
+      name: row.name,
+      platform: row.platform,
+      user: row.os_user,
+      fingerprint: await keyFingerprint(row.public_key),
+      status: row.machine_id ? 'approved' : 'pending',
+      expiresAtMs: row.expires_at_ms,
+    })
   })
 
   app.post('/v1/machines/registrations/approve', requireAccount, async (c) => {
@@ -582,9 +589,9 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     const account = c.get('account')
     const current = now()
     const registration = await db
-      .prepare('SELECT registration_id, public_key, name, platform, expires_at_ms, machine_id FROM machine_registrations WHERE user_code = ?')
+      .prepare('SELECT registration_id, public_key, name, platform, os_user, expires_at_ms, machine_id FROM machine_registrations WHERE user_code = ?')
       .bind(normalizeUserCode(parsed.data.userCode))
-      .first<{ registration_id: string; public_key: string; name: string; platform: string; expires_at_ms: number; machine_id: string | null }>()
+      .first<{ registration_id: string; public_key: string; name: string; platform: string; os_user: string | null; expires_at_ms: number; machine_id: string | null }>()
     if (!registration || (registration.machine_id === null && registration.expires_at_ms <= current)) return c.json({ error: 'registration_not_found' }, 404)
     if (registration.machine_id) {
       const owner = await db.prepare('SELECT account_id FROM machines WHERE machine_id = ?').bind(registration.machine_id).first<{ account_id: string }>()
@@ -593,10 +600,10 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     const machineId = `m_${randomToken(16)}`
     const inserted = await db
       .prepare(
-        `INSERT INTO machines (machine_id, account_id, public_key, name, platform, registered_at_ms) VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO machines (machine_id, account_id, public_key, name, platform, os_user, registered_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (public_key) DO NOTHING`,
       )
-      .bind(machineId, account.accountId, registration.public_key, registration.name, registration.platform, current)
+      .bind(machineId, account.accountId, registration.public_key, registration.name, registration.platform, registration.os_user, current)
       .run()
     if (!inserted.meta.changes) return c.json({ error: 'machine_already_registered' }, 409)
     await db.prepare('UPDATE machine_registrations SET machine_id = ? WHERE registration_id = ?').bind(machineId, registration.registration_id).run()
@@ -623,12 +630,14 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     // A heartbeat without addresses means the machine has no direct listener (now): its old addresses are cleared. A
     // daemon from before multi-interface listening names the one interface beside its addresses.
     const addresses = (parsed.data.addresses ?? []).map((address) => (address.interface || !parsed.data.directInterface ? address : { ...address, interface: parsed.data.directInterface }))
+    // A daemon that doesn't name its user keeps the one known.
     await db
-      .prepare('UPDATE machines SET last_seen_at_ms = ?, version = ?, platform = ?, addresses_json = ?, direct_interface = ? WHERE machine_id = ?')
+      .prepare('UPDATE machines SET last_seen_at_ms = ?, version = ?, platform = ?, os_user = COALESCE(?, os_user), addresses_json = ?, direct_interface = ? WHERE machine_id = ?')
       .bind(
         current,
         parsed.data.version,
         parsed.data.platform,
+        parsed.data.user ?? null,
         addresses.length ? JSON.stringify(addresses) : null,
         parsed.data.addresses?.length ? (parsed.data.directInterface ?? null) : null,
         machineId,
@@ -647,13 +656,14 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     const latest = (await options.latestVersion?.().catch(() => null)) ?? null
     const { results } = await db
       .prepare(
-        'SELECT machine_id, name, platform, public_key, version, registered_at_ms, last_seen_at_ms, addresses_json, direct_interface FROM machines WHERE account_id = ? ORDER BY registered_at_ms',
+        'SELECT machine_id, name, platform, os_user, public_key, version, registered_at_ms, last_seen_at_ms, addresses_json, direct_interface FROM machines WHERE account_id = ? ORDER BY registered_at_ms',
       )
       .bind(c.get('account').accountId)
       .all<{
         machine_id: string
         name: string
         platform: 'darwin' | 'linux'
+        os_user: string | null
         public_key: string
         version: string | null
         registered_at_ms: number
@@ -675,6 +685,7 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
         machineId: row.machine_id,
         name: row.name,
         platform: row.platform,
+        user: row.os_user,
         fingerprint: await keyFingerprint(row.public_key),
         version: row.version,
         registeredAtMs: row.registered_at_ms,

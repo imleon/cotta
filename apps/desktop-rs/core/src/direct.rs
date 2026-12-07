@@ -81,7 +81,7 @@ impl Direct {
     }
 
     fn label(&self) -> String {
-        (self.options.record)().map(|r| r.name).unwrap_or_default()
+        (self.options.record)().map(|r| r.title()).unwrap_or_default()
     }
 
     async fn run(mut self) {
@@ -207,7 +207,7 @@ impl Direct {
             return Next::Wait;
         }
         let Some(record) = (self.options.record)() else { return Next::Wait };
-        let label = record.name.clone();
+        let label = record.title();
         if record.usable_addresses().next().is_none() {
             // Tried again when its addresses on the account change.
             let unreachable = if record.online {

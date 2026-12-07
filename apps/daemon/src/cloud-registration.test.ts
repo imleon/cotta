@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { mkdtemp, rm, stat } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { MACHINE_HEARTBEAT_SIGNATURE_HEADER, machineHeartbeatMessage, machineRegistrationMessage } from '@cotta/shared/cloud-protocol'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -71,7 +71,7 @@ describe('cotta register', () => {
     // From then on the apps of that account can use the machine.
     expect(accountTrust(readMachineRecord(dir))).toEqual({ accountId: 'acct_1', grantKeys, grantRevocations: [] })
     expect((await stat(machineRecordPath(dir))).mode & 0o777).toBe(0o600)
-    expect(JSON.parse(cloud.requests[0]?.body ?? '{}')).toMatchObject({ name: 'mac-mini', publicKey: identity.publicKey })
+    expect(JSON.parse(cloud.requests[0]?.body ?? '{}')).toMatchObject({ name: 'mac-mini', publicKey: identity.publicKey, user: userInfo().username })
   })
 
   it('does nothing when already registered and stops when the code expires', async () => {
@@ -112,7 +112,7 @@ describe('cloud heartbeat', () => {
     const cloud = fakeCloud(identity, [])
 
     expect(await sendHeartbeat({ identity, record, version: '0.2.0', fetch: cloud.fetchImpl })).toBe(200)
-    expect(JSON.parse(cloud.requests[0]?.body ?? '{}')).toMatchObject({ version: '0.2.0' })
+    expect(JSON.parse(cloud.requests[0]?.body ?? '{}')).toMatchObject({ version: '0.2.0', user: userInfo().username })
     expect(await sendHeartbeat({ identity, record, version: '0.2.0', fetch: (async () => Promise.reject(new Error('offline'))) as typeof fetch })).toBe(0)
   })
 

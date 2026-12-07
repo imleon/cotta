@@ -365,7 +365,7 @@ impl Inner {
             let id = format!("{DIRECT_PREFIX}{}", machine.machine_id);
             match entries.iter_mut().find(|e| e.id == id) {
                 Some(entry) => {
-                    entry.label = machine.name.clone();
+                    entry.label = machine.title();
                     let before = previous.iter().find(|m| m.machine_id == machine.machine_id);
                     let moved = before.is_none_or(|b| b.addresses != machine.addresses || b.online != machine.online);
                     if moved && !entry.handle.current().ready() {
@@ -444,7 +444,7 @@ fn direct_entry(inner: &Arc<Inner>, machine: &CloudMachine) -> MachineEntry {
     MachineEntry {
         id: format!("{DIRECT_PREFIX}{machine_id}"),
         kind: MachineKind::Direct,
-        label: machine.name.clone(),
+        label: machine.title(),
         address,
         interface: None,
         handle,

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { hostname } from 'node:os'
+import { hostname, userInfo } from 'node:os'
 import { join } from 'node:path'
 import {
   type GrantKey,
@@ -84,6 +84,19 @@ export function writeMachineRecord(record: MachineRecord, dir = identityDir()): 
   renameSync(temporary, path)
 }
 
+/**
+ * The OS user this daemon runs as, reported so the account tells apart the daemons of several users of one host (each
+ * its own machine). None when the system can't say, or the name isn't one the cloud takes (spaces, control characters).
+ */
+export function machineUser(): string | undefined {
+  try {
+    const name = userInfo().username
+    return name && name.length <= 64 && !/[\s\p{Cc}]/u.test(name) ? name : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export function machinePlatform(): 'darwin' | 'linux' {
   if (process.platform === 'darwin' || process.platform === 'linux') return process.platform
   throw new Error(`Cotta daemons run on macOS or Linux, not ${process.platform}`)
@@ -124,6 +137,7 @@ export async function registerMachine(input: {
         publicKey: identity.publicKey,
         name: (input.name ?? hostname()).trim().slice(0, 100),
         platform: machinePlatform(),
+        user: machineUser(),
         timestampMs,
         signature: identity.sign(Buffer.from(machineRegistrationMessage(identity.publicKey, timestampMs))).toString('base64url'),
       }),
@@ -195,6 +209,7 @@ export async function sendHeartbeat(input: {
     timestampMs: (input.now ?? Date.now)(),
     version: input.version,
     platform: machinePlatform(),
+    user: machineUser(),
     ...(addresses.length ? { addresses } : {}),
   }
   return postHeartbeat(input, body)

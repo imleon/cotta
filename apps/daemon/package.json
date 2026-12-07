@@ -1,6 +1,6 @@
 {
   "name": "cotta",
-  "version": "0.2.0-alpha.24",
+  "version": "0.2.0-alpha.25",
   "type": "module",
   "license": "Apache-2.0",
   "bin": {

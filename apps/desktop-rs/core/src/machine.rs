@@ -32,7 +32,8 @@ pub struct MachineOptions {
     pub cli: DaemonCli,
     /// "This Mac", in messages.
     pub label: String,
-    /// Where the machine's key, as first seen here, is kept.
+    /// Where This Mac's current key is kept, to tell it apart in the account's machines (not a pin: it follows
+    /// `cotta status`).
     pub known_file: PathBuf,
     /// Starts the daemon: `service install` when installed, `start` for a development checkout.
     pub start_args: Vec<String>,
@@ -540,6 +541,11 @@ impl Machine {
             };
         }
         self.daemon_version = Some(status.version.clone());
+        // `cotta status` ran on this Mac: the trusted source of the machine's key, read fresh every time. The key is kept
+        // only to tell This Mac apart in the account's list; a new one (Cotta reinstalled here) replaces it.
+        if self.known().is_none_or(|known| known.public_key != status.machine.public_key) {
+            self.remember(&status);
+        }
         let Some(machine_id) = status.machine.machine_id.clone() else {
             return MachineState::Setup(Setup::Unregistered {
                 fingerprint: status.machine.fingerprint,
@@ -551,23 +557,6 @@ impl Machine {
                 machine_id,
                 fingerprint: status.machine.fingerprint,
             });
-        }
-        // `cotta status` ran on this Mac: the trusted source of the machine's key.
-        match self.known() {
-            Some(known) if known.public_key != status.machine.public_key => {
-                return MachineState::failed(
-                    format!(
-                        "{}: the Cotta identity changed (now {}, was {}). If it was reset on purpose, remove {} and retry.",
-                        self.options.label,
-                        status.machine.fingerprint,
-                        known.fingerprint,
-                        self.options.known_file.display()
-                    ),
-                    None,
-                );
-            }
-            Some(_) => {}
-            None => self.remember(&status),
         }
         // A daemon before the account's grants has no direct listener, and none for this app.
         if compare_versions(&status.version, MIN_DAEMON).is_lt() || status.direct.is_none() {

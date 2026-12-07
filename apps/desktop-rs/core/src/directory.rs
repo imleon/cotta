@@ -256,7 +256,7 @@ impl Inner {
         self.list.send_replace(entries.to_vec());
     }
 
-    /// This Mac's key, as first seen.
+    /// This Mac's key, as `cotta status` last reported it.
     fn fingerprint(&self, entry: &MachineEntry) -> Option<String> {
         #[derive(Deserialize)]
         struct Known {

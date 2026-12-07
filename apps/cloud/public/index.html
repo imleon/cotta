@@ -86,6 +86,10 @@
       .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: var(--hover); color: var(--muted); }
       .badge.ok { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }
       .badge.accent { background: var(--accent-soft); color: var(--accent); }
+      .badge.warn { background: color-mix(in srgb, var(--danger) 10%, transparent); color: var(--danger); }
+      .addresses { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 6px; font-size: 12px; color: var(--muted); }
+      .addresses .mono { font-size: 12px; color: var(--fg); }
+      .user { color: var(--muted); font-weight: 450; }
 
       /* ---- Machines & apps: apps on the left, machines on the right, a line for each way an app reaches a machine ---- */
       .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 20px; }
@@ -205,6 +209,11 @@
         element('div', { className: 'page-head' }, element('div', {}, element('h1', { textContent: title }), subtitle ? element('p', { className: 'muted', textContent: subtitle }) : null), right.length ? element('div', { className: 'row' }, ...right) : null)
       const emptyItem = (text) => element('li', { className: 'muted', textContent: text })
       const dot = (online) => element('span', { className: `dot${online ? ' online' : ''}` })
+      /** `imleon@Mac.lan`: each user of a host runs a daemon of their own, a machine of its own. */
+      const machineTitle = (machine) => (machine.user ? `${machine.user}@${machine.name}` : machine.name)
+      /** The name, with the user before it in a quieter tone. */
+      const machineLabel = (machine) => element('span', { className: 'name', title: machineTitle(machine) }, machine.user ? element('span', { className: 'user', textContent: `${machine.user}@` }) : null, machine.name)
+      const hostPort = (url) => url.replace(/^https:\/\//, '')
       const machineHref = (machine) => `#/machines/${encodeURIComponent(machine.machineId)}`
 
       // ---- Data: the account's machines and apps, loaded once per page ----
@@ -237,7 +246,7 @@
           .getElementById('nav-machines')
           .replaceChildren(
             ...machines.map((machine) =>
-              element('a', { className: 'nav-item sub', href: machineHref(machine), title: machine.name }, dot(machine.online), element('span', { textContent: machine.name })),
+              element('a', { className: 'nav-item sub', href: machineHref(machine), title: machineTitle(machine) }, dot(machine.online), machineLabel(machine)),
             ),
           )
         markNav()
@@ -313,7 +322,7 @@
           const registration = await response.json()
           if (registration.status !== 'pending') return body.replaceChildren(element('p', { textContent: 'This machine is already registered.' }))
           body.replaceChildren(
-            element('p', {}, 'Machine ', element('strong', { textContent: registration.name }), ` (${PLATFORMS[registration.platform] ?? registration.platform}) asks to join your account.`),
+            element('p', {}, 'Machine ', element('strong', { textContent: registration.user ? `${registration.user}@${registration.name}` : registration.name }), ` (${PLATFORMS[registration.platform] ?? registration.platform}) asks to join your account.`),
             element('p', { className: 'muted' }, 'Check that the machine shows this fingerprint (', element('code', { textContent: 'cotta identity' }), '):'),
             element('p', { className: 'mono', textContent: registration.fingerprint }),
             action('Register to my account', () => approve(), ''),
@@ -354,7 +363,7 @@
               'Reaches ',
               ...reached.flatMap((connection, index) => {
                 const machine = machines.find((candidate) => candidate.machineId === connection.machineId)
-                return [index ? ', ' : '', element('strong', { textContent: machine.name }), ` (${connection.connected ? 'connected' : 'not connected'})`]
+                return [index ? ', ' : '', element('strong', { textContent: machineTitle(machine) }), ` (${connection.connected ? 'connected' : 'not connected'})`]
               }),
             )
           : null
@@ -380,9 +389,33 @@
         return element(
           'a',
           { className: 'node', href: machineHref(machine) },
-          element('div', { className: 'title' }, dot(machine.online), element('span', { className: 'name', textContent: machine.name })),
+          element('div', { className: 'title' }, dot(machine.online), machineLabel(machine)),
           element('div', { className: 'meta', textContent: `${machineLine(machine)} · ${machineStatus(machine)}` }),
+          addressesLine(machine),
           machine.updateAvailable ? element('div', { className: 'foot' }, element('span', { className: 'badge accent', textContent: `${latestVersion} available` })) : null,
+        )
+      }
+
+      /** Where apps reach the machine directly: each address with its interface, or a warning that none can. */
+      function addressesLine(machine) {
+        const usable = machine.addresses.filter((address) => !address.removing)
+        if (!usable.length)
+          return element(
+            'div',
+            { className: 'addresses' },
+            element('span', {
+              className: 'badge warn',
+              title: 'It listens only on 127.0.0.1. On it, run cotta connect --listen <its IP> to let other machines connect.',
+              textContent: machine.online ? 'Only reachable from itself' : 'No direct address',
+            }),
+          )
+        return element(
+          'div',
+          { className: 'addresses' },
+          ...usable.map((address) => {
+            const name = address.interface ?? machine.directInterface
+            return element('span', {}, element('span', { className: 'mono', textContent: hostPort(address.url) }), name ? ` ${name}` : '')
+          }),
         )
       }
 
@@ -514,7 +547,7 @@
             'div',
             {},
             crumb,
-            element('h1', { className: 'row' }, dot(machine.online), element('span', { textContent: machine.name })),
+            element('h1', { className: 'row' }, dot(machine.online), machineLabel(machine)),
             element('p', { className: 'muted' }, `${machineLine(machine)} · ${machineStatus(machine)}`),
           ),
           element('div', { className: 'row' }, action('Rename', () => rename(machine))),
@@ -530,6 +563,8 @@
           element(
             'dl',
             {},
+            element('dt', { textContent: 'User' }),
+            element('dd', { textContent: machine.user ?? 'not reported (an older Cotta)' }),
             element('dt', { textContent: 'Fingerprint' }),
             element('dd', { className: 'mono', textContent: machine.fingerprint }),
             element('dt', { textContent: 'Registered' }),
@@ -601,7 +636,7 @@
       }
 
       async function remove(machine) {
-        if (!confirm(`Remove ${machine.name} from your account? Apps it already trusts can still reach it.`)) return
+        if (!confirm(`Remove ${machineTitle(machine)} from your account? Apps it already trusts can still reach it.`)) return
         await json('DELETE', `/v1/machines/${encodeURIComponent(machine.machineId)}`)
         location.hash = '#/machines'
       }

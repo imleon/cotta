@@ -1,5 +1,5 @@
-# Cotta desktop on Rune (docs/next-generation/desktop.md). Its own workspace, apart from apps/shim: the shim is built
-# for Linux in CI and released from apps/shim/target, and Rune is macOS-only here.
+# Cotta desktop on Rune (docs/next-generation/desktop.md). Its own workspace, apart from crates/ (which it uses by
+# path): crates/ is built for Linux too, and Rune is macOS-only here.
 [workspace]
 resolver = "3"
 members = ["core", "app"]

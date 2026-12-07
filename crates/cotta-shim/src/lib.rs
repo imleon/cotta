@@ -22,10 +22,10 @@ use queue::Queue;
 
 /// The wire protocol (PROTOCOL.md). Raise it with any change a daemon must know about, together with the daemon's
 /// `SHIM_PROTOCOL` (apps/daemon/src/claude-cli/shim-child.ts); a test there checks the two agree.
-const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 2;
 /// This build: the package version and a hash of the sources (build.rs). The daemon retires a shim whose build is
 /// not the one it would start now, once it is idle.
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("COTTA_SHIM_BUILD"));
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("COTTA_SHIM_BUILD"));
 const STDERR_TAIL_BYTES: usize = 64 * 1024;
 const WRITE_CHUNK_BYTES: usize = 256 * 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -176,8 +176,15 @@ extern "C" fn request_stop(_signal: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
 }
 
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+/// Runs the shim with its arguments (those after `cotta-shim`, or after `cotta shim`).
+pub fn main_with(args: &[String]) -> ExitCode {
+    // A panic in any thread ends the whole shim, as the standalone build's `panic = "abort"` did: a shim missing a
+    // thread would hold Claude Code without serving it. It now also runs inside the daemon's binary, built to unwind.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        std::process::abort();
+    }));
     if args.first().map(String::as_str) == Some("--version") {
         println!("cotta-shim {VERSION} protocol {PROTOCOL}");
         return ExitCode::SUCCESS;
@@ -185,7 +192,7 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("terminal") {
         return terminal::main(&args[1..]);
     }
-    let options = match parse_options(&args) {
+    let options = match parse_options(args) {
         Ok(options) => options,
         Err(message) => {
             eprintln!("{message}");

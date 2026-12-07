@@ -14,7 +14,6 @@ on:
     paths:
       - apps/daemon/**
       - apps/desktop-rs/**
-      - apps/shim/**
       - crates/**
       - packages/**
       - package.json
@@ -55,14 +54,15 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      # The shim (apps/shim): static on Linux (musl), so it runs whatever the machine's glibc.
+      # The shim (crates/cotta-shim, standalone until the Rust daemon ships): static on Linux (musl), so it runs
+      # whatever the machine's glibc.
       - name: Build the shim
         run: |
           if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -q && sudo apt-get install -y -q musl-tools; fi
           rustup target add ${{ matrix.rust_target }}
-          cargo build --release --locked --manifest-path apps/shim/Cargo.toml --target ${{ matrix.rust_target }}
-          file apps/shim/target/${{ matrix.rust_target }}/release/cotta-shim
-      - run: node apps/daemon/scripts/build-dist.mjs --out dist-release --shim apps/shim/target/${{ matrix.rust_target }}/release/cotta-shim
+          cargo build --release --locked --manifest-path crates/Cargo.toml -p cotta-shim --bin cotta-shim --target ${{ matrix.rust_target }}
+          file crates/target/${{ matrix.rust_target }}/release/cotta-shim
+      - run: node apps/daemon/scripts/build-dist.mjs --out dist-release --shim crates/target/${{ matrix.rust_target }}/release/cotta-shim
       - uses: actions/upload-artifact@v7
         with:
           name: daemon-${{ matrix.platform }}

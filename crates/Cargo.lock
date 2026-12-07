@@ -324,6 +324,7 @@ dependencies = [
  "clap",
  "cotta-auth",
  "cotta-protocol",
+ "cotta-shim",
  "ed25519-dalek",
  "http-body-util",
  "if-addrs",
@@ -354,6 +355,13 @@ dependencies = [
  "syn 2.0.119",
  "typify",
  "uuid",
+]
+
+[[package]]
+name = "cotta-shim"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

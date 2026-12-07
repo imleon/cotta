@@ -89,7 +89,23 @@ fn default_port() -> u16 {
         .unwrap_or(cotta_daemon::DEFAULT_DIRECT_PORT)
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
+    // `cotta shim …` is the shim that holds a session's Claude Code (or a terminal) for the daemon: its arguments go to
+    // it verbatim, before any parsing here (crates/cotta-shim/PROTOCOL.md).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("shim") {
+        return cotta_shim::main_with(&args[1..]);
+    }
+    match cli_main() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn cli_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     if cli.version {
         println!("{}", cotta_daemon::server::version());

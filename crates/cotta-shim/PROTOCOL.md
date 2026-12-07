@@ -119,7 +119,7 @@ Two numbers, in `H` and in `--version`:
 
 Any change a daemon must know about (a line, a field, a meaning, an order) raises `protocol`:
 
-1. Raise `PROTOCOL` in `src/main.rs` and `SHIM_PROTOCOL` in `apps/daemon/src/claude-cli/shim-child.ts` together (a
+1. Raise `PROTOCOL` in `src/lib.rs` and `SHIM_PROTOCOL` in `apps/daemon/src/claude-cli/shim-child.ts` together (a
    daemon test checks they agree), and the version in this document's title.
 2. Set `SHIM_PROTOCOL_MIN` to the previous protocol, and keep the daemon speaking it: shims started by the last
    release are still running when the new daemon starts. Drop it one release later; by then every such shim has

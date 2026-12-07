@@ -13,9 +13,9 @@ const shim = resolveShimExecutable({})
 
 describe('shim protocol', () => {
   it('speaks the protocol the shim in this checkout speaks, and the previous one at most', () => {
-    // A change to the wire protocol raises PROTOCOL in apps/shim/src/main.rs and SHIM_PROTOCOL here together.
-    const main = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../../shim/src/main.rs'), 'utf8')
-    expect(Number(/^const PROTOCOL: u32 = (\d+);$/m.exec(main)?.[1])).toBe(SHIM_PROTOCOL)
+    // A change to the wire protocol raises PROTOCOL in crates/cotta-shim/src/lib.rs and SHIM_PROTOCOL here together.
+    const main = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../../../crates/cotta-shim/src/lib.rs'), 'utf8')
+    expect(Number(/^pub const PROTOCOL: u32 = (\d+);$/m.exec(main)?.[1])).toBe(SHIM_PROTOCOL)
     expect(SHIM_PROTOCOL - SHIM_PROTOCOL_MIN).toBeGreaterThanOrEqual(0)
     expect(SHIM_PROTOCOL - SHIM_PROTOCOL_MIN).toBeLessThanOrEqual(1)
   })

@@ -19,7 +19,8 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let mut files = vec![root.join("Cargo.toml"), root.join("Cargo.lock"), root.join("build.rs")];
+    // Not the lock file: it is the workspace's now, and changes with the daemon's dependencies.
+    let mut files = vec![root.join("Cargo.toml"), root.join("build.rs")];
     sources(&root.join("src"), &mut files);
     files.sort();
     // FNV-1a over each file's path (relative to the crate) and bytes: the same sources give the same identity on

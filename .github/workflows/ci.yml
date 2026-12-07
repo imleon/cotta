@@ -24,28 +24,16 @@ jobs:
       - run: npm run typecheck
       - run: npm run schema:check --workspace @cotta/shared
       # The daemon starts Claude Code only under cotta-shim; its tests use the real binary.
-      - run: cargo build --release --locked --manifest-path apps/shim/Cargo.toml
+      - run: cargo build --release --locked --manifest-path crates/Cargo.toml -p cotta-shim --bin cotta-shim
       - run: npm run test
 
-  # Crates shared by the daemon and the app (crates/, Rust): identity and grant formats, the Machine API types.
+  # The Rust workspace (crates/): identity and grant formats, the Machine API types, the Rust daemon, and the shim
+  # that holds Claude Code's pipes and the terminals.
   crates:
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: crates
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup component add clippy rustfmt
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-
-  # The shim that holds Claude Code's pipes (apps/shim, Rust).
-  shim:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/shim
     steps:
       - uses: actions/checkout@v5
       - run: rustup component add clippy rustfmt

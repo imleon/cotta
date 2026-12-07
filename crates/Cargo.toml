@@ -3,13 +3,19 @@
 # Rune) is its own workspace and uses these by path.
 [workspace]
 resolver = "3"
-members = ["cotta-auth", "cotta-daemon", "cotta-protocol"]
+members = ["cotta-auth", "cotta-daemon", "cotta-protocol", "cotta-shim"]
 
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
+
+# The shim's code stays small: one runs per session. (lto, panic and strip cannot be set per package; the shim aborts
+# on a panic by itself.)
+[profile.release.package.cotta-shim]
+opt-level = "s"
+codegen-units = 1
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

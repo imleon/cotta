@@ -77,7 +77,7 @@ export const shimTerminalBackend: TerminalBackend = {
 
 type Listeners = { output: Array<(data: Buffer) => void>; exit: Array<(exit: TerminalExit) => void>; lost: Array<(reason: string, gone: boolean) => void>; greeted: Array<() => void> }
 
-/** One connection to a terminal's shim (apps/shim/PROTOCOL.md, "Terminal mode"). */
+/** One connection to a terminal's shim (crates/cotta-shim/PROTOCOL.md, "Terminal mode"). */
 class ShimTerminalConnection implements TerminalConnection {
   greeted = false
   private socket: Socket | null = null

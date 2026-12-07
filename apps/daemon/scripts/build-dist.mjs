@@ -3,7 +3,7 @@
 //
 //   cotta-<version>-<platform>/
 //     bin/cotta        launcher: bundled Node on the bundled daemon
-//     bin/cotta-shim   the shim that holds Claude Code's pipes and the terminals (apps/shim); required
+//     bin/cotta-shim   the shim that holds Claude Code's pipes and the terminals (crates/cotta-shim); required
 //     node/bin/node    Node runtime (NODE_VERSION), checksum-verified from nodejs.org
 //     app/             the daemon package (dist/cli.js) with its production dependencies
 //
@@ -29,7 +29,7 @@ const outDir = resolve(values.out)
 // The shim binary built for this platform (cargo): the daemon starts Claude Code only under it.
 const shimPath = values.shim ? resolve(values.shim) : null
 if (!shimPath) {
-  console.error('--shim <path> is required (cargo build --release in apps/shim)')
+  console.error('--shim <path> is required (cargo build --release -p cotta-shim in crates)')
   process.exit(1)
 }
 if (!existsSync(shimPath)) {

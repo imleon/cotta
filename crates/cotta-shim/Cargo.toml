@@ -6,16 +6,13 @@ description = "Holds a child's pipes (Claude Code) for the Cotta daemon, so it o
 license = "Apache-2.0"
 publish = false
 
+[lib]
+path = "src/lib.rs"
+
+# Standalone, for the TS daemon's releases (bin/cotta-shim); the Rust daemon runs the library as `cotta shim`.
 [[bin]]
 name = "cotta-shim"
 path = "src/main.rs"
 
 [dependencies]
 libc = "0.2"
-
-[profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = true

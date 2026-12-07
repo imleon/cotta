@@ -20,7 +20,7 @@ export interface ClaudeChild extends EventEmitter {
 }
 
 /**
- * The shim protocols this daemon speaks (apps/shim/PROTOCOL.md): the current one, which the shims it starts speak,
+ * The shim protocols this daemon speaks (crates/cotta-shim/PROTOCOL.md): the current one, which the shims it starts speak,
  * and, for one release after a change, the previous one, held by shims a previous daemon left running. Raise
  * SHIM_PROTOCOL with the shim's PROTOCOL; a test checks they agree. A shim outside the range is left alone.
  */
@@ -37,7 +37,7 @@ const MAX_SOCKET_PATH = 100
  */
 export function resolveShimExecutable(env: NodeJS.ProcessEnv = process.env): string | null {
   const candidates = [env.COTTA_SHIM_PATH, env.COTTA_INSTALL_ROOT ? join(env.COTTA_INSTALL_ROOT, 'bin/cotta-shim') : undefined]
-  const checkout = resolve(dirname(fileURLToPath(import.meta.url)), '../../../shim/target')
+  const checkout = resolve(dirname(fileURLToPath(import.meta.url)), '../../../../crates/target')
   candidates.push(join(checkout, 'release/cotta-shim'), join(checkout, 'debug/cotta-shim'))
   for (const candidate of candidates) if (candidate && existsSync(candidate)) return candidate
   return null
@@ -117,7 +117,7 @@ export function inSystemdService(): boolean {
 export type ShimLaunch = { shim: string; command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv; socketDirectory?: string }
 
 /**
- * Claude Code started by cotta-shim and reached over its socket (apps/shim/PROTOCOL.md), presented as a child
+ * Claude Code started by cotta-shim and reached over its socket (crates/cotta-shim/PROTOCOL.md), presented as a child
  * process: stdout carries the shim's numbered lines (acknowledged once handed on), stdin becomes `I` lines.
  */
 export class ShimChild extends EventEmitter implements ClaudeChild {

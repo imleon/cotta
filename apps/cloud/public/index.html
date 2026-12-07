@@ -74,9 +74,6 @@
       button.ghost:hover { color: var(--fg); background: var(--hover); filter: none; }
       button.compact { padding: 3px 10px; font-size: 13px; }
       button:disabled { opacity: 0.5; cursor: default; }
-      input { font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); }
-      input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
-      input.code-input { width: 12em; text-transform: uppercase; }
 
       ul { list-style: none; padding: 0; margin: 0; }
       li { padding: 12px 0; border-top: 1px solid var(--line); }
@@ -298,52 +295,39 @@
 
       // ---- Registering a machine ----
 
-      /** Registering a machine: the code `cotta register` printed, a look at its fingerprint, then approval. */
-      function registerPanel(initialCode, onDone) {
-        const input = element('input', { className: 'code-input', autocomplete: 'off', placeholder: 'XXXX-XXXX', maxLength: 9, value: initialCode ?? '' })
-        const message = element('p')
-        const confirm = element('div', { hidden: true })
-        const entry = element('div', { className: 'row' }, input, action('Continue', () => lookup(), ''))
-        const hint = element('p', { className: 'muted' }, 'Enter the code printed by ', element('code', { textContent: 'cotta register' }), ' on the machine.')
+      /**
+       * Confirming a registration. It always starts on the machine: `cotta register` prints a link with its code
+       * (/activate?code=…, which lands here). This panel shows the fingerprint to check, then approves.
+       */
+      function registerPanel(code, onDone) {
+        const body = element('div', {}, element('p', { className: 'muted', textContent: 'Looking up the registration…' }))
+        const forget = () => history.replaceState(null, '', `${location.pathname}${location.hash}`)
+        const dismiss = action('Dismiss', async () => {
+          forget()
+          panel.remove()
+        }, 'ghost compact')
+        const fail = (text) => body.replaceChildren(element('p', { className: 'error', textContent: text }))
         async function lookup() {
-          message.textContent = ''
-          message.className = ''
-          confirm.hidden = true
-          const code = input.value.trim()
           const response = await fetch(`/v1/machines/registrations/lookup/${encodeURIComponent(code)}`)
-          if (!response.ok) {
-            message.textContent = 'No pending registration with this code. Codes expire after 15 minutes.'
-            message.className = 'error'
-            return
-          }
+          if (!response.ok) return fail('No pending registration with this code. Codes expire after 15 minutes: run cotta register on the machine again.')
           const registration = await response.json()
-          if (registration.status !== 'pending') {
-            message.textContent = 'This machine is already registered.'
-            return
-          }
-          confirm.replaceChildren(
-            element('p', {}, 'Machine ', element('strong', { textContent: registration.name }), ` (${PLATFORMS[registration.platform] ?? registration.platform})`),
+          if (registration.status !== 'pending') return body.replaceChildren(element('p', { textContent: 'This machine is already registered.' }))
+          body.replaceChildren(
+            element('p', {}, 'Machine ', element('strong', { textContent: registration.name }), ` (${PLATFORMS[registration.platform] ?? registration.platform}) asks to join your account.`),
             element('p', { className: 'muted' }, 'Check that the machine shows this fingerprint (', element('code', { textContent: 'cotta identity' }), '):'),
             element('p', { className: 'mono', textContent: registration.fingerprint }),
-            action('Register to my account', () => approve(code), ''),
+            action('Register to my account', () => approve(), ''),
           )
-          confirm.hidden = false
-          // Arrived with the code in the link and found it: only the confirmation is left to do.
-          entry.hidden = hint.hidden = code === initialCode
         }
-        async function approve(code) {
+        async function approve() {
           const response = await json('POST', '/v1/machines/registrations/approve', { userCode: code })
-          confirm.hidden = true
-          entry.hidden = hint.hidden = false
-          message.className = response.ok ? '' : 'error'
-          message.textContent = response.ok ? 'Registered. The machine finishes setup on its own.' : 'Registration failed. Start again with cotta register.'
-          if (response.ok) {
-            history.replaceState(null, '', `${location.pathname}${location.hash}`)
-            await onDone()
-          }
+          if (!response.ok) return fail('Registration failed. Start again with cotta register on the machine.')
+          forget()
+          await onDone()
         }
-        if (initialCode) void lookup()
-        return section(heading('Register a machine'), hint, entry, confirm, message)
+        void lookup()
+        const panel = section(heading('Register a machine', dismiss), body)
+        return panel
       }
 
       // ---- Machines & apps ----
@@ -455,19 +439,12 @@
       async function renderMachines() {
         const code = new URLSearchParams(location.search).get('code')
         const { machines, latestVersion, apps } = await load()
-        const register = element('div', { hidden: !code })
-        const openRegister = () => {
-          if (!register.childElementCount)
-            register.append(
-              registerPanel(code, async () => {
-                notice = 'Registered. The machine finishes setup on its own and shows up online within a minute.'
-                await route()
-              }),
-            )
-          register.hidden = false
-          register.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-        }
-        if (code) openRegister()
+        const register = code
+          ? registerPanel(code, async () => {
+              notice = 'Registered. The machine finishes setup on its own and shows up online within a minute.'
+              await route()
+            })
+          : null
         const shownNotice = notice ? section(element('p', { className: 'small', textContent: notice })) : null
         notice = null
 
@@ -511,7 +488,6 @@
             'Machines & apps',
             'Your machines, the apps signed in to your account, and which apps reach which machines.',
             action('Refresh', route),
-            action('Register a machine', async () => openRegister(), ''),
           ),
           shownNotice,
           register,

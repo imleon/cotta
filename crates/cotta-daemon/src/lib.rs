@@ -1,40 +1,32 @@
 //! The Cotta daemon, rewritten in Rust (docs/next-generation/daemon.md §6). So far: the machine's identity and its
-//! account (registration, heartbeat), and the direct listener's door (health, sessions for the account's apps).
+//! account (registration, heartbeat), and direct connections: the listeners (loopback and the interfaces added with
+//! `cotta connect`) and their door (health, sessions for the account's apps).
 pub mod auth;
 pub mod certificate;
+pub mod cli_direct;
 pub mod cloud;
+pub mod direct;
 pub mod home;
 pub mod identity;
 pub mod record;
 pub mod server;
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum_server::tls_rustls::RustlsConfig;
+/// The port direct connections use until one is chosen; a development daemon passes another.
+pub const DEFAULT_DIRECT_PORT: u16 = direct::DEFAULT_PORT;
 
-/// The loopback port the TS daemon uses first; a development daemon passes another.
-pub const DEFAULT_DIRECT_PORT: u16 = 3443;
-
-/// Serves the Machine API on loopback (`127.0.0.1:port`) over TLS until the process is stopped.
+/// Serves the Machine API over TLS on loopback and on the configured interfaces until the process is stopped. `port`
+/// is the one used while the configuration names none.
 pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<()> {
     let identity = Arc::new(identity::MachineIdentity::load_or_create(&home)?);
     let certificate = certificate::Certificate::load_or_create(&home)?;
     let records = Arc::new(record::RecordReader::new(home.clone()));
-    tokio::spawn(cloud::run_heartbeat(cloud::HeartbeatInput {
-        home: home.clone(),
-        identity: identity.clone(),
-        records: records.clone(),
-        version: server::version().to_owned(),
-        // Loopback is never reported; the interfaces come with multi-interface listening.
-        addresses: Box::new(Vec::new),
-        updatable: false,
-        on_requests: Box::new(|_| {}),
-        interval: cloud::HEARTBEAT_INTERVAL,
-    }));
+    let heartbeat_now = Arc::new(tokio::sync::Notify::new());
+    let trust = records.clone();
     let state = Arc::new(server::ServerState {
         authenticator: auth::Authenticator::new(
-            Arc::new(move || records.trust()),
+            Arc::new(move || trust.trust()),
             identity.fingerprint.clone(),
             Arc::new(auth::now_ms),
         ),
@@ -43,16 +35,49 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<()> {
             fingerprint: identity.fingerprint.clone(),
         },
     });
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let tls = RustlsConfig::from_config(certificate.server_config()?);
     println!(
-        "Cotta {} on https://{address} (machine {}, certificate {})",
+        "Cotta {} (machine {}, certificate {})",
         server::version(),
         identity.fingerprint,
         certificate.fingerprint
     );
-    axum_server::bind_rustls(address, tls)
-        .serve(server::router(state).into_make_service())
-        .await?;
+    let listener = direct::DirectListener::new(direct::DirectOptions {
+        home: home.clone(),
+        router: server::router(state),
+        tls: certificate.server_config()?,
+        certificate_fingerprint: certificate.fingerprint.clone(),
+        interfaces: Arc::new(direct::system_interfaces),
+        loopback_host: Some(direct::LOOPBACK_HOST.into()),
+        default_port: port,
+        on_change: Box::new({
+            let heartbeat_now = heartbeat_now.clone();
+            move || heartbeat_now.notify_one()
+        }),
+    });
+    listener.start();
+    tokio::spawn(cloud::run_heartbeat(cloud::HeartbeatInput {
+        home: home.clone(),
+        identity: identity.clone(),
+        records,
+        version: server::version().to_owned(),
+        addresses: Box::new({
+            let listener = listener.clone();
+            move || listener.current()
+        }),
+        updatable: false,
+        on_requests: Box::new({
+            let listener = listener.clone();
+            move |requests| {
+                if !requests.remove_listeners.is_empty() {
+                    let listener = listener.clone();
+                    tokio::spawn(async move { listener.remove_requested(&requests.remove_listeners).await });
+                }
+            }
+        }),
+        interval: cloud::HEARTBEAT_INTERVAL,
+        now: heartbeat_now,
+    }));
+    tokio::signal::ctrl_c().await?;
+    listener.close();
     Ok(())
 }

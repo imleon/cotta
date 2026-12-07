@@ -11,10 +11,29 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serve the Machine API in the foreground, on loopback only for now.
+    /// Serve the Machine API in the foreground: on loopback, and on the interfaces added with `cotta connect`.
     Serve {
+        /// The port while none is configured (`cotta connect --port` sets one).
         #[arg(long, default_value_t = cotta_daemon::DEFAULT_DIRECT_PORT)]
         port: u16,
+    },
+    /// Let the account's apps reach this machine directly at an address of it, or stop that.
+    #[command(after_help = cotta_daemon::cli_direct::CONNECT_HELP)]
+    Connect {
+        /// The address the apps connect to (an IP or host name of this machine).
+        #[arg(long, conflicts_with = "remove")]
+        listen: Option<String>,
+        /// The port all listeners share.
+        #[arg(long, requires = "listen")]
+        port: Option<u16>,
+        /// An interface, or an address on it, to stop listening on.
+        #[arg(long)]
+        remove: Option<String>,
+    },
+    /// Where direct connections listen (`status`, the default), or `off` for loopback only.
+    Listen {
+        #[arg(value_parser = ["status", "off"], default_value = "status")]
+        action: String,
     },
     /// Print this machine's key fingerprint, making the key on first use.
     Identity,
@@ -53,6 +72,26 @@ async fn main() -> anyhow::Result<()> {
                 replace,
             };
             let code = cotta_daemon::cloud::register(registration, &mut cotta_daemon::cloud::Console).await?;
+            std::process::exit(code)
+        }
+        Command::Connect { listen, port, remove } => {
+            use cotta_daemon::cli_direct;
+            let code = match (listen, remove) {
+                (Some(listen), _) => cli_direct::connect(&home, &listen, port).await?,
+                (None, Some(remove)) => cli_direct::remove(&home, &remove).await?,
+                (None, None) => {
+                    eprintln!("{}", cli_direct::CONNECT_HELP);
+                    1
+                }
+            };
+            std::process::exit(code)
+        }
+        Command::Listen { action } => {
+            let code = if action == "off" {
+                cotta_daemon::cli_direct::listen_off(&home)?
+            } else {
+                cotta_daemon::cli_direct::listen_status(&home)?
+            };
             std::process::exit(code)
         }
     }

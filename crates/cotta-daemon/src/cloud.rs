@@ -339,6 +339,8 @@ pub struct HeartbeatInput {
     pub updatable: bool,
     pub on_requests: Box<dyn Fn(Requests) + Send + Sync>,
     pub interval: Duration,
+    /// Beats at once when notified: where the machine listens changed, so the account's apps learn it now.
+    pub now: std::sync::Arc<tokio::sync::Notify>,
 }
 
 /// Sends a heartbeat now and then every interval while the daemon runs, and at once when the registration changes
@@ -391,7 +393,10 @@ pub async fn run_heartbeat(input: HeartbeatInput) {
                 last_status = Some(status);
             }
         }
-        tokio::time::sleep(RECORD_CHECK_INTERVAL.min(input.interval)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(RECORD_CHECK_INTERVAL.min(input.interval)) => {}
+            _ = input.now.notified() => next_beat = tokio::time::Instant::now(),
+        }
     }
 }
 
@@ -618,6 +623,7 @@ mod tests {
             on_requests: Box::new(|_| {}),
             // Far longer than the test: only the registration itself can bring a beat.
             interval: Duration::from_secs(3600),
+            now: Arc::new(tokio::sync::Notify::new()),
         }));
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(*beats.lock().unwrap(), 0, "an unregistered machine sends nothing");

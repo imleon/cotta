@@ -41,6 +41,31 @@ impl Home {
     pub fn certificate(&self) -> PathBuf {
         self.identity_dir().join("direct-tls.crt")
     }
+
+    /// Held (flock) by the running server: one server per home.
+    pub fn lock_file(&self) -> PathBuf {
+        self.root.join("cotta.lock")
+    }
+
+    /// The running server's pid and where it listens (`PidRecord`).
+    pub fn pid_file(&self) -> PathBuf {
+        self.root.join("cotta.pid")
+    }
+
+    pub fn log_file(&self) -> PathBuf {
+        self.root.join("cotta.log")
+    }
+
+    /// The user's login-shell environment, as last detected (`cotta env detect`).
+    pub fn environment_file(&self) -> PathBuf {
+        self.root.join("environment.json")
+    }
+
+    /// Whether this is the installed daemon's home (`~/.cotta`, no `COTTA_HOME`): only that one owns the login service
+    /// and the `cotta` command.
+    pub fn is_default(&self) -> bool {
+        std::env::var_os("COTTA_HOME").is_none_or(|v| v.is_empty())
+    }
 }
 
 /// Creates a directory (and its parents) readable by this user only.

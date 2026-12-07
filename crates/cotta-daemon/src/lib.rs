@@ -5,20 +5,34 @@ pub mod auth;
 pub mod certificate;
 pub mod cli_direct;
 pub mod cloud;
+pub mod control;
 pub mod direct;
+pub mod env;
 pub mod home;
 pub mod identity;
 pub mod record;
 pub mod server;
+pub mod service;
 
 use std::sync::Arc;
 
 /// The port direct connections use until one is chosen; a development daemon passes another.
 pub const DEFAULT_DIRECT_PORT: u16 = direct::DEFAULT_PORT;
 
-/// Serves the Machine API over TLS on loopback and on the configured interfaces until the process is stopped. `port`
-/// is the one used while the configuration names none.
-pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<()> {
+/// Serves the Machine API over TLS on loopback and on the configured interfaces until SIGTERM or Ctrl-C. `port` is the
+/// one used while the configuration names none. False when another server already runs from this home.
+pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
+    let Some(_lock) = control::acquire(&home)? else {
+        return Ok(false);
+    };
+    let started_at = auth::now_ms();
+    let pid = |port| control::PidRecord {
+        pid: std::process::id(),
+        host: direct::LOOPBACK_HOST.into(),
+        port,
+        started_at,
+    };
+    control::write_pid(&home, &pid(None))?;
     let identity = Arc::new(identity::MachineIdentity::load_or_create(&home)?);
     let certificate = certificate::Certificate::load_or_create(&home)?;
     let records = Arc::new(record::RecordReader::new(home.clone()));
@@ -54,6 +68,12 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<()> {
             move || heartbeat_now.notify_one()
         }),
     });
+    listener.reconcile().await;
+    let Some(loopback) = listener.loopback_url() else {
+        anyhow::bail!("Could not listen on loopback; see the lines above.");
+    };
+    let loopback_port = loopback.rsplit(':').next().and_then(|p| p.parse().ok());
+    control::write_pid(&home, &pid(loopback_port))?;
     listener.start();
     tokio::spawn(cloud::run_heartbeat(cloud::HeartbeatInput {
         home: home.clone(),
@@ -77,7 +97,13 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<()> {
         interval: cloud::HEARTBEAT_INTERVAL,
         now: heartbeat_now,
     }));
-    tokio::signal::ctrl_c().await?;
+    // A clean exit (0) on SIGTERM: `cotta stop` and the service manager stop it so, and launchd does not restart it.
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate.recv() => {}
+    }
     listener.close();
-    Ok(())
+    println!("Cotta stopped.");
+    Ok(true)
 }

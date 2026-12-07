@@ -71,7 +71,9 @@ impl Fake {
             if value["type"] == "control_request" {
                 let request = &value["request"];
                 let response = match request["subtype"].as_str() {
-                    Some("initialize") => json!({ "models": [{ "value": "fake" }], "commands": [] }),
+                    Some("initialize") => {
+                        json!({ "models": [{ "value": "fake", "displayName": "Fake", "description": "" }], "commands": [] })
+                    }
                     Some("get_context_usage") => json!({ "totalTokens": 1200, "maxTokens": 200000, "percentage": 0.6 }),
                     Some("set_permission_mode") => {
                         log_mode(&format!("set {}", request["mode"].as_str().unwrap_or_default()));

@@ -3,6 +3,7 @@
 //! `cotta connect`) and their door (health, sessions for the account's apps).
 pub mod auth;
 pub mod certificate;
+pub mod claude_cli;
 pub mod cli_direct;
 pub mod cloud;
 pub mod control;
@@ -11,12 +12,14 @@ pub mod env;
 pub mod history;
 pub mod home;
 pub mod identity;
+pub mod machine_routes;
 pub mod record;
 pub mod runtime;
 pub mod runtime_routes;
 pub mod server;
 pub mod service;
 pub mod session_routes;
+pub mod settings;
 
 use std::sync::Arc;
 
@@ -43,6 +46,7 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
     let heartbeat_now = Arc::new(tokio::sync::Notify::new());
     let trust = records.clone();
     let history = Arc::new(history::sessions::History::open(&home, history::sessions::claude_projects_dir())?);
+    let settings = Arc::new(settings::Settings::open(home.root.join("settings.json")));
     let runtime = runtime::session::Manager::new(
         runtime::session::Config {
             shim: vec![std::env::current_exe()?.to_string_lossy().into_owned(), "shim".into()],
@@ -52,6 +56,7 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
             claude: None,
             idle_close: runtime::session::IDLE_CLOSE,
             records: Some(home.root.join("runtimes")),
+            settings: Some(settings.clone()),
         },
         history.live.clone(),
     );
@@ -71,19 +76,20 @@ pub async fn serve(home: home::Home, port: u16) -> anyhow::Result<bool> {
             move |changes| runtime.external_changed(changes)
         }),
     );
-    let state = Arc::new(server::ServerState {
-        authenticator: auth::Authenticator::new(
+    let state = Arc::new(server::ServerState::new(
+        auth::Authenticator::new(
             Arc::new(move || trust.trust()),
             identity.fingerprint.clone(),
             Arc::new(auth::now_ms),
         ),
-        machine: server::Machine {
+        server::Machine {
             public_key: identity.public_key.clone(),
             fingerprint: identity.fingerprint.clone(),
         },
         history,
-        runtime: runtime.clone(),
-    });
+        runtime.clone(),
+        settings,
+    ));
     println!(
         "Cotta {} (machine {}, certificate {})",
         server::version(),

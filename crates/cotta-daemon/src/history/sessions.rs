@@ -2,7 +2,7 @@
 //! (from its follower when an app watches it, else from the offset index), and its events.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cotta_protocol::sessions::{List, ProjectSummary, SessionActivity, SessionOwner, SessionPhase, SessionSummary};
 use cotta_protocol::timeline::{FullToolResult, Turn};
@@ -84,6 +84,8 @@ pub struct History {
     pub live: Arc<Live>,
     /// Kept for as long as the history: dropping it stops the watch.
     _watcher: Option<notify::RecommendedWatcher>,
+    /// Each session's project, as last found (a session never changes project).
+    project_ids: Mutex<HashMap<String, String>>,
 }
 
 /// Turns of a page held in memory.
@@ -102,7 +104,34 @@ impl History {
             projects,
             index: Index::open(&home.root.join("history.sqlite"))?,
             live,
+            project_ids: Mutex::default(),
         })
+    }
+
+    /// The project a session belongs to (see [`Self::catalog`]); None when its transcript is not there.
+    pub fn project_of(&self, session_id: &str) -> anyhow::Result<Option<String>> {
+        let Some(path) = self.transcript(session_id).filter(|p| p.is_file()) else {
+            return Ok(None);
+        };
+        if let Some(known) = self.project_ids.lock().unwrap().get(session_id) {
+            return Ok(Some(known.clone()));
+        }
+        let summary = self.index.summary(session_id, &path)?;
+        let project = match &summary.cwd {
+            Some(cwd) => projects::place(Path::new(cwd)).project,
+            None => PathBuf::from(path.parent().and_then(|p| p.file_name()).unwrap_or_default()),
+        };
+        let id = projects::project_id(&project);
+        // Only once a line says where it works: the first lines of a new transcript may not.
+        if summary.cwd.is_some() {
+            self.project_ids.lock().unwrap().insert(session_id.to_owned(), id.clone());
+        }
+        Ok(Some(id))
+    }
+
+    /// The project a session was last found in, forgotten here: for a session that is gone.
+    pub fn forget(&self, session_id: &str) -> Option<String> {
+        self.project_ids.lock().unwrap().remove(session_id)
     }
 
     /// Every session with a turn, with its list fields, indexing what changed; the index forgets the sessions whose
@@ -143,6 +172,12 @@ impl History {
                         branch: None,
                     },
                 };
+                if summary.cwd.is_some() {
+                    self.project_ids
+                        .lock()
+                        .unwrap()
+                        .insert(id.to_owned(), projects::project_id(&place.project));
+                }
                 listed.push(Listed {
                     session: SessionSummary {
                         session_id: id.to_owned(),

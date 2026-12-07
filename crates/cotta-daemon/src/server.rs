@@ -33,6 +33,33 @@ pub struct ServerState {
     pub machine: Machine,
     pub history: Arc<crate::history::sessions::History>,
     pub runtime: Arc<crate::runtime::session::Manager>,
+    pub settings: Arc<crate::settings::Settings>,
+    /// Claude Code's status, once found (`machine/info`, rechecked on request).
+    pub claude_cli: tokio::sync::Mutex<Option<serde_json::Value>>,
+    pub started: std::time::Instant,
+    /// Names this run of the daemon in the machine's event stream.
+    pub epoch: String,
+}
+
+impl ServerState {
+    pub fn new(
+        authenticator: Authenticator,
+        machine: Machine,
+        history: Arc<crate::history::sessions::History>,
+        runtime: Arc<crate::runtime::session::Manager>,
+        settings: Arc<crate::settings::Settings>,
+    ) -> ServerState {
+        ServerState {
+            authenticator,
+            machine,
+            history,
+            runtime,
+            settings,
+            claude_cli: tokio::sync::Mutex::new(None),
+            started: std::time::Instant::now(),
+            epoch: uuid::Uuid::new_v4().to_string(),
+        }
+    }
 }
 
 /// A v2 error response.
@@ -48,6 +75,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/v2/auth/session", post(open_session).get(current_session))
         .merge(crate::session_routes::routes())
         .merge(crate::runtime_routes::routes())
+        .merge(crate::machine_routes::routes())
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not_found") })
         .layer(middleware::from_fn_with_state(state.clone(), require_session))
         .with_state(state)
@@ -180,16 +208,19 @@ mod tests {
         let history = Arc::new(crate::history::sessions::History::open(&home, projects.clone()).unwrap());
         // Short: the shims' socket paths must fit.
         let sockets = std::path::PathBuf::from(format!("/tmp/cv-{:08x}", rand::random::<u32>()));
-        let config = crate::runtime::session::tests::config(&sockets, &projects, crate::runtime::session::IDLE_CLOSE);
-        let state = ServerState {
-            authenticator: Authenticator::new(Arc::new(move || Some(trust.clone())), "SHA256:machine".into(), Arc::new(|| 1_000)),
-            machine: Machine {
+        let mut config = crate::runtime::session::tests::config(&sockets, &projects, crate::runtime::session::IDLE_CLOSE);
+        let settings = Arc::new(crate::settings::Settings::open(home.root.join("settings.json")));
+        config.settings = Some(settings.clone());
+        let state = ServerState::new(
+            Authenticator::new(Arc::new(move || Some(trust.clone())), "SHA256:machine".into(), Arc::new(|| 1_000)),
+            Machine {
                 public_key: "machine-key".into(),
                 fingerprint: "SHA256:machine".into(),
             },
-            runtime: crate::runtime::session::Manager::new(config, history.live.clone()),
-            history,
-        };
+            history.clone(),
+            crate::runtime::session::Manager::new(config, history.live.clone()),
+            settings,
+        );
         router(Arc::new(state))
     }
 
@@ -213,8 +244,12 @@ mod tests {
     }
 
     /// Reads server-sent events from a response until `done` says so (or a few seconds pass): their ids and data.
-    async fn read_events(body: Body, done: impl Fn(&[(String, serde_json::Value)]) -> bool) -> Vec<(String, serde_json::Value)> {
-        let mut body = body;
+    async fn read_events(mut body: Body, done: impl Fn(&[(String, serde_json::Value)]) -> bool) -> Vec<(String, serde_json::Value)> {
+        read_events_from(&mut body, done).await
+    }
+
+    /// As [`read_events`], leaving the rest of the stream to read later (an event cut in two by `done` is lost).
+    async fn read_events_from(body: &mut Body, done: impl Fn(&[(String, serde_json::Value)]) -> bool) -> Vec<(String, serde_json::Value)> {
         let mut text = String::new();
         let mut events = Vec::new();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -283,6 +318,58 @@ mod tests {
         let response = app.clone().oneshot(request("1-1")).await.unwrap();
         let reset = read_events(response.into_body(), |e| !e.is_empty()).await;
         assert_eq!(reset[0].1["type"], "reset");
+        let _ = std::fs::remove_dir_all(projects);
+    }
+
+    #[tokio::test]
+    async fn the_machine_stream_says_which_sessions_changed() {
+        let fixture = Fixture::new();
+        let projects = std::env::temp_dir().join(format!("cotta-projects-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(projects.join("-w")).unwrap();
+        let app = app_reading(&fixture, projects.clone());
+        let token = sign_in(&app, &fixture).await;
+        let request = Request::builder()
+            .uri("/api/v2/events")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let connected = read_events_from(&mut body, |e| !e.is_empty()).await;
+        assert_eq!(connected[0].1["type"], "connected");
+        // The watch sets up asynchronously on macOS.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        let path = projects.join("-w/s1.jsonl");
+        let line = json!({ "type": "user", "uuid": "p1", "cwd": "/nowhere/w", "message": { "content": "one" } });
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        let project_id = crate::history::projects::project_id(std::path::Path::new("/nowhere/w"));
+        let changed = read_events_from(&mut body, |e| e.iter().any(|(_, e)| e["type"] == "session_changed")).await;
+        assert!(
+            changed
+                .iter()
+                .any(|(_, e)| *e == json!({ "type": "project_changed", "projectId": project_id })),
+            "{changed:?}"
+        );
+        assert!(
+            changed
+                .iter()
+                .any(|(_, e)| *e == json!({ "type": "session_changed", "projectId": project_id, "sessionId": "s1" })),
+            "{changed:?}"
+        );
+        for (_, event) in &changed {
+            serde_json::from_value::<cotta_protocol::MachineEventV2>(event.clone()).expect("MachineEventV2");
+        }
+
+        std::fs::remove_file(&path).unwrap();
+        let removed = read_events_from(&mut body, |e| e.iter().any(|(_, e)| e["type"] == "session_removed")).await;
+        assert!(
+            removed
+                .iter()
+                .any(|(_, e)| e["type"] == "session_removed" && e["sessionId"] == "s1"),
+            "{removed:?}"
+        );
         let _ = std::fs::remove_dir_all(projects);
     }
 
@@ -384,6 +471,45 @@ mod tests {
             (StatusCode::NOT_FOUND, Some("session_not_found"))
         );
         let _ = std::fs::remove_dir_all(projects);
+    }
+
+    #[tokio::test]
+    async fn the_machine_endpoints_answer_in_the_contracts_shapes() {
+        let fixture = Fixture::new();
+        let root = std::env::temp_dir().join(format!("cotta-machine-{}", rand::random::<u64>()));
+        let projects = root.join("claude/projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let app = app_reading(&fixture, projects.clone());
+        let token = sign_in(&app, &fixture).await;
+
+        let (status, info) = call(&app, "GET", "/api/v2/machine/info", Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_value::<cotta_protocol::MachineInfoV2>(info).expect("MachineInfoV2");
+
+        let (_, settings) = call(&app, "GET", "/api/v2/machine/settings", Some(&token), None).await;
+        serde_json::from_value::<cotta_protocol::SettingsV2>(settings).expect("SettingsV2");
+        let patch = json!({ "defaultPermissionMode": "acceptEdits" });
+        let (status, settings) = call(&app, "PATCH", "/api/v2/machine/settings", Some(&token), Some(patch)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(settings["defaultPermissionMode"], "acceptEdits");
+        let (status, _) = call(&app, "PATCH", "/api/v2/machine/settings", Some(&token), Some(json!({ "x": 1 }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // None reported yet: asked of Claude Code, then kept.
+        let (status, models) = call(&app, "GET", "/api/v2/machine/models", Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK, "{models}");
+        assert_eq!(models["models"][0]["value"], "fake");
+        serde_json::from_value::<cotta_protocol::ModelCatalogV2>(models).expect("ModelCatalogV2");
+        let (_, settings) = call(&app, "GET", "/api/v2/machine/settings", Some(&token), None).await;
+        assert_eq!(settings["modelCatalog"]["models"][0]["value"], "fake");
+
+        let path = format!("/api/v2/machine/directories?path={}", root.display());
+        let (status, listing) = call(&app, "GET", &path, Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listing["directories"][0]["name"], "claude");
+        let (status, _) = call(&app, "GET", "/api/v2/machine/directories?path=nope", Some(&token), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

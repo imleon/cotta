@@ -44,6 +44,9 @@ pub struct Config {
     pub idle_close: Duration,
     /// Where runtime records are kept, for a later daemon to take the shims over; none keeps no records.
     pub records: Option<PathBuf>,
+    /// The machine's settings: the turn options a session runs with until it chooses its own, the threshold for
+    /// compacting, and where Claude Code's model catalog is kept. None runs Claude Code with its own defaults.
+    pub settings: Option<Arc<crate::settings::Settings>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -158,6 +161,11 @@ impl Manager {
             live,
             sessions: Mutex::default(),
         })
+    }
+
+    /// The environment Claude Code starts with.
+    pub fn environment(&self) -> &[(String, String)] {
+        &self.config.env
     }
 
     /// Takes over the shims a previous daemon left running. A shim that is gone, or will not take this daemon, is
@@ -421,7 +429,10 @@ impl Manager {
             if inner.state.active_turn_id.is_some() {
                 return Err(RuntimeError::Busy);
             }
-            let wanted = merge(&inner.state.turn_options, &turn.turn_options);
+            let mut wanted = merge(&inner.state.turn_options, &turn.turn_options);
+            if let Some(settings) = &self.config.settings {
+                wanted = merge(&settings.turn_defaults(), &wanted);
+            }
             self.note_plan(&session.id, &inner.state.turn_options, &wanted);
             wanted
         };
@@ -532,16 +543,37 @@ impl Manager {
         }
     }
 
-    fn launch(&self, session: &Session, wanted: &TurnOptions, resume: bool) -> Result<shim::Launch, RuntimeError> {
+    /// The models Claude Code offers in `cwd` (its `initialize` answer, custom gateway models included), asked of a
+    /// Claude Code started for nothing else and kept in the settings. Nothing is written: no prompt is sent.
+    pub async fn query_models(&self, cwd: PathBuf) -> Result<Value, RuntimeError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let launch = self.launch(&id, &cwd, &TurnOptions::default(), false)?;
+        let (claude, _incoming) = Claude::start(&launch)
+            .await
+            .map_err(|e| RuntimeError::Unavailable(format!("{e:#}")))?;
+        let answer = claude.initialize().await;
+        claude.close(CLOSE_GRACE);
+        let answer = answer.map_err(|e| RuntimeError::Unavailable(format!("{e:#}")))?;
+        if let Some(settings) = &self.config.settings {
+            settings.set_models(&answer["models"]);
+        }
+        Ok(json!({ "models": answer["models"].as_array().cloned().unwrap_or_default() }))
+    }
+
+    fn launch(&self, session_id: &str, cwd: &Path, wanted: &TurnOptions, resume: bool) -> Result<shim::Launch, RuntimeError> {
         let options = claude::Options {
-            session_id: session.id.clone(),
+            session_id: session_id.to_owned(),
             resume,
-            cwd: session.cwd.clone(),
-            permission_mode: self.launch_mode(&session.id, wanted),
+            cwd: cwd.to_owned(),
+            permission_mode: self.launch_mode(session_id, wanted),
             model: wanted.model.clone(),
             effort: wanted.effort.clone(),
         };
-        let env = claude::environment(self.config.env.clone());
+        let mut env = claude::environment(self.config.env.clone());
+        if let Some(percent) = self.config.settings.as_ref().and_then(|s| s.auto_compact()) {
+            env.retain(|(k, _)| k != "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE");
+            env.push(("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(), percent.to_string()));
+        }
         let command = match &self.config.claude {
             Some(command) => command.clone(),
             None => {
@@ -553,7 +585,7 @@ impl Manager {
         Ok(shim::Launch {
             shim: self.config.shim.clone(),
             socket_dir: self.config.socket_dir.clone(),
-            cwd: session.cwd.clone(),
+            cwd: cwd.to_owned(),
             env,
             command,
             args: claude::arguments(&options),
@@ -562,7 +594,7 @@ impl Manager {
 
     async fn start(self: &Arc<Self>, session: &Arc<Session>, wanted: &TurnOptions) -> Result<Arc<Claude>, RuntimeError> {
         let resume = session.inner.lock().unwrap().started;
-        let launch = self.launch(session, wanted, resume)?;
+        let launch = self.launch(&session.id, &session.cwd, wanted, resume)?;
         let (claude, incoming) = Claude::start(&launch)
             .await
             .map_err(|e| RuntimeError::Unavailable(format!("{e:#}")))?;
@@ -578,9 +610,16 @@ impl Manager {
             inner.generation
         };
         tokio::spawn(self.clone().drive(session.clone(), generation, claude.clone(), incoming));
-        if let Err(failure) = claude.initialize().await {
-            self.retire(session, &claude);
-            return Err(RuntimeError::Unavailable(format!("{failure:#}")));
+        match claude.initialize().await {
+            Ok(answer) => {
+                if let Some(settings) = &self.config.settings {
+                    settings.set_models(&answer["models"]);
+                }
+            }
+            Err(failure) => {
+                self.retire(session, &claude);
+                return Err(RuntimeError::Unavailable(format!("{failure:#}")));
+            }
         }
         Ok(claude)
     }

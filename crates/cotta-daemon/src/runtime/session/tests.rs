@@ -57,6 +57,7 @@ pub(crate) fn config(dir: &Path, projects_dir: &Path, idle_close: Duration) -> C
         claude: Some(fake_claude()),
         idle_close,
         records: Some(dir.join("runtimes")),
+        settings: None,
     }
 }
 

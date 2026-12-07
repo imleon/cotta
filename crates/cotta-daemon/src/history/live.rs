@@ -244,9 +244,23 @@ pub struct Live {
     running: Mutex<HashSet<String>>,
     /// Where the transcripts of sessions the runtime started will be (before Claude Code writes them).
     paths: Mutex<HashMap<String, PathBuf>>,
+    changes: Changes,
+}
+
+/// The sessions whose transcript or state changed, by id, for the machine's event stream.
+pub struct Changes(broadcast::Sender<String>);
+
+impl Default for Changes {
+    fn default() -> Changes {
+        Changes(broadcast::channel(4096).0)
+    }
 }
 
 impl Live {
+    /// Each session whose transcript or state changes from now on (repeatedly, while a turn runs).
+    pub fn changes(&self) -> broadcast::Receiver<String> {
+        self.changes.0.subscribe()
+    }
     pub fn get(&self, session_id: &str) -> Option<Arc<Mutex<Follower>>> {
         self.followers.lock().unwrap().get(session_id).map(|f| f.follower.clone())
     }
@@ -263,9 +277,13 @@ impl Live {
     /// The runtime's state for a session: kept, and sent to its watchers when it changed.
     pub fn set_state(&self, session_id: &str, state: SessionState) {
         let changed = self.states.lock().unwrap().insert(session_id.to_owned(), state.clone()).as_ref() != Some(&state);
-        if changed && let Some(follower) = self.get(session_id) {
+        if !changed {
+            return;
+        }
+        if let Some(follower) = self.get(session_id) {
             follower.lock().unwrap().emit(TimelineEvent::State { state });
         }
+        let _ = self.changes.0.send(session_id.to_owned());
     }
 
     /// Whether the session's latest turn runs, as the runtime says.
@@ -313,6 +331,7 @@ impl Live {
         if let Some(followed) = self.followers.lock().unwrap().get(session_id) {
             followed.wake.notify_one();
         }
+        let _ = self.changes.0.send(session_id.to_owned());
     }
 
     /// The session's follower, started when there is none. It reads its transcript when woken, and every so often in

@@ -33,6 +33,7 @@ async fn main() -> anyhow::Result<()> {
             claude: None,
             idle_close: Duration::from_secs(1),
             records: None,
+            settings: None,
         },
         live.clone(),
     );

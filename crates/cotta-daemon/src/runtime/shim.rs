@@ -122,6 +122,31 @@ pub fn remove_leftovers(socket: &Path) {
     }
 }
 
+/// What the shim is started under. A daemon run by systemd (Linux, `INVOCATION_ID` set) lives in its service's
+/// cgroup, which `systemctl stop` kills whole, setsid() or not: the shim goes into a scope of its own
+/// (`systemd-run --user --scope`), so Claude Code outlives the service. Nothing elsewhere, or when the user's systemd
+/// cannot make one.
+fn systemd_scope() -> &'static [String] {
+    static SCOPE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    SCOPE.get_or_init(|| {
+        if !cfg!(target_os = "linux") || std::env::var_os("INVOCATION_ID").is_none() {
+            return Vec::new();
+        }
+        let works = std::process::Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet", "true"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !works {
+            eprintln!("systemd-run --user --scope does not work here: Claude Code stops with the service.");
+            return Vec::new();
+        }
+        ["systemd-run", "--user", "--scope", "--quiet"].map(String::from).into()
+    })
+}
+
 impl Shim {
     /// Starts Claude Code under a new shim and connects to it.
     pub async fn start(launch: &Launch) -> anyhow::Result<(Shim, mpsc::UnboundedReceiver<Event>)> {
@@ -132,7 +157,8 @@ impl Shim {
             .truncate(true)
             .open(with_suffix(&socket, ".err"))?;
         std::fs::set_permissions(with_suffix(&socket, ".err"), std::fs::Permissions::from_mode(0o600))?;
-        let (program, prefix) = launch.shim.split_first().context("no shim program")?;
+        let argv: Vec<String> = systemd_scope().iter().chain(&launch.shim).cloned().collect();
+        let (program, prefix) = argv.split_first().context("no shim program")?;
         let mut command = tokio::process::Command::new(program);
         command
             .args(prefix)

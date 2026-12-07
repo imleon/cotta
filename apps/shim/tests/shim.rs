@@ -57,6 +57,16 @@ impl Shim {
         client
     }
 
+    /// Waits until the shim has seen `count` clients close. It reads a client's lines in order, so by then it has
+    /// handled everything they sent (an acknowledgement read after another client took over would be ignored).
+    fn wait_closed(&self, count: usize) {
+        let log = self.dir.join("s.sock.log");
+        wait_for(
+            || std::fs::read_to_string(&log).is_ok_and(|text| text.matches("disconnected (closed)").count() >= count),
+            "the client to close",
+        );
+    }
+
     /// Waits for the shim to exit on its own, and checks it cleaned up after itself.
     fn expect_exit(mut self) {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -136,6 +146,7 @@ fn a_reconnecting_client_gets_only_what_it_has_not_acknowledged() {
     assert_eq!(first.lines(3), vec!["O 1 1", "O 2 2", "O 3 3"]);
     first.send("A 1");
     drop(first);
+    shim.wait_closed(1);
 
     let mut second = shim.connect(0);
     assert_eq!(second.lines(2), vec!["O 2 2", "O 3 3"]);

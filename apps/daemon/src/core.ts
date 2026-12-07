@@ -180,7 +180,7 @@ export async function createCottaCore(options: CreateCottaCoreOptions = {}) {
   const settingsStore = new SqliteSettingsStore(cottaDb)
   const catalogProvider: ModelCatalogProvider = defaultModelCatalogProvider
   await options.onSettingsReady?.(settingsStore)
-  await ensureModelCatalog(settingsStore, catalogProvider, { required: true })
+  await ensureModelCatalog(settingsStore, catalogProvider)
   const turnOptionsStore = new TurnOptionsStore(cottaDb)
   const requestLedger = new RequestLedger(cottaDb)
   requestLedger.prune()

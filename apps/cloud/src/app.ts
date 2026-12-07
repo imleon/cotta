@@ -632,12 +632,15 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     const addresses = (parsed.data.addresses ?? []).map((address) => (address.interface || !parsed.data.directInterface ? address : { ...address, interface: parsed.data.directInterface }))
     // A daemon that doesn't name its user keeps the one known.
     await db
-      .prepare('UPDATE machines SET last_seen_at_ms = ?, version = ?, platform = ?, os_user = COALESCE(?, os_user), addresses_json = ?, direct_interface = ? WHERE machine_id = ?')
+      .prepare(
+        'UPDATE machines SET last_seen_at_ms = ?, version = ?, platform = ?, os_user = COALESCE(?, os_user), name = CASE WHEN renamed = 1 THEN name ELSE COALESCE(?, name) END, addresses_json = ?, direct_interface = ? WHERE machine_id = ?',
+      )
       .bind(
         current,
         parsed.data.version,
         parsed.data.platform,
         parsed.data.user ?? null,
+        parsed.data.name ?? null,
         addresses.length ? JSON.stringify(addresses) : null,
         parsed.data.addresses?.length ? (parsed.data.directInterface ?? null) : null,
         machineId,
@@ -699,11 +702,15 @@ export function createCloudApp(options: CloudAppOptions): Hono<Env> {
     return c.json({ machines, latestVersion: latest })
   })
 
-  // The name the account shows (and Desktop, from the directory); the machine itself is not told.
+  // The name the account shows (and Desktop, from the directory); the machine itself is not told. Once renamed, the
+  // machine's host name no longer changes it.
   app.patch('/v1/machines/:machineId', requireAccount, async (c) => {
     const parsed = machineRenameRequestSchema.safeParse(await c.req.json().catch(() => null))
     if (!parsed.success) return c.json({ error: 'invalid_name' }, 400)
-    const renamed = await db.prepare('UPDATE machines SET name = ? WHERE machine_id = ? AND account_id = ?').bind(parsed.data.name, c.req.param('machineId'), c.get('account').accountId).run()
+    const renamed = await db
+      .prepare('UPDATE machines SET name = ?, renamed = 1 WHERE machine_id = ? AND account_id = ?')
+      .bind(parsed.data.name, c.req.param('machineId'), c.get('account').accountId)
+      .run()
     return renamed.meta.changes ? c.json({ ok: true, name: parsed.data.name }) : c.json({ error: 'machine_not_found' }, 404)
   })
 

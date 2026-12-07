@@ -84,6 +84,12 @@ export function writeMachineRecord(record: MachineRecord, dir = identityDir()): 
   renameSync(temporary, path)
 }
 
+/** The host name, for the account to follow; None when it isn't a name the cloud takes (empty, control characters). */
+export function machineHostname(): string | undefined {
+  const name = hostname().trim().slice(0, 100)
+  return name && !/\p{Cc}/u.test(name) ? name : undefined
+}
+
 /**
  * The OS user this daemon runs as, reported so the account tells apart the daemons of several users of one host (each
  * its own machine). None when the system can't say, or the name isn't one the cloud takes (spaces, control characters).
@@ -210,6 +216,7 @@ export async function sendHeartbeat(input: {
     version: input.version,
     platform: machinePlatform(),
     user: machineUser(),
+    name: machineHostname(),
     ...(addresses.length ? { addresses } : {}),
   }
   return postHeartbeat(input, body)

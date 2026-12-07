@@ -142,6 +142,8 @@ export const machineHeartbeatRequestSchema = z.strictObject({
   platform,
   /** The OS user the daemon runs as; absent from daemons before it was reported. */
   user: osUser.optional(),
+  /** The host name now: the account shows it unless the machine was renamed there. Absent from daemons before it was reported. */
+  name: machineName.optional(),
   /** Absent when the machine has no direct listener. */
   addresses: z.array(machineAddressSchema).max(8).optional(),
   /** The network interface the direct listener is on (`en0`, `tailscale0`); with `addresses` only. */

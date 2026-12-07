@@ -99,9 +99,6 @@
       .user { color: var(--muted); font-weight: 450; }
 
       /* ---- Machines & apps: apps on the left, machines on the right, a line for each way an app reaches a machine ---- */
-      .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 20px; }
-      .stat { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; box-shadow: var(--shadow); }
-      .stat b { display: block; font-size: 22px; font-weight: 650; }
       .map { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 140px minmax(0, 1fr); align-items: start; }
       .map > svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
       .column { display: flex; flex-direction: column; gap: 10px; position: relative; }
@@ -140,7 +137,6 @@
         .account-foot { margin: 0 0 0 auto; padding: 0; border: 0; }
         .account-foot .who { display: none; }
         main { padding: 20px 16px 48px; }
-        .stats { grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
       }
     </style>
   </head>
@@ -414,7 +410,7 @@
         )
       }
 
-      /** Where apps reach the machine directly: each address with its interface, or a warning that none can. */
+      /** Where apps reach the machine directly: each address with its interface, or that there is none (a machine listening only on itself is normal, not a warning). */
       function addressesLine(machine) {
         const usable = machine.addresses.filter((address) => !address.removing)
         if (!usable.length)
@@ -422,9 +418,9 @@
             'div',
             { className: 'addresses' },
             element('span', {
-              className: 'badge warn',
-              title: 'It listens only on 127.0.0.1. On it, run cotta connect --listen <its IP> to let other machines connect.',
-              textContent: machine.online ? 'Only reachable from itself' : 'No direct address',
+              className: 'badge',
+              title: 'It listens only on 127.0.0.1, so other machines cannot connect. On it, run cotta connect --listen <its IP> to let them.',
+              textContent: machine.online ? 'Local only' : 'No direct address',
             }),
           )
         return element(
@@ -499,14 +495,6 @@
         const shownNotice = notice ? section(element('p', { className: 'small', textContent: notice })) : null
         notice = null
 
-        const online = machines.filter((machine) => machine.online).length
-        const stats = element(
-          'div',
-          { className: 'stats' },
-          element('div', { className: 'stat' }, element('b', { textContent: String(apps.length) }), element('span', { className: 'muted small', textContent: 'signed-in apps' })),
-          element('div', { className: 'stat' }, element('b', { textContent: `${online} / ${machines.length}` }), element('span', { className: 'muted small', textContent: 'machines online' })),
-        )
-
         const appCards = new Map(apps.map((app) => [app, appNode(app, machines)]))
         const machineCards = new Map(machines.map((machine) => [machine.machineId, machineNode(machine, latestVersion)]))
         const map = element(
@@ -540,7 +528,6 @@
           ),
           shownNotice,
           register,
-          stats,
           map,
           links.length ? element('div', { className: 'legend' }, sample(true), sample(false)) : null,
         )

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { mkdtemp, rm, stat } from 'node:fs/promises'
-import { tmpdir, userInfo } from 'node:os'
+import { hostname, tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { MACHINE_HEARTBEAT_SIGNATURE_HEADER, machineHeartbeatMessage, machineRegistrationMessage } from '@cotta/shared/cloud-protocol'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -112,7 +112,7 @@ describe('cloud heartbeat', () => {
     const cloud = fakeCloud(identity, [])
 
     expect(await sendHeartbeat({ identity, record, version: '0.2.0', fetch: cloud.fetchImpl })).toBe(200)
-    expect(JSON.parse(cloud.requests[0]?.body ?? '{}')).toMatchObject({ version: '0.2.0', user: userInfo().username })
+    expect(JSON.parse(cloud.requests[0]?.body ?? '{}')).toMatchObject({ version: '0.2.0', user: userInfo().username, name: hostname().trim() })
     expect(await sendHeartbeat({ identity, record, version: '0.2.0', fetch: (async () => Promise.reject(new Error('offline'))) as typeof fetch })).toBe(0)
   })
 

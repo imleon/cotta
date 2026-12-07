@@ -261,6 +261,25 @@ describe('heartbeat and directory', () => {
     expect((await heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'darwin', user: 'two words' }))).status).toBe(400)
   })
 
+  it("follows a machine's host name from its heartbeats until the account renames it", async () => {
+    const { context, cookie, heartbeat, machineId } = await registeredMachine()
+    const name = async () => ((await (await context.app.request('https://cloud.test/v1/machines', { headers: { Cookie: cookie } })).json()) as { machines: Array<{ name: string }> }).machines[0]?.name
+    const beat = (extra: Record<string, unknown>) => heartbeat(JSON.stringify({ timestampMs: context.now(), version: '0.2.0', platform: 'darwin', ...extra }))
+    expect((await beat({ name: 'studio' })).status).toBe(200)
+    expect(await name()).toBe('studio')
+    // A daemon that doesn't say keeps the one known.
+    expect((await beat({})).status).toBe(200)
+    expect(await name()).toBe('studio')
+    // Renamed on the account: the host name no longer changes it.
+    await context.app.request(`https://cloud.test/v1/machines/${machineId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ name: 'office' }),
+    })
+    expect((await beat({ name: 'studio-2' })).status).toBe(200)
+    expect(await name()).toBe('office')
+  })
+
   it('keeps no account preferences', async () => {
     const { context, cookie } = await registeredMachine()
     expect((await context.app.request('https://cloud.test/v1/account/preferences', { headers: { Cookie: cookie } })).status).toBe(404)
